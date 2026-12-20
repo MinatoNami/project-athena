@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 from athena.db.models import FINDING_KINDS, VULNERABILITY, Finding
 
 DETECTION = "detection"
-RESERVED_KINDS = frozenset({DETECTION, "incident"})
+INCIDENT = "incident"
+RESERVED_KINDS = frozenset({DETECTION, INCIDENT})
 RECORDABLE_KINDS = frozenset(FINDING_KINDS) - RESERVED_KINDS - {VULNERABILITY}
 
 VULNERABILITY_FINDING = 2002
@@ -126,6 +127,18 @@ def record_detection(
     if not spec.key:
         raise ValueError("A finding needs a stable key")
     return _upsert(session, spec, merge)
+
+
+def record_incident(session: Session, spec: FindingSpec) -> tuple[Finding, str]:
+    if spec.kind != INCIDENT:
+        raise ValueError("record_incident records incident findings only")
+    if spec.subject.is_empty():
+        raise ValueError("A finding needs at least one subject")
+    if spec.severity not in SEVERITIES:
+        raise ValueError(f"Unknown severity {spec.severity!r}")
+    if not spec.key:
+        raise ValueError("A finding needs a stable key")
+    return _upsert(session, spec)
 
 
 def _upsert(

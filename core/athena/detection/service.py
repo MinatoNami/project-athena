@@ -16,6 +16,7 @@ from athena.db.models import DetectionRule, Finding, Node
 from athena.detection.engine import CompiledRule, match_events
 from athena.detection.pipeline import to_sigma_event
 from athena.detection.rules import active_rules, bundled_rules, content_hash, sync_rules
+from athena.findings.incidents import evaluate_detection
 from athena.findings.kinds import DETECTION, FindingSpec, Subject, record_detection
 from athena.intel import attack
 from athena.intel.indicators import IndicatorMatch, Observable, attach_finding, match_indicators
@@ -70,6 +71,7 @@ class DetectionResult:
     findings_refreshed: int = 0
     findings_regressed: int = 0
     queued: int = 0
+    incidents: int = 0
     suppressed: int = 0
     test_hits: dict[str, int] = field(default_factory=dict)
     indicator_matches: int = 0
@@ -93,6 +95,7 @@ class DetectionResult:
             "findings_refreshed": self.findings_refreshed,
             "findings_regressed": self.findings_regressed,
             "queued": self.queued,
+            "incidents": self.incidents,
             "suppressed": self.suppressed,
             "test_hits": self.test_hits,
             "indicator_matches": self.indicator_matches,
@@ -271,6 +274,9 @@ def _record(
     elif change in QUEUE_CHANGES or (change == "refreshed" and _never_queued(finding)):
         queue_investigation(session, finding)
         result.queued += 1
+    if suppression is None and change in QUEUE_CHANGES:
+        if evaluate_detection(session, finding) is not None:
+            result.incidents += 1
     if change != "refreshed":
         publish(session, topic="findings", subject_id=str(finding.id))
     return finding

@@ -137,3 +137,40 @@ export function screenLabel(screen: CloseoutTelemetryEvent['screen']): string {
   if (screen.flagged) return `flagged: ${screen.rules.join(', ') || 'unnamed rule'}`
   return 'screened'
 }
+
+export interface ExecutorLine {
+  id: string
+  kind: 'change' | 'playbook'
+  text: string
+  verification: string
+}
+
+function str(value: unknown): string {
+  return typeof value === 'string' || typeof value === 'number' ? String(value) : ''
+}
+
+export function executorLines(source: CloseoutActionSource): ExecutorLine[] {
+  if (source.source !== 'executor' || !source.available) return []
+  return source.items.map((item) => {
+    if (item.type === 'playbook_run') {
+      const steps = Array.isArray(item.steps) ? (item.steps as Record<string, unknown>[]) : []
+      const done = steps.filter((s) => s.outcome === 'success').length
+      return {
+        id: str(item.id),
+        kind: 'playbook',
+        text: `Playbook ${str(item.name)} v${str(item.version)}: ${str(item.state)}`,
+        verification: `${done} of ${steps.length} steps succeeded`,
+      }
+    }
+    const runs = Array.isArray(item.verification_runs) ? (item.verification_runs as Record<string, unknown>[]) : []
+    const rollback = (item.rollback ?? {}) as Record<string, unknown>
+    const states = runs.map((r) => str(r.state)).join(', ')
+    const rolled = rollback.rolled_back === true ? ', rolled back' : rollback.requested_at ? ', rollback requested' : ''
+    return {
+      id: str(item.id),
+      kind: 'change',
+      text: `${str(item.action)} on ${str(item.target)}: ${str(item.state)}${rolled}`,
+      verification: states ? `verification ${states}` : 'not verified',
+    }
+  })
+}

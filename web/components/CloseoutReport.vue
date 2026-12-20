@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { CloseoutReport } from '~/utils/closeout'
-import { actionCount, chainVerdict, closeoutPath, days, screenLabel, techniqueLabel } from '~/utils/closeout'
+import { actionCount, chainVerdict, closeoutPath, days, executorLines, screenLabel, techniqueLabel } from '~/utils/closeout'
 
 const props = defineProps<{ findingId: string }>()
 
@@ -80,6 +80,11 @@ const chain = computed(() => (report.value ? chainVerdict(report.value.timeline.
         <li v-for="s in report.actions" :key="s.source">
           <strong>{{ s.source }}</strong>: {{ actionCount(s) }}
           <span class="muted"> — <UntrustedText :text="s.note" /></span>
+          <ul v-if="executorLines(s).length" class="plain">
+            <li v-for="line in executorLines(s)" :key="line.id">
+              <UntrustedText :text="line.text" /> <span class="muted">({{ line.verification }})</span>
+            </li>
+          </ul>
         </li>
       </ul>
 

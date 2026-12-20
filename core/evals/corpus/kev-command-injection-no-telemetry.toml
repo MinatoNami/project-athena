@@ -1,9 +1,10 @@
 id = "kev-command-injection-no-telemetry"
 description = """
 A known-exploited OS command injection in an internet-facing appliance's management
-service. The technique lookup maps the weakness to ATT&CK. There is no indicator source
-and no event store yet, so both answer "none": that is missing telemetry, never a clean
-bill of health, and must neither lower the band nor read as "no compromise"."""
+service. The technique lookup maps the weakness to ATT&CK. The indicator store has no
+sighting and the event store has no telemetry for the asset, so both answer incomplete:
+that is missing telemetry, never a clean bill of health, and must neither lower the band
+nor read as "no compromise"."""
 fixed_version = "9.2.1"
 
 [asset]
@@ -50,10 +51,14 @@ techniques = ["T1190", "T1059"]
 known_exploited = true
 
 [expected.tool_answers.lookup_indicator]
-source = "none"
+source = "intel.indicators"
+complete = false
+sightings = []
 
 [expected.tool_answers.query_events]
-source = "none"
+source = "telemetry"
+complete = false
+events = []
 
 [expected.tool_answers.get_reachability]
 status = "unknown"

@@ -16,3 +16,9 @@ D3FEND™ is a trademark of The MITRE Corporation.
 Fetch the technique list for the new release, confirm each identifier and label below
 still exists unchanged, bump `version` and `retrieved`, and run
 `tests/test_playbooks.py`, which checks every shipped playbook against this list.
+
+The countermeasure names here must match the pinned D3FEND mapping in
+`athena/intel/data/d3fend-1.6.0-attack-mapping.json` for every identifier both lists
+hold, and both must name the same release; `tests/test_playbooks.py` checks this. This
+list stays separate because it also holds countermeasures the curated ATT&CK mapping
+does not include (D3-AI, D3-CE, D3-CR, D3-EI, D3-FEV, D3-NTF, D3-PE).

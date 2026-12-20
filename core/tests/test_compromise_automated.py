@@ -441,6 +441,11 @@ def test_an_indicator_sighting_is_evidence_found_and_notifies_urgently(session):
     )
     assert notification.urgency == URGENT
     assert notification.kind == "finding.compromise_evidence"
+    incident = session.execute(
+        select(Finding).where(Finding.kind == "incident", Finding.asset_id == case.finding.asset_id)
+    ).scalar_one()
+    assert incident.detail["related_findings"] == [str(case.finding.id)]
+    assert incident.detail["rules"][0]["rule"] == "confirmed_compromise"
 
     use_event_source(FakeEvents({"complete": True, "events": [{"id": 1}], "covers_from": LONG_AGO}))
     assert evaluate_compromise(session, case.finding.id)["outcome"] == EVIDENCE_FOUND
