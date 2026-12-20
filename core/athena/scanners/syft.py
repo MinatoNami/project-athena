@@ -10,11 +10,13 @@ import structlog
 from athena.config import get_settings
 from athena.inventory.purl import parse_purl
 from athena.inventory.service import ObservedComponent
+from athena.scanners.egress import EgressAllowlist, internal_destination_from_url
 from athena.scanners.sandbox import Mount, SandboxResult, SandboxSpec, run_sandboxed
 
 log = structlog.get_logger(__name__)
 
 SYFT_TIMEOUT = 600
+IMAGE_SCAN_PURPOSE = "syft.image"
 
 ECOSYSTEM = {
     "python": "pypi", "npm": "npm", "go-module": "golang", "gem": "gem",
@@ -35,7 +37,6 @@ def scan_directory(path_in_volume: str, *, work_volume: str) -> tuple[SandboxRes
             image=get_settings().syft_image,
             command=["scan", f"dir:/scan/{path_in_volume}", "-o", "syft-json", "-q"],
             mounts=[Mount(volume=work_volume, target="/scan", read_only=True)],
-            network="none",
             timeout=SYFT_TIMEOUT,
         )
     )
@@ -51,6 +52,14 @@ def scan_directory(path_in_volume: str, *, work_volume: str) -> tuple[SandboxRes
 IMAGE_TMPFS = "256m"
 IMAGE_SCRATCH_ROOT = "/scratch"
 SCRATCH = "/tmp"  # noqa: S108
+
+
+def image_scan_egress(reference: str) -> EgressAllowlist:
+    return EgressAllowlist(
+        purpose=IMAGE_SCAN_PURPOSE,
+        destinations=(internal_destination_from_url(get_settings().docker_proxy_host),),
+        subject=reference,
+    )
 
 
 def scan_image(reference: str) -> tuple[SandboxResult, str | None]:
@@ -72,7 +81,7 @@ def scan_image(reference: str) -> tuple[SandboxResult, str | None]:
                         read_only=False,
                     )
                 ],
-                network=settings.sandbox_network,
+                egress=image_scan_egress(reference),
                 timeout=SYFT_TIMEOUT,
                 memory=settings.image_scan_memory,
                 tmpfs_size=IMAGE_TMPFS,
@@ -81,6 +90,7 @@ def scan_image(reference: str) -> tuple[SandboxResult, str | None]:
                     "HOME": sandbox_path,
                     "XDG_CACHE_HOME": sandbox_path,
                     "TMPDIR": sandbox_path,
+                    "SYFT_CHECK_FOR_APP_UPDATE": "false",
                 },
             )
         )

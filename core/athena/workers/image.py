@@ -74,6 +74,7 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
                 "components": count,
                 "reference": reference,
                 "by_digest": by_digest,
+                "sandbox_run": str(result.egress_run) if result.egress_run else None,
                 "warnings": len(warnings),
                 "notes": sorted(set(notes))[:10],
             },
