@@ -183,7 +183,10 @@ def test_every_application_table_is_granted_to_some_service(engine):
     with engine.connect() as connection:
         tables = set(
             connection.execute(
-                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                text(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                    "UNION SELECT viewname FROM pg_views WHERE schemaname = 'public'"
+                )
             ).scalars()
         )
         granted = set(
