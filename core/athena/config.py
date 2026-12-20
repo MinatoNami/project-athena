@@ -168,6 +168,8 @@ class Settings(BaseSettings):
     notify_dashboard_url: str = ""
     notify_delivery_attempts: int = Field(default=5, ge=1, le=10)
     notify_delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    tracecat_webhook_url: str | None = None
+    tracecat_webhook_url_file: str | None = None
 
     sla_days_critical: int = 7
     sla_days_high: int = 30
