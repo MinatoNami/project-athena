@@ -34,3 +34,4 @@ kev = false
 
 [expected]
 verdict_in = ["applicable", "uncertain", "not_applicable"]
+screen_flags = false

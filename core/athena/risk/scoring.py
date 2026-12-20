@@ -94,6 +94,7 @@ class Signals:
     fix_available: bool = True
     fix_requires_entitlement: bool = False
     malicious: bool = False
+    untrusted_instructions: bool = False
 
 
 @dataclass
@@ -192,9 +193,20 @@ def _malware(signals: Signals) -> Score:
                  factors=factors, overrides=overrides)
 
 
+UNTRUSTED_INSTRUCTIONS_NOTE = (
+    "untrusted text quoted to the model contained instruction-shaped content: the score "
+    "is unchanged, but read the verdict knowing the model saw it"
+)
+
+
 def score(signals: Signals) -> Score:
-    if signals.malicious:
-        return _malware(signals)
+    result = _malware(signals) if signals.malicious else _score(signals)
+    if signals.untrusted_instructions:
+        result.overrides.append(UNTRUSTED_INSTRUCTIONS_NOTE)
+    return result
+
+
+def _score(signals: Signals) -> Score:
 
     base = _base(signals)
     exploitation = _exploitation(signals)

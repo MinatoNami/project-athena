@@ -82,6 +82,7 @@ def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
             seed_facts=context["seed"],
             established=context["established"],
             advisory_describes_flaw=context["advisory_describes_flaw"],
+            finding_id=str(finding_id),
         )
 
     if not result.succeeded:
@@ -449,6 +450,7 @@ def signals_for(session, finding: Finding, verdict: Verdict) -> Signals:
         fix_available=bool(finding.fixed_version),
         fix_requires_entitlement=(finding.fix_channel or "standard") != "standard",
         malicious=bool(vulnerability and vulnerability.malicious),
+        untrusted_instructions=verdict.signal_value("untrusted_instructions") is True,
     )
 
 
