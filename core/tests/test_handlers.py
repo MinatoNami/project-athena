@@ -20,6 +20,7 @@ def test_every_scheduled_kind_has_a_handler():
         "scan.repository",
         "ingest.node_observation",
         "intel.poll.osv",
+        "intel.poll.csaf",
         "intel.poll.kev",
         "intel.poll.epss",
         "intel.enrich.vulnrichment",

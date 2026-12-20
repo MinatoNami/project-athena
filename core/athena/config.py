@@ -81,6 +81,13 @@ class Settings(BaseSettings):
 
     ai_mode: str = "local_only"
 
+    csaf_providers: str = ""
+    csaf_documents_per_poll: int = Field(default=500, ge=1)
+
+    @property
+    def csaf_provider_list(self) -> list[str]:
+        return [p.strip() for p in self.csaf_providers.split(",") if p.strip()]
+
     notify_max_per_window: int = 10
     notify_window_minutes: int = 60
     notify_quiet_hours: str = ""

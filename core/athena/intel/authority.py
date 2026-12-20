@@ -19,11 +19,14 @@ SOURCE_AUTHORITY: dict[str, Authority] = {
     "redhat": Authority.DISTRO_TRACKER,
     "suse": Authority.DISTRO_TRACKER,
     "alpine": Authority.DISTRO_TRACKER,
+    "rocky": Authority.DISTRO_TRACKER,
+    "alma": Authority.DISTRO_TRACKER,
     "osv": Authority.UPSTREAM_ADVISORY,
     "ghsa": Authority.UPSTREAM_ADVISORY,
     "pysec": Authority.UPSTREAM_ADVISORY,
     "nvd": Authority.NVD_CPE,
     "vendor": Authority.VENDOR_BULLETIN,
+    "csaf": Authority.VENDOR_BULLETIN,
 }
 
 
