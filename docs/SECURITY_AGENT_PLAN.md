@@ -123,26 +123,28 @@ Extension patterns used below:
 **0.3 Least-privilege database roles.**
 
 - **Build:**
-  - Give each service its own role: migrate (owner), api, worker, scheduler, signer and executor. Only migrate can alter tables or triggers, and every role gets only the DML it needs. `audit_event` is INSERT-only for all of them.
+  - Give each service its own role: migrate (owner), api, worker, scheduler, signer and executor. Only migrate can alter tables or triggers, and every role gets only the DML it needs. `audit_event` is append-only for all of them: SELECT and INSERT, never UPDATE, DELETE or TRUNCATE. SELECT is required because `record()` reads the chain head (`core/athena/audit/chain.py:44`) and the audit routes and `verify_chain()` read the table (`core/athena/api/routers/audit.py`). Roles that only append, such as the executor, may instead get a narrow `SECURITY DEFINER` append function with no direct table access.
   - Create the roles in the migrate step or `deploy/deploy.sh`, not a Postgres init script, because init scripts run only on an empty volume.
   - On existing installs the conditional grants in `core/athena/db/migrations/versions/0003_executor_role.py` already ran as no-ops, and 0003 grants only SELECT on `job` and INSERT on `audit_event` anyway. So migration `0022_roles_and_grants` re-grants explicitly, including SELECT and UPDATE on the new grants table.
 - **Touch:** `deploy/compose.yaml` (per-service credentials), `deploy/scripts/gen-secrets.sh`, and `athena doctor` failing when a role is missing.
-- **Tests:** connecting as each role, forbidden statements fail; for example, api cannot `DROP TRIGGER`, and the executor cannot write `finding`.
+- **Tests:** connecting as each role, forbidden statements fail; for example, api cannot `DROP TRIGGER`, and the executor cannot write `finding`. Under the deployed roles, audit appends succeed, `GET /audit` and `GET /audit/verify` pass, and `UPDATE` and `DELETE` on `audit_event` are denied.
 
 **0.4 A signer service and grants.**
 
 - **Build:**
   - A separate signer service holds `grant_private_key` and later the mandate key (3.5). Neither key is ever mounted into api or worker.
-  - The signer re-validates each approval rather than trusting database state alone. It checks the approver's role and fresh step-up, separation of duties, the finding and advisory revision, and the dry-run hash.
+  - The signer never treats rows the API can write as proof of approval. `step_up_at` and the approval rows are API-writable (`core/athena/api/routers/auth.py:146`), so a compromised API could forge them.
+  - Each approval carries an approver-signed proof: a WebAuthn assertion whose challenge is the hash of the action, target, parameters, finding and advisory revision, and dry-run digest. The signer verifies it against the approver's credential public key. That key is enrolled through a signer-owned table the api role can only read, with enrolment itself needing an existing admin proof.
+  - The signer also checks the approver's role from that signer-owned record, separation of duties, the finding and advisory revision, and the dry-run hash. Role and step-up state in the application tables are advisory only.
   - Grant fields: action, target (asset or node id), parameters, approver, change record id, a hash of the approved dry-run output, `issued_at`, expiry, nonce and `key_id`.
   - The signer signs the canonical JSON that `GrantVerifier` checks.
 - **Touch:** a new service in `deploy/compose.yaml`; the grants table in migration 0022.
-- **Tests:** a sign and verify round trip; refusal of expired, replayed, wrong-target, wrong-key and dry-run-mismatched grants; the signer refuses an approval row inserted directly into the database without a matching step-up record.
+- **Tests:** a sign and verify round trip; refusal of expired, replayed, wrong-target, wrong-key and dry-run-mismatched grants; the signer refuses an approval row inserted directly into the database without a valid approver-signed proof; a signer acceptance test connects as the api role, writes approval, session and `step_up_at` state however it likes, and confirms no grant is issued; proofs bound to a different action, target, parameters or dry-run digest are refused.
 
 **0.5 Executor skeleton.**
 
 - **Build:**
-  - Replace the idle loop in `executor/athena_executor/main.py`. The executor claims a grant, verifies it, and looks up the action in a registry inside `executor/athena_executor/`. It runs `plan` (dry-run) and checks that the output matches the grant's hash, then runs `apply`, then `verify`. `rollback` runs only when verify fails.
+  - Replace the idle loop in `executor/athena_executor/main.py`. The executor claims a grant, verifies it, and looks up the action in a registry inside `executor/athena_executor/`. It runs `plan` (dry-run) and checks that the output matches the grant's hash, then runs `apply`, then `verify`. `rollback` runs when `apply` errors, when verify fails, or on restart recovery of an interrupted apply (1.4).
   - Ship only `noop` at first.
 - **Egress:** the executor sits on the `internal: true` `private` network with no egress. Actions that need the outside world go through a dedicated egress proxy that enforces a per-action allowlist named in the grant, and logs every connection.
 - **Secrets:** the executor has no master key and no access to `secret`. It gets its own sealed store: operators submit connector credentials sealed to the executor's public key, so core can store them but never read them.
@@ -234,7 +236,11 @@ Extension patterns used below:
 - **Touch:** migration `0026_verification_runs`.
 - **Done when:** in the fixture estate, a vulnerable image goes through PR, rebuild and rescan to `resolved` end to end.
 
-**1.4 Rollback.** Every action has a rollback. It runs automatically when verify fails, including on a health regression within the action's window, or when a human triggers it from the UI. Both paths are audited.
+**1.4 Rollback and recovery.** Every reversible action has a rollback. It runs automatically when verify fails, including on a health regression within the action's window, or when a human triggers it from the UI. Both paths are audited.
+
+- **Failed or interrupted apply:** the executor records an `applying` state with the grant id before the first side effect. If `apply` errors, it runs `rollback` (compensate) at once. If the executor crashes, on restart it finds every grant left in `applying`, runs `verify` and then `rollback` as the action defines, and audits the outcome.
+- **Irreversible actions** (credential revocation, rotation, live secret validation) declare `reversible = false` in the registry. Their failed or interrupted applies are not compensated: they move to `needs_human`, alert, and keep the change record open until an operator reconciles it.
+- **Tests:** interrupt a reversible action after its first side effect, restart the executor, and confirm the target is restored and audited; an interrupted irreversible action ends in `needs_human` with no automatic rollback.
 
 **1.5 Outbound notifications and ticketing.** Add Slack, Telegram, email and webhook channels to `core/athena/notify/service.py`, which is in-app only today, so approvers are reached. Add ticket creation through a connector. Messages carry ids and links only, never secrets or untrusted text.
 
