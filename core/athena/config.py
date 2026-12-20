@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     master_key_file: str | None = None
     master_key: str | None = None
     node_signing_key_file: str | None = None
+    mandate_public_key_file: str | None = None
 
     bind_host: str = "0.0.0.0"  # noqa: S104
     bind_port: int = 8000

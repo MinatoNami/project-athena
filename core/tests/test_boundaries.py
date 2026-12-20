@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import re
 
 import pytest
 
@@ -288,3 +289,93 @@ def test_transitive_walk_sees_a_reach_into_the_ai_layer() -> None:
     reached = _transitive_core_imports([CORE_PACKAGE / "workers" / "investigate.py"])
     assert "athena.investigation" in reached
     assert "athena.llm" in reached
+
+
+SIGNER_PACKAGE = CORE_PACKAGE / "signer"
+MANDATE_PRIVATE_KEY_NAME = re.compile(
+    r"mandate[\W_]*(private|signing|secret)[\W_]*key", re.IGNORECASE
+)
+PRIVATE_KEY_LOADERS = frozenset(
+    {
+        "load_pem_private_key",
+        "load_der_private_key",
+        "load_ssh_private_key",
+        "Ed25519PrivateKey",
+        "from_private_bytes",
+        "private_bytes",
+        "task_signing_key",
+    }
+)
+
+
+def _outside_the_signer() -> list[pathlib.Path]:
+    return [
+        py
+        for py in _python_files(CORE_PACKAGE)
+        if SIGNER_PACKAGE not in py.parents and "__pycache__" not in py.parts
+    ]
+
+
+def _private_key_loads(source: str) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name) and node.id in PRIVATE_KEY_LOADERS:
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute) and node.attr in PRIVATE_KEY_LOADERS:
+            found.add(node.attr)
+        elif isinstance(node, ast.alias) and node.name.rpartition(".")[2] in PRIVATE_KEY_LOADERS:
+            found.add(node.name)
+    return found
+
+
+def _mandate_key_offences(source: str) -> set[str]:
+    offences = {match.group(0) for match in MANDATE_PRIVATE_KEY_NAME.finditer(source)}
+    if "mandate" in source.lower():
+        offences |= _private_key_loads(source)
+    return offences
+
+
+def test_no_core_module_outside_the_signer_touches_a_mandate_private_key() -> None:
+    offenders = {
+        str(py.relative_to(CORE_PACKAGE)): sorted(found)
+        for py in _outside_the_signer()
+        if (found := _mandate_key_offences(py.read_text(encoding="utf-8")))
+    }
+    assert not offenders, (
+        f"{offenders}: only the signer service holds the mandate private key; workers "
+        "verify mandates with the pinned public key"
+    )
+
+
+def test_the_mandate_module_is_checked() -> None:
+    assert CORE_PACKAGE / "investigation" / "mandate.py" in _outside_the_signer()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "MANDATE_PRIVATE_KEY_FILE = '/run/secrets/mandate'",
+        "path = settings.mandate_signing_key_file",
+        "key = os.environ['ATHENA_MANDATE_SECRET_KEY']",
+        "from cryptography.hazmat.primitives.serialization import load_pem_private_key\n"
+        "def sign_mandate(raw): return load_pem_private_key(raw, None)",
+        "from cryptography.hazmat.primitives.asymmetric import ed25519\n"
+        "mandate_key = ed25519.Ed25519PrivateKey.generate()",
+        "from athena.nodes.keys import task_signing_key\nmandate = task_signing_key().sign(b'')",
+    ],
+)
+def test_mandate_key_detector_catches_the_usual_routes(source: str) -> None:
+    assert _mandate_key_offences(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from cryptography.hazmat.primitives.serialization import load_pem_public_key\n"
+        "mandate_public_key_file = None\nkey = load_pem_public_key(b'')",
+        "from cryptography.hazmat.primitives.serialization import load_pem_private_key\n"
+        "node_key = load_pem_private_key(b'', None)",
+    ],
+)
+def test_mandate_key_detector_allows_public_keys_and_unrelated_private_keys(source: str) -> None:
+    assert not _mandate_key_offences(source)
