@@ -26,6 +26,7 @@ from athena.workers import (
     repository,  # noqa: F401
     rescore,  # noqa: F401
     suppression_jobs,  # noqa: F401
+    telemetry_jobs,  # noqa: F401
 )
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
