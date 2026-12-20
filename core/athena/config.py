@@ -80,7 +80,10 @@ class Settings(BaseSettings):
     image_scan_memory: str = "3g"
     sandbox_network: str = "athena-sandbox"
     sandbox_egress_proxy: str = "egress-proxy:3128"
-    sandbox_egress_allow: str = "github.com,gitlab.com,bitbucket.org"
+    sandbox_egress_allow: str = (
+        "github.com,gitlab.com,bitbucket.org,"
+        "registry.npmjs.org,pypi.org,files.pythonhosted.org,proxy.golang.org,sum.golang.org"
+    )
     sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
     sandbox_egress_bind_port: int = 3128
     executor_egress_bind_host: str = "0.0.0.0"  # noqa: S104
@@ -135,6 +138,11 @@ class Settings(BaseSettings):
     )
     patch_fetch_timeout: int = Field(default=900, ge=60)
     patch_test_timeout: int = Field(default=1800, ge=60)
+
+    forge_hosts: str = "github.com=github,gitlab.com=gitlab"
+    forge_read_token_file: str | None = None
+    forge_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    forge_max_pages: int = Field(default=10, ge=1, le=50)
 
     @field_validator(
         "gitleaks_image", "trivy_image", "syft_image", "git_image",
