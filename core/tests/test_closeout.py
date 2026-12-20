@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 import secrets
-import sys
-import types
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -209,8 +207,7 @@ def test_an_untouched_range_verifies_from_its_anchor(session):
 
 
 def test_without_the_catalogue_techniques_show_as_bare_ids(session):
-    catalogue = load_catalogue("athena.intel.no_such_catalogue")
-    assert catalogue.available is False
+    catalogue = BareCatalogue()
     finding = _finding(
         session, _asset(session), detail={"attack": ["T1059.001"], "d3fend": ["D3-PSA"]}
     )
@@ -232,43 +229,75 @@ def test_without_the_catalogue_techniques_show_as_bare_ids(session):
     assert [c["id"] for c in attack["countermeasures"]] == ["D3-PSA"]
     text = render_markdown(report)
     assert "T1059.001 | not available" in text
-    assert "not installed" in text
+    assert "not loaded" in text
 
 
-def test_the_catalogue_module_resolves_names_and_countermeasures_when_present(session, monkeypatch):
-    module = types.ModuleType("athena.intel.attack")
-    names = {"T1046": {"name": "Network Service Discovery", "tactics": ["discovery"]}}
-    module.technique = lambda tid: names[tid]
-    module.countermeasures_for = lambda tid: (
-        [{"id": "D3-NTA", "name": "Network Traffic Analysis"}, "not-an-id"]
-        if tid == "T1046"
-        else []
-    )
-    monkeypatch.setitem(sys.modules, "athena.intel.attack", module)
+def test_a_t1486_finding_reports_the_pinned_technique_and_countermeasures(session):
     catalogue = load_catalogue()
     assert catalogue.available is True
-    finding = _finding(session, _asset(session), detail={"tags": ["attack.t1046", "attack.t9999"]})
+    assert "ATT&CK" in catalogue.source
+    finding = _finding(session, _asset(session), detail={"tags": ["attack.t1486", "attack.t9999"]})
 
-    attack = _report(session, finding, catalogue=catalogue)["attack"]
+    report = _report(session, finding, catalogue=catalogue)
 
+    attack = report["attack"]
     assert [(t["id"], t["name"], t["resolved"]) for t in attack["techniques"]] == [
-        ("T1046", "Network Service Discovery", True),
+        ("T1486", "Data Encrypted for Impact", True),
         ("T9999", None, False),
     ]
-    assert attack["techniques"][0]["tactics"] == ["discovery"]
+    assert attack["techniques"][0]["tactics"] == ["impact"]
+    assert attack["techniques"][0]["countermeasures"] == ["D3-FAPA", "D3-NI", "D3-PT"]
     assert attack["countermeasures"] == [
         {
-            "id": "D3-NTA",
-            "name": "Network Traffic Analysis",
-            "for_techniques": ["T1046"],
+            "id": "D3-FAPA",
+            "name": "File Access Pattern Analysis",
+            "for_techniques": ["T1486"],
             "declared_by": [],
+        },
+        {
+            "id": "D3-NI",
+            "name": "Network Isolation",
+            "for_techniques": ["T1486"],
+            "declared_by": [],
+        },
+        {
+            "id": "D3-PT",
+            "name": "Process Termination",
+            "for_techniques": ["T1486"],
+            "declared_by": [],
+        },
+    ]
+    text = render_markdown(report)
+    assert "T1486 | Data Encrypted for Impact | impact | D3-FAPA, D3-NI, D3-PT" in text
+    assert "D3-NI | Network Isolation" in text
+
+
+def test_a_declared_countermeasure_is_named_from_the_pinned_mapping(session):
+    finding = _finding(session, _asset(session), detail={"d3fend": ["D3-NI"]})
+
+    attack = _report(session, finding, catalogue=load_catalogue())["attack"]
+
+    assert attack["countermeasures"] == [
+        {
+            "id": "D3-NI",
+            "name": "Network Isolation",
+            "for_techniques": [],
+            "declared_by": [f"finding:{finding.id}"],
         }
     ]
 
 
-def test_a_module_without_a_lookup_falls_back_to_bare_ids(monkeypatch):
-    monkeypatch.setitem(sys.modules, "athena.intel.attack", types.ModuleType("athena.intel.attack"))
-    assert load_catalogue().available is False
+def test_pinned_data_that_fails_to_load_falls_back_to_bare_ids(monkeypatch):
+    from athena.closeout import catalogue as module
+    from athena.intel.pinned import PinnedDataError
+
+    def broken():
+        raise PinnedDataError("attack.json: sha256 mismatch")
+
+    monkeypatch.setattr(module.attack, "catalogue", broken)
+    found = load_catalogue()
+    assert found.available is False
+    assert "sha256 mismatch" in found.reason
 
 
 def test_technique_ids_are_validated_before_use():
