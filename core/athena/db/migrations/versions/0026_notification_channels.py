@@ -15,7 +15,7 @@ def upgrade() -> None:
             id              uuid PRIMARY KEY,
             name            text NOT NULL UNIQUE,
             kind            varchar(16) NOT NULL
-                            CHECK (kind IN ('slack','telegram','email','webhook')),
+                            CHECK (kind IN ('slack','telegram','email','webhook','ticket_webhook')),
             host            text NOT NULL,
             settings        jsonb NOT NULL DEFAULT '{}'::jsonb,
             min_urgency     varchar(16) NOT NULL DEFAULT 'urgent'
@@ -37,7 +37,9 @@ def upgrade() -> None:
             id              uuid PRIMARY KEY,
             channel_id      uuid NOT NULL REFERENCES notification_channel(id) ON DELETE CASCADE,
             notification_id uuid REFERENCES notification(id) ON DELETE SET NULL,
-            purpose         varchar(16) NOT NULL CHECK (purpose IN ('notification','test')),
+            finding_id      uuid REFERENCES finding(id) ON DELETE SET NULL,
+            purpose         varchar(16) NOT NULL
+                            CHECK (purpose IN ('notification','test','ticket')),
             state           varchar(16) NOT NULL DEFAULT 'pending'
                             CHECK (state IN ('pending','delivered','failed','cancelled')),
             attempts        integer NOT NULL DEFAULT 0,
@@ -55,6 +57,11 @@ def upgrade() -> None:
         "CREATE UNIQUE INDEX notification_delivery_once "
         "ON notification_delivery (channel_id, notification_id) "
         "WHERE notification_id IS NOT NULL"
+    )
+    op.execute(
+        "CREATE UNIQUE INDEX notification_delivery_one_ticket "
+        "ON notification_delivery (channel_id, finding_id) "
+        "WHERE purpose = 'ticket'"
     )
     op.execute(
         "CREATE INDEX notification_delivery_channel_recent "

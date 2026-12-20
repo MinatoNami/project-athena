@@ -14,9 +14,14 @@ from sqlalchemy.orm import Session
 from athena.config import get_settings
 from athena.crypto.envelope import seal, unseal
 from athena.db.base import session_scope
-from athena.db.models import Notification, NotificationChannel, NotificationDelivery
+from athena.db.models import Finding, Notification, NotificationChannel, NotificationDelivery
 from athena.notify import channels
-from athena.notify.message import MessageFacts, facts_for_notification, facts_for_test
+from athena.notify.message import (
+    MessageFacts,
+    facts_for_finding,
+    facts_for_notification,
+    facts_for_test,
+)
 from athena.notify.transport import DeliveryError, EgressRefused, Transport, get_transport
 from athena.queue import enqueue
 
@@ -90,7 +95,10 @@ def _qualifies(channel: NotificationChannel, urgency: str) -> bool:
 
 def fan_out(session: Session, notification: Notification) -> int:
     enabled = session.execute(
-        select(NotificationChannel).where(NotificationChannel.disabled_at.is_(None))
+        select(NotificationChannel).where(
+            NotificationChannel.disabled_at.is_(None),
+            NotificationChannel.kind.in_(channels.NOTIFY_KINDS),
+        )
     ).scalars()
     attempts = get_settings().notify_delivery_attempts
     queued = 0
@@ -132,6 +140,38 @@ def queue_test(session: Session, channel: NotificationChannel) -> NotificationDe
     return delivery
 
 
+def queue_ticket(
+    session: Session, channel: NotificationChannel, finding: Finding
+) -> tuple[NotificationDelivery, bool]:
+    delivery_id = session.execute(
+        insert(NotificationDelivery)
+        .values(
+            id=uuid.uuid4(),
+            channel_id=channel.id,
+            finding_id=finding.id,
+            purpose="ticket",
+            max_attempts=get_settings().notify_delivery_attempts,
+        )
+        .on_conflict_do_nothing(
+            index_elements=["channel_id", "finding_id"],
+            index_where=NotificationDelivery.purpose == "ticket",
+        )
+        .returning(NotificationDelivery.id)
+    ).scalar_one_or_none()
+    if delivery_id is None:
+        existing = session.execute(
+            select(NotificationDelivery).where(
+                NotificationDelivery.channel_id == channel.id,
+                NotificationDelivery.finding_id == finding.id,
+                NotificationDelivery.purpose == "ticket",
+            )
+        ).scalar_one()
+        return existing, False
+    delivery = session.get(NotificationDelivery, delivery_id)
+    _enqueue_delivery(session, delivery)
+    return delivery, True
+
+
 @dataclass(frozen=True)
 class _Attempt:
     kind: str
@@ -163,6 +203,12 @@ def _prepare(session: Session, delivery_id: uuid.UUID) -> _Attempt | dict[str, A
 
     if delivery.purpose == "test":
         facts = facts_for_test(delivery.id)
+    elif delivery.purpose == "ticket":
+        finding = session.get(Finding, delivery.finding_id) if delivery.finding_id else None
+        if finding is None:
+            _finish(delivery, "cancelled", "finding no longer exists")
+            return {"cancelled": "finding no longer exists"}
+        facts = facts_for_finding(finding)
     else:
         notification = (
             session.get(Notification, delivery.notification_id)

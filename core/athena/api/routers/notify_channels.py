@@ -9,12 +9,18 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from athena.api.deps import Principal, administer_with_step_up, can_administer, db
+from athena.api.deps import (
+    Principal,
+    administer_with_step_up,
+    can_administer,
+    can_operate,
+    db,
+)
 from athena.audit import record
 from athena.crypto.envelope import MasterKeyUnavailable
-from athena.db.models import NotificationChannel, NotificationDelivery
-from athena.notify.channels import InvalidChannel
-from athena.notify.outbound import create_channel, queue_test
+from athena.db.models import Finding, NotificationChannel, NotificationDelivery
+from athena.notify.channels import TICKET_KINDS, InvalidChannel
+from athena.notify.outbound import create_channel, queue_test, queue_ticket
 
 router = APIRouter(prefix="/notify/channels", tags=["notifications"])
 
@@ -23,7 +29,7 @@ class ChannelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
-    kind: Literal["slack", "telegram", "email", "webhook"]
+    kind: Literal["slack", "telegram", "email", "webhook", "ticket_webhook"]
     min_urgency: Literal["urgent", "routine"] = "urgent"
     config: dict[str, Any] = Field(default_factory=dict)
 
@@ -45,10 +51,17 @@ def _view(channel: NotificationChannel) -> dict[str, Any]:
     }
 
 
+class TicketRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: uuid.UUID
+
+
 def _delivery_view(delivery: NotificationDelivery) -> dict[str, Any]:
     return {
         "id": str(delivery.id),
         "notification_id": str(delivery.notification_id) if delivery.notification_id else None,
+        "finding_id": str(delivery.finding_id) if delivery.finding_id else None,
         "purpose": delivery.purpose,
         "state": delivery.state,
         "attempts": delivery.attempts,
@@ -78,6 +91,22 @@ def list_channels(
         select(NotificationChannel).order_by(NotificationChannel.created_at)
     ).scalars()
     return [_view(c) for c in rows]
+
+
+@router.get("/ticketing")
+def list_ticket_connectors(
+    _: Principal = Depends(can_operate),
+    session: Session = Depends(db),
+) -> list[dict[str, Any]]:
+    rows = session.execute(
+        select(NotificationChannel)
+        .where(
+            NotificationChannel.kind.in_(TICKET_KINDS),
+            NotificationChannel.disabled_at.is_(None),
+        )
+        .order_by(NotificationChannel.name)
+    ).scalars()
+    return [{"id": str(c.id), "name": c.name, "host": c.host} for c in rows]
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -176,3 +205,30 @@ def list_deliveries(
         .limit(limit)
     ).scalars()
     return [_delivery_view(d) for d in rows]
+
+
+@router.post("/{channel_id}/tickets", status_code=status.HTTP_202_ACCEPTED)
+def request_ticket(
+    channel_id: uuid.UUID,
+    body: TicketRequest,
+    principal: Principal = Depends(can_operate),
+    session: Session = Depends(db),
+) -> dict[str, Any]:
+    channel = _channel(session, channel_id)
+    if channel.kind not in TICKET_KINDS:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The channel is not a ticket connector")
+    if channel.disabled_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The channel is disabled")
+    finding = session.get(Finding, body.finding_id)
+    if finding is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such finding")
+    delivery, created = queue_ticket(session, channel, finding)
+    if created:
+        record(
+            session,
+            actor=principal.actor,
+            action="TICKET_REQUESTED",
+            subject=f"finding:{finding.id}",
+            detail={"channel": str(channel.id), "delivery": str(delivery.id)},
+        )
+    return {**_delivery_view(delivery), "already_requested": not created}

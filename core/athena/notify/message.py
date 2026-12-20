@@ -9,16 +9,20 @@ from athena.config import get_settings
 
 GENERIC_KIND = "notification"
 TEST_KIND = "channel.test"
+TICKET_KIND = "finding.ticket"
 
 KIND_HEADLINES: dict[str, str] = {
     "finding.assessed": "A finding was assessed and needs attention",
     "finding.compromise_assessment": "A possible compromise needs assessing",
     "suppression.invalidated": "A finding you set aside is back",
     TEST_KIND: "Test message: this channel is connected to Athena",
+    TICKET_KIND: "Athena asks for a ticket for a finding",
     GENERIC_KIND: "Athena has a new notification",
 }
 
-SEVERITIES = ("urgent", "routine")
+URGENCIES = ("urgent", "routine")
+RISK_BANDS = ("critical", "high", "medium", "low", "informational", "unscored")
+SEVERITIES = URGENCIES + RISK_BANDS
 
 _SAFE_LINK = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~/-]*)?$")
 
@@ -79,7 +83,7 @@ def dashboard_link(reference: str) -> str | None:
 def facts_for_notification(notification) -> MessageFacts:
     reference = str(uuid.UUID(str(notification.id)))
     kind = notification.kind if notification.kind in KIND_HEADLINES else GENERIC_KIND
-    severity = notification.urgency if notification.urgency in SEVERITIES else "routine"
+    severity = notification.urgency if notification.urgency in URGENCIES else "routine"
     count = notification.occurrence_count
     occurrences = count if type(count) is int and count >= 0 else 0
     return MessageFacts(
@@ -88,6 +92,19 @@ def facts_for_notification(notification) -> MessageFacts:
         severity=severity,
         occurrences=occurrences,
         link=dashboard_link(reference),
+    )
+
+
+def facts_for_finding(finding) -> MessageFacts:
+    reference = str(uuid.UUID(str(finding.id)))
+    band = finding.risk_band if finding.risk_band in RISK_BANDS else "unscored"
+    base = _dashboard_base()
+    return MessageFacts(
+        reference=reference,
+        kind=TICKET_KIND,
+        severity=band,
+        occurrences=1,
+        link=f"{base}/findings/{reference}" if base else None,
     )
 
 

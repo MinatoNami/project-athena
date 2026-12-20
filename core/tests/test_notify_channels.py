@@ -423,3 +423,78 @@ def test_channel_mutations_need_a_fresh_step_up(app, session):
         response = client.post(path, json=_create_body())
         assert response.status_code == 403, path
         assert response.json()["detail"] == STEP_UP_REQUIRED
+
+
+def test_an_operator_requests_one_ticket_per_finding(app, session, cleanup):
+    from tests.test_control import _make_finding
+
+    finding, asset, component, vulnerability = _make_finding(session)
+    session.commit()
+    channel_id = _committed_channel(session.get_bind(), cleanup, kind="ticket_webhook")
+    notify_only = _committed_channel(session.get_bind(), cleanup, kind="webhook")
+    client = _signed_in(app, session, "operator")
+
+    connectors = client.get("/api/v1/notify/channels/ticketing").json()
+    assert str(channel_id) in {c["id"] for c in connectors}
+    assert str(notify_only) not in {c["id"] for c in connectors}
+
+    path = f"/api/v1/notify/channels/{channel_id}/tickets"
+    first = client.post(path, json={"finding_id": str(finding.id)})
+    assert first.status_code == 202, first.text
+    again = client.post(path, json={"finding_id": str(finding.id)})
+    assert again.json()["id"] == first.json()["id"]
+    assert again.json()["already_requested"] is True
+    refused = client.post(
+        f"/api/v1/notify/channels/{notify_only}/tickets", json={"finding_id": str(finding.id)}
+    )
+    assert refused.status_code == 409
+
+    transport = FakeTransport()
+    assert deliver(first.json()["id"], transport=transport)["delivered"] is True
+    sent = transport.posts[0]["body"].decode()
+    assert str(finding.id) in sent
+    assert finding.vulnerability_id not in sent
+
+    session.expire_all()
+    audited = (
+        session.execute(
+            select(AuditEvent.action).where(AuditEvent.subject == f"finding:{finding.id}")
+        )
+        .scalars()
+        .all()
+    )
+    assert audited.count("TICKET_REQUESTED") == 1
+
+    session.delete(asset)
+    session.flush()
+    session.delete(component)
+    session.delete(vulnerability)
+    session.commit()
+
+
+def test_ticket_connectors_get_no_notifications(session):
+    create_channel(
+        session,
+        name=f"tickets-{uuid.uuid4().hex[:8]}",
+        kind="ticket_webhook",
+        min_urgency="routine",
+        raw=CONFIGS["ticket_webhook"],
+        actor="user:test",
+    )
+    notification = emit(
+        session,
+        kind="finding.assessed",
+        group_key=f"g:{uuid.uuid4()}",
+        title="t",
+        body="b",
+        urgency="urgent",
+    )
+    session.flush()
+    assert outbound.fan_out(session, notification) == 0
+
+
+def test_viewers_cannot_request_tickets(app, session):
+    client = _signed_in(app, session, "viewer")
+    assert client.get("/api/v1/notify/channels/ticketing").status_code == 403
+    path = f"/api/v1/notify/channels/{uuid.uuid4()}/tickets"
+    assert client.post(path, json={"finding_id": str(uuid.uuid4())}).status_code == 403

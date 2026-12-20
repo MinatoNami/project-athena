@@ -12,10 +12,18 @@ from urllib.parse import urlsplit
 from pydantic import TypeAdapter, ValidationError
 
 from athena.api.types import AccountEmail
-from athena.notify.message import MessageFacts, render_payload, render_subject, render_text
+from athena.notify.message import (
+    TEST_KIND,
+    MessageFacts,
+    render_payload,
+    render_subject,
+    render_text,
+)
 from athena.notify.transport import MailEnvelope, Transport, require_host
 
-KINDS = ("slack", "telegram", "email", "webhook")
+NOTIFY_KINDS = ("slack", "telegram", "email", "webhook")
+TICKET_KINDS = ("ticket_webhook",)
+KINDS = NOTIFY_KINDS + TICKET_KINDS
 
 SLACK_HOST = "hooks.slack.com"
 TELEGRAM_HOST = "api.telegram.org"
@@ -145,7 +153,7 @@ def validate(kind: str, raw: dict[str, Any]) -> ChannelConfig:
         }
         return ChannelConfig(host=host, settings=settings, secret={"password": password})
 
-    if kind == "webhook":
+    if kind in ("webhook", "ticket_webhook"):
         url, host = _https_url(_text(raw, "url"), name="url")
         signing_secret = _text(raw, "signing_secret", limit=512)
         if len(signing_secret) < MIN_SIGNING_SECRET:
@@ -169,6 +177,14 @@ def sign(signing_secret: str, timestamp: str, body: bytes) -> str:
 
 def _json(value: dict[str, Any]) -> bytes:
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _webhook_event(kind: str, facts: MessageFacts) -> str:
+    if facts.kind == TEST_KIND:
+        return "athena.test"
+    if kind == "ticket_webhook":
+        return "athena.ticket.create"
+    return "athena.notification"
 
 
 def send(
@@ -218,8 +234,9 @@ def send(
         transport.send_mail(mail)
         return SendResult(status=None, payload_sha256=_digest(text.encode("utf-8")))
 
-    if kind == "webhook":
-        body = _json({"event": "athena.notification", **render_payload(facts)})
+    if kind in ("webhook", "ticket_webhook"):
+        event = _webhook_event(kind, facts)
+        body = _json({"event": event, **render_payload(facts)})
         timestamp = str(int(time.time()))
         headers = {
             **json_headers,

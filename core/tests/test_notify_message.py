@@ -14,6 +14,7 @@ from athena.notify.message import (
     GENERIC_KIND,
     MessageFacts,
     UnsafeMessage,
+    facts_for_finding,
     facts_for_notification,
     facts_for_test,
     render_payload,
@@ -43,6 +44,7 @@ CONFIGS = {
         "recipients": ["oncall@example.com"],
     },
     "webhook": {"url": WEBHOOK_URL, "signing_secret": SIGNING},
+    "ticket_webhook": {"url": WEBHOOK_URL, "signing_secret": SIGNING},
 }
 
 SECRETS = (SLACK_URL, "slacksecretvalue123", BOT_TOKEN, SIGNING, "urlsecretvalue", SMTP_PASSWORD)
@@ -175,7 +177,7 @@ def test_no_link_without_a_safe_dashboard_url(monkeypatch):
 
 def test_the_webhook_is_signed_over_timestamp_and_body():
     transport = FakeTransport()
-    _send("webhook", facts_for_test(uuid.uuid4()), transport)
+    _send("webhook", facts_for_notification(_hostile_notification()), transport)
     [post] = transport.posts
     timestamp = post["headers"][channels.TIMESTAMP_HEADER]
     expected = hmac.new(
@@ -294,3 +296,32 @@ def test_the_delivery_job_is_registered_and_not_user_enqueueable():
 
     assert DELIVER_JOB in known_kinds()
     assert DELIVER_JOB not in USER_ENQUEUEABLE
+
+
+def test_a_ticket_carries_the_finding_id_band_and_link_only():
+    finding = SimpleNamespace(
+        id=uuid.uuid4(),
+        risk_band="high",
+        vulnerability_id=HOSTILE_TITLE,
+        group_key=HOSTILE_TITLE,
+    )
+    transport = FakeTransport()
+    _send("ticket_webhook", facts_for_finding(finding), transport)
+    [post] = transport.posts
+    sent = json.loads(post["body"])
+    assert sent["event"] == "athena.ticket.create"
+    assert sent["reference"] == str(finding.id)
+    assert sent["severity"] == "high"
+    assert sent["link"] == f"https://athena.example.com/findings/{finding.id}"
+    assert HOSTILE_TITLE not in post["body"].decode()
+
+
+def test_an_unscored_or_odd_band_is_reported_as_unscored():
+    finding = SimpleNamespace(id=uuid.uuid4(), risk_band="<b>")
+    assert facts_for_finding(finding).severity == "unscored"
+
+
+def test_a_test_message_to_a_ticket_connector_does_not_open_a_ticket():
+    transport = FakeTransport()
+    _send("ticket_webhook", facts_for_test(uuid.uuid4()), transport)
+    assert json.loads(transport.posts[0]["body"])["event"] == "athena.test"
