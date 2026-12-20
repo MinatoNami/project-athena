@@ -29,8 +29,8 @@ while [[ $# -gt 0 ]]; do
         --no-docker) DOCKER_PROXY=""; shift ;;
         --auth-journal) AUTH_JOURNAL=on; shift ;;
         --no-auth-journal) AUTH_JOURNAL=off; shift ;;
-        --user-path) USER_PATHS+=("${2:-}"); USER_PATHS_MODE=set; shift 2 ;;
-        --no-user-paths) USER_PATHS_MODE=clear; shift ;;
+        --user-path) USER_PATHS+=("${2:-}"); USER_PATHS_MODE="set"; shift 2 ;;
+        --no-user-paths) USER_PATHS_MODE="clear"; shift ;;
         --bundle) BUNDLE="$2"; shift 2 ;;
         --release-tag) RELEASE_TAG="$2"; shift 2 ;;
         --identity-file) IDENTITY_FILE="$2"; shift 2 ;;
