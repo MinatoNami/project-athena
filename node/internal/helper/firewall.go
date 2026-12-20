@@ -22,36 +22,67 @@ type Firewall struct {
 }
 
 type firewallParams struct {
-	Address   string `json:"address"`
+	CIDR      string `json:"cidr"`
 	Direction string `json:"direction"`
 }
+
+type indicatorParams struct {
+	Indicator string `json:"indicator"`
+	Direction string `json:"direction"`
+}
+
+type hookSpec struct {
+	chain string
+	match string
+}
+
+var (
+	inboundHook  = hookSpec{chain: "input", match: "saddr"}
+	outboundHook = hookSpec{chain: "output", match: "daddr"}
+)
 
 type firewallOp struct {
 	fw      *Firewall
 	grantID string
 	network *net.IPNet
-	chain   string
-	hook    string
-	match   string
+	hooks   []hookSpec
+}
+
+type IndicatorBlock struct {
+	Firewall *Firewall
+}
+
+func (i *IndicatorBlock) Prepare(grantID string, raw json.RawMessage) (Operation, error) {
+	var p indicatorParams
+	if err := decodeParams(raw, &p, "indicator", "direction"); err != nil {
+		return nil, err
+	}
+	return i.Firewall.prepare(grantID, p.Indicator, p.Direction)
 }
 
 func (f *Firewall) Prepare(grantID string, raw json.RawMessage) (Operation, error) {
 	var p firewallParams
-	if err := decodeParams(raw, &p, "address", "direction"); err != nil {
+	if err := decodeParams(raw, &p, "cidr", "direction"); err != nil {
 		return nil, err
 	}
-	network, err := ParseBlockAddress(p.Address)
+	return f.prepare(grantID, p.CIDR, p.Direction)
+}
+
+func (f *Firewall) prepare(grantID, address, direction string) (Operation, error) {
+	network, err := ParseBlockAddress(address)
 	if err != nil {
 		return nil, err
 	}
 	op := &firewallOp{fw: f, grantID: grantID, network: network}
-	switch p.Direction {
+	switch direction {
 	case "inbound":
-		op.chain, op.hook, op.match = "input", "input", "saddr"
+		op.hooks = []hookSpec{inboundHook}
 	case "outbound":
-		op.chain, op.hook, op.match = "output", "output", "daddr"
+		op.hooks = []hookSpec{outboundHook}
+	case "both":
+		op.hooks = []hookSpec{inboundHook, outboundHook}
 	default:
-		return nil, refuse("direction must be inbound or outbound")
+		return nil, refuse("direction must be inbound, outbound or both")
 	}
 	return op, nil
 }
@@ -134,13 +165,17 @@ func (o *firewallOp) Apply() error {
 	if _, err := o.fw.Run.Run("nft", "add", "table", "inet", nftTable); err != nil {
 		return err
 	}
-	if _, err := o.fw.Run.Run("nft", "add", "chain", "inet", nftTable, o.chain,
-		"{", "type", "filter", "hook", o.hook, "priority", "0", ";", "policy", "accept", ";", "}"); err != nil {
-		return err
+	for _, h := range o.hooks {
+		if _, err := o.fw.Run.Run("nft", "add", "chain", "inet", nftTable, h.chain,
+			"{", "type", "filter", "hook", h.chain, "priority", "0", ";", "policy", "accept", ";", "}"); err != nil {
+			return err
+		}
+		if _, err := o.fw.Run.Run("nft", "add", "rule", "inet", nftTable, h.chain,
+			o.family(), h.match, o.network.String(), "drop", "comment", strconv.Quote(o.comment())); err != nil {
+			return err
+		}
 	}
-	_, err := o.fw.Run.Run("nft", "add", "rule", "inet", nftTable, o.chain,
-		o.family(), o.match, o.network.String(), "drop", "comment", strconv.Quote(o.comment()))
-	return err
+	return nil
 }
 
 type nftListing struct {
@@ -153,8 +188,8 @@ type nftListing struct {
 	} `json:"nftables"`
 }
 
-func (o *firewallOp) handles() ([]int64, error) {
-	out, err := o.fw.Run.Run("nft", "-j", "-a", "list", "chain", "inet", nftTable, o.chain)
+func (o *firewallOp) handles(chain string) ([]int64, error) {
+	out, err := o.fw.Run.Run("nft", "-j", "-a", "list", "chain", "inet", nftTable, chain)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +199,7 @@ func (o *firewallOp) handles() ([]int64, error) {
 	}
 	var found []int64
 	for _, item := range listing.Nftables {
-		if item.Rule != nil && item.Rule.Chain == o.chain && item.Rule.Comment == o.comment() {
+		if item.Rule != nil && item.Rule.Chain == chain && item.Rule.Comment == o.comment() {
 			found = append(found, item.Rule.Handle)
 		}
 	}
@@ -172,33 +207,43 @@ func (o *firewallOp) handles() ([]int64, error) {
 }
 
 func (o *firewallOp) Verify() (bool, error) {
-	found, err := o.handles()
-	if err != nil {
-		return false, err
+	for _, h := range o.hooks {
+		found, err := o.handles(h.chain)
+		if err != nil {
+			return false, err
+		}
+		if len(found) != 1 {
+			return false, nil
+		}
 	}
-	return len(found) == 1, nil
+	return true, nil
 }
 
 func (o *firewallOp) Rollback(json.RawMessage) error {
-	found, err := o.handles()
-	if err != nil {
-		if _, tableErr := o.fw.Run.Run("nft", "list", "table", "inet", nftTable); tableErr != nil {
-			return nil
-		}
-		return err
+	if _, err := o.fw.Run.Run("nft", "list", "table", "inet", nftTable); err != nil {
+		return nil
 	}
-	for _, handle := range found {
-		if _, err := o.fw.Run.Run("nft", "delete", "rule", "inet", nftTable, o.chain,
-			"handle", strconv.FormatInt(handle, 10)); err != nil {
+	for _, h := range o.hooks {
+		found, err := o.handles(h.chain)
+		if err != nil {
+			if _, chainErr := o.fw.Run.Run("nft", "list", "chain", "inet", nftTable, h.chain); chainErr != nil {
+				continue
+			}
 			return err
 		}
-	}
-	remaining, err := o.handles()
-	if err != nil {
-		return err
-	}
-	if len(remaining) != 0 {
-		return fmt.Errorf("the block rule is still present after removal")
+		for _, handle := range found {
+			if _, err := o.fw.Run.Run("nft", "delete", "rule", "inet", nftTable, h.chain,
+				"handle", strconv.FormatInt(handle, 10)); err != nil {
+				return err
+			}
+		}
+		remaining, err := o.handles(h.chain)
+		if err != nil {
+			return err
+		}
+		if len(remaining) != 0 {
+			return fmt.Errorf("the block rule is still present in %s after removal", h.chain)
+		}
 	}
 	return nil
 }

@@ -84,6 +84,11 @@ func (f *fakeRunner) nft(args []string) (string, error) {
 			return "", fmt.Errorf("no such table")
 		}
 		return `{"nftables":[]}`, nil
+	case strings.HasPrefix(joined, "list chain"):
+		if !f.tableUp {
+			return "", fmt.Errorf("no such chain")
+		}
+		return "", nil
 	case strings.HasPrefix(joined, "list table"):
 		if !f.tableUp {
 			return "", fmt.Errorf("no such table")

@@ -11,10 +11,12 @@ const (
 	ActionServiceStop      = "host.service_stop"
 	ActionContainerIsolate = "host.container_isolate"
 	ActionPackagePin       = "host.package_pin"
+	ActionIndicatorBlock   = "indicator.block"
 )
 
 var AllActions = []string{
 	ActionFirewallBlock, ActionServiceStop, ActionContainerIsolate, ActionPackagePin,
+	ActionIndicatorBlock,
 }
 
 type Verb interface {

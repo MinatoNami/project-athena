@@ -6,22 +6,34 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
+SET_FIELDS = (
+    "asset_ids",
+    "component_ids",
+    "vulnerability_ids",
+    "allowed_tools",
+    "evidence_ids",
+)
 REQUIRED_FIELDS = frozenset(
     {
         "mandate_id",
         "finding_id",
-        "asset_scope",
-        "allowed_tools",
-        "evidence_ids",
-        "budget",
+        *SET_FIELDS,
+        "max_calls",
+        "max_calls_per_tool",
+        "max_evidence_requests",
+        "issued_at",
         "expires_at",
+        "parent_mandate_id",
+        "key_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"investigation_id", "parent_mandate_id"})
-SCOPE_FIELDS = frozenset({"asset_ids", "component_ids"})
-BUDGET_FIELDS = frozenset({"max_calls", "max_calls_per_tool"})
+OPTIONAL_FIELDS = frozenset({"investigation_id"})
 MAX_LIST_ITEMS = 64
 MAX_ITEM_CHARS = 128
+DEFAULT_MAX_CALLS = 8
+DEFAULT_MAX_CALLS_PER_TOOL = 3
+DEFAULT_MAX_EVIDENCE_REQUESTS = 2
+DEFAULT_CLOCK_SKEW = timedelta(seconds=60)
 
 
 class MandateInvalid(ValueError):
@@ -35,6 +47,30 @@ class MandatePolicy:
     max_calls: int
     max_calls_per_tool: int
     max_ttl: timedelta
+    max_evidence_requests: int = DEFAULT_MAX_EVIDENCE_REQUESTS
+    clock_skew: timedelta = DEFAULT_CLOCK_SKEW
+
+
+def registry_tools() -> frozenset[str]:
+    from athena.investigation.tools import TOOLS
+
+    return frozenset(TOOLS)
+
+
+def allowlisted_evidence_ids() -> frozenset[str]:
+    from athena.nodes.evidence_queries import EVIDENCE_QUERIES
+
+    return frozenset(EVIDENCE_QUERIES)
+
+
+def default_policy(*, max_ttl: timedelta = timedelta(hours=1)) -> MandatePolicy:
+    return MandatePolicy(
+        allowed_tools=registry_tools(),
+        evidence_ids=allowlisted_evidence_ids(),
+        max_calls=DEFAULT_MAX_CALLS,
+        max_calls_per_tool=DEFAULT_MAX_CALLS_PER_TOOL,
+        max_ttl=max_ttl,
+    )
 
 
 @dataclass(frozen=True)
@@ -45,11 +81,15 @@ class Mandate:
     parent_mandate_id: uuid.UUID | None
     asset_ids: frozenset[str]
     component_ids: frozenset[str]
+    vulnerability_ids: frozenset[str]
     allowed_tools: frozenset[str]
     evidence_ids: frozenset[str]
     max_calls: int
     max_calls_per_tool: int
+    max_evidence_requests: int
+    issued_at: datetime
     expires_at: datetime
+    key_id: str
 
 
 def _uuid(value: Any, name: str) -> uuid.UUID:
@@ -64,15 +104,17 @@ def _uuid(value: Any, name: str) -> uuid.UUID:
     return parsed
 
 
-def _keys(value: Any, name: str, required: frozenset[str], optional: frozenset[str]) -> None:
+def _keys(value: Any) -> None:
     if not isinstance(value, dict):
-        raise MandateInvalid(f"{name} must be an object")
-    missing = required - set(value)
+        raise MandateInvalid("the mandate must be an object")
+    missing = REQUIRED_FIELDS - set(value)
     if missing:
-        raise MandateInvalid(f"{name} is missing {', '.join(sorted(missing))}")
-    unknown = set(value) - required - optional
+        raise MandateInvalid(f"the mandate is missing {', '.join(sorted(missing))}")
+    unknown = set(value) - REQUIRED_FIELDS - OPTIONAL_FIELDS
     if unknown:
-        raise MandateInvalid(f"{name} has unknown fields {', '.join(sorted(unknown))}")
+        raise MandateInvalid(
+            f"the mandate has unknown fields {', '.join(sorted(map(str, unknown)))}"
+        )
 
 
 def _names(value: Any, name: str) -> frozenset[str]:
@@ -82,12 +124,15 @@ def _names(value: Any, name: str) -> frozenset[str]:
         raise MandateInvalid(f"{name} must hold short non-empty strings")
     if len(set(value)) != len(value):
         raise MandateInvalid(f"{name} repeats an entry")
+    if value != sorted(value):
+        raise MandateInvalid(f"{name} must be sorted")
     return frozenset(value)
 
 
-def _count(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise MandateInvalid(f"{name} must be a positive integer")
+def _count(value: Any, name: str, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        qualifier = "positive" if minimum > 0 else "non-negative"
+        raise MandateInvalid(f"{name} must be a {qualifier} integer")
     return value
 
 
@@ -103,14 +148,16 @@ def _instant(value: Any, name: str) -> datetime:
     return parsed
 
 
+def _key_id(value: Any) -> str:
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_ITEM_CHARS:
+        raise MandateInvalid("key_id must be a short non-empty string")
+    return value
+
+
 def parse_mandate(body: Mapping[str, Any]) -> Mandate:
-    _keys(body, "the mandate", REQUIRED_FIELDS, OPTIONAL_FIELDS)
-    scope = body["asset_scope"]
-    _keys(scope, "asset_scope", SCOPE_FIELDS, frozenset())
-    budget = body["budget"]
-    _keys(budget, "budget", BUDGET_FIELDS, frozenset())
+    _keys(body)
     investigation = body.get("investigation_id")
-    parent = body.get("parent_mandate_id")
+    parent = body["parent_mandate_id"]
     mandate = Mandate(
         mandate_id=_uuid(body["mandate_id"], "mandate_id"),
         finding_id=_uuid(body["finding_id"], "finding_id"),
@@ -118,18 +165,26 @@ def parse_mandate(body: Mapping[str, Any]) -> Mandate:
         if investigation is None
         else _uuid(investigation, "investigation_id"),
         parent_mandate_id=None if parent is None else _uuid(parent, "parent_mandate_id"),
-        asset_ids=_names(scope["asset_ids"], "asset_scope.asset_ids"),
-        component_ids=_names(scope["component_ids"], "asset_scope.component_ids"),
+        asset_ids=_names(body["asset_ids"], "asset_ids"),
+        component_ids=_names(body["component_ids"], "component_ids"),
+        vulnerability_ids=_names(body["vulnerability_ids"], "vulnerability_ids"),
         allowed_tools=_names(body["allowed_tools"], "allowed_tools"),
         evidence_ids=_names(body["evidence_ids"], "evidence_ids"),
-        max_calls=_count(budget["max_calls"], "budget.max_calls"),
-        max_calls_per_tool=_count(budget["max_calls_per_tool"], "budget.max_calls_per_tool"),
+        max_calls=_count(body["max_calls"], "max_calls", minimum=1),
+        max_calls_per_tool=_count(body["max_calls_per_tool"], "max_calls_per_tool", minimum=1),
+        max_evidence_requests=_count(
+            body["max_evidence_requests"], "max_evidence_requests", minimum=0
+        ),
+        issued_at=_instant(body["issued_at"], "issued_at"),
         expires_at=_instant(body["expires_at"], "expires_at"),
+        key_id=_key_id(body["key_id"]),
     )
     if mandate.max_calls_per_tool > mandate.max_calls:
-        raise MandateInvalid("budget.max_calls_per_tool exceeds budget.max_calls")
+        raise MandateInvalid("max_calls_per_tool exceeds max_calls")
     if mandate.parent_mandate_id == mandate.mandate_id:
         raise MandateInvalid("a mandate cannot delegate from itself")
+    if mandate.expires_at <= mandate.issued_at:
+        raise MandateInvalid("the mandate expires before it is issued")
     return mandate
 
 
@@ -143,11 +198,19 @@ def check_policy(mandate: Mandate, policy: MandatePolicy, now: datetime) -> None
             f"evidence ids outside the signer policy: {', '.join(sorted(extra_evidence))}"
         )
     if mandate.max_calls > policy.max_calls:
-        raise MandateInvalid(f"budget.max_calls exceeds the maximum of {policy.max_calls}")
+        raise MandateInvalid(f"max_calls exceeds the maximum of {policy.max_calls}")
     if mandate.max_calls_per_tool > policy.max_calls_per_tool:
         raise MandateInvalid(
-            f"budget.max_calls_per_tool exceeds the maximum of {policy.max_calls_per_tool}"
+            f"max_calls_per_tool exceeds the maximum of {policy.max_calls_per_tool}"
         )
+    if mandate.max_evidence_requests > policy.max_evidence_requests:
+        raise MandateInvalid(
+            f"max_evidence_requests exceeds the maximum of {policy.max_evidence_requests}"
+        )
+    if mandate.issued_at > now + policy.clock_skew:
+        raise MandateInvalid("the mandate is issued in the future")
+    if mandate.issued_at < now - policy.clock_skew:
+        raise MandateInvalid("the mandate was issued too long ago to sign now")
     if mandate.expires_at <= now:
         raise MandateInvalid("the mandate has already expired")
     if mandate.expires_at > now + policy.max_ttl:
@@ -156,11 +219,17 @@ def check_policy(mandate: Mandate, policy: MandatePolicy, now: datetime) -> None
         )
 
 
-def check_finding_scope(mandate: Mandate, asset_id: Any, component_id: Any) -> None:
-    assets = frozenset({str(asset_id)}) if asset_id is not None else frozenset()
-    components = frozenset({str(component_id)}) if component_id is not None else frozenset()
-    if mandate.asset_ids != assets or mandate.component_ids != components:
+def _own(value: Any) -> frozenset[str]:
+    return frozenset({str(value)}) if value is not None else frozenset()
+
+
+def check_finding_scope(
+    mandate: Mandate, asset_id: Any, component_id: Any, vulnerability_id: Any
+) -> None:
+    if mandate.asset_ids != _own(asset_id) or mandate.component_ids != _own(component_id):
         raise MandateInvalid("the asset scope differs from the finding's own asset and component")
+    if mandate.vulnerability_ids != _own(vulnerability_id):
+        raise MandateInvalid("the vulnerability scope differs from the finding's own")
 
 
 def check_narrows(child: Mandate, parent: Mandate) -> None:
@@ -168,16 +237,16 @@ def check_narrows(child: Mandate, parent: Mandate) -> None:
         raise MandateInvalid("a delegated mandate must keep its parent's finding")
     if parent.investigation_id is not None and child.investigation_id != parent.investigation_id:
         raise MandateInvalid("a delegated mandate must keep its parent's investigation")
-    pairs = (
-        ("asset_scope.asset_ids", child.asset_ids, parent.asset_ids),
-        ("asset_scope.component_ids", child.component_ids, parent.component_ids),
-        ("allowed_tools", child.allowed_tools, parent.allowed_tools),
-        ("evidence_ids", child.evidence_ids, parent.evidence_ids),
-    )
-    for name, narrowed, wider in pairs:
-        if not narrowed <= wider:
+    if child.key_id != parent.key_id:
+        raise MandateInvalid("a delegated mandate must keep its parent's key")
+    for name in SET_FIELDS:
+        if not getattr(child, name) <= getattr(parent, name):
             raise MandateInvalid(f"delegation widens {name}")
-    if child.max_calls > parent.max_calls or child.max_calls_per_tool > parent.max_calls_per_tool:
+    if (
+        child.max_calls > parent.max_calls
+        or child.max_calls_per_tool > parent.max_calls_per_tool
+        or child.max_evidence_requests > parent.max_evidence_requests
+    ):
         raise MandateInvalid("delegation widens the budget")
     if child.expires_at > parent.expires_at:
         raise MandateInvalid("delegation outlives its parent")

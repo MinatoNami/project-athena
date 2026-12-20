@@ -12,7 +12,7 @@ from athena.db.roles import (
 )
 
 revision = "0070"
-down_revision = "0064"
+down_revision = "0073"
 branch_labels = None
 depends_on = None
 

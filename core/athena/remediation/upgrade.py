@@ -69,6 +69,7 @@ class Upgrade:
     package: str
     from_version: str
     to_version: str
+    exact: bool = False
 
 
 @dataclass(frozen=True)
@@ -282,7 +283,7 @@ def npm_edit(text: str, upgrade: Upgrade) -> str:
                 f"{package} is declared as {spec!r} in {section}; only exact, ^, ~ and >= "
                 "versions are rewritten"
             )
-        op = "" if match["op"] in (None, "v") else match["op"]
+        op = "" if upgrade.exact or match["op"] in (None, "v") else match["op"]
         replacement = f"{op}{target}"
         expected[section][package] = replacement
         pattern = re.compile(rf'("{re.escape(package)}"\s*:\s*)"{re.escape(spec)}"')
@@ -347,7 +348,9 @@ def _requirement_matches(line: str, package: str) -> bool:
     return bool(match) and normalise_name(PYPI, match["name"]) == normalise_name(PYPI, package)
 
 
-def rewrite_specifier(spec: str, target: str) -> str:
+def rewrite_specifier(spec: str, target: str, *, exact: bool = False) -> str:
+    if exact:
+        return f"=={target}"
     clauses = [c.strip() for c in spec.split(",") if c.strip()]
     if not clauses:
         return f">={target}"
@@ -375,7 +378,7 @@ def rewrite_requirement(requirement: str, upgrade: Upgrade) -> str:
     if match is None:
         raise UpgradeRefused(f"cannot parse the requirement {requirement!r}")
     spec = match["spec"].strip()
-    new_spec = rewrite_specifier(spec, upgrade.to_version)
+    new_spec = rewrite_specifier(spec, upgrade.to_version, exact=upgrade.exact)
     gap = match["gap"] if spec else ""
     return f"{match['lead']}{match['name']}{match['extras'] or ''}{gap}{new_spec}{match['tail']}"
 

@@ -25,6 +25,7 @@ from athena_signer.mandates import (
     check_finding_scope,
     check_narrows,
     check_policy,
+    default_policy,
     parse_mandate,
 )
 from athena_signer.webauthn import (
@@ -46,22 +47,7 @@ OPEN_STATES = ("proposed", "approved")
 ENROLMENT_LOCK = "athena.signer.enrolment"
 MAX_MANDATE_BYTES = 65536
 MAX_REASON_CHARS = 500
-DEFAULT_MANDATE_POLICY = MandatePolicy(
-    allowed_tools=frozenset(
-        {
-            "get_asset",
-            "list_listening_ports",
-            "get_component",
-            "get_advisory",
-            "count_affected_assets",
-            "get_related_findings",
-        }
-    ),
-    evidence_ids=frozenset(),
-    max_calls=8,
-    max_calls_per_tool=3,
-    max_ttl=timedelta(hours=1),
-)
+DEFAULT_MANDATE_POLICY = default_policy()
 _CHANGE_RECORD = (
     "SELECT id, action, target, parameters, finding_id, advisory_revision, dry_run_output, "
     "dry_run_digest, requester_id, state, claimed_by_grant FROM change_record WHERE id = :id"
@@ -568,8 +554,12 @@ class SignerService:
             check_policy(mandate, self.mandate_policy, now)
         except MandateInvalid as exc:
             raise SignerRefusal(f"the mandate exceeds the signer policy: {exc}", 403) from None
+        if not hmac.compare_digest(mandate.key_id.encode(), self.mandate_key.key_id.encode()):
+            raise SignerRefusal("the mandate names a key other than this signer's", 403)
         finding = session.execute(
-            text("SELECT id, asset_id, component_id FROM finding WHERE id = :id"),
+            text(
+                "SELECT id, asset_id, component_id, vulnerability_id FROM finding WHERE id = :id"
+            ),
             {"id": mandate.finding_id},
         ).first()
         if finding is None:
@@ -580,7 +570,9 @@ class SignerService:
             raise SignerRefusal("a mandate with this id was already signed", 409)
         try:
             if mandate.parent_mandate_id is None:
-                check_finding_scope(mandate, finding.asset_id, finding.component_id)
+                check_finding_scope(
+                    mandate, finding.asset_id, finding.component_id, finding.vulnerability_id
+                )
                 return
             parent_row = session.execute(
                 text("SELECT body, key_id FROM signed_mandate WHERE id = :id"),

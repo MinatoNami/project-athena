@@ -112,9 +112,11 @@ func ManagementHost(coreURL string) (string, error) {
 }
 
 func BuildVerbs(cfg Config, run Runner, protected func() ([]string, error), docker Docker) map[string]Verb {
+	firewall := &Firewall{Run: run, Protected: protected, Resolve: net.LookupIP}
 	all := map[string]Verb{
-		ActionFirewallBlock: &Firewall{Run: run, Protected: protected, Resolve: net.LookupIP},
-		ActionServiceStop:   &Services{Run: run, Extra: cfg.ProtectedUnits},
+		ActionFirewallBlock:  firewall,
+		ActionIndicatorBlock: &IndicatorBlock{Firewall: firewall},
+		ActionServiceStop:    &Services{Run: run, Extra: cfg.ProtectedUnits},
 		ActionContainerIsolate: &Containers{
 			Docker: docker, Extra: cfg.ProtectedContainers,
 		},

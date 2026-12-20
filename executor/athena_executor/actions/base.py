@@ -31,3 +31,6 @@ class Action(ABC):
 
     @abstractmethod
     def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None: ...
+
+    def observation(self, request: ActionRequest, plan: Any, applied: Any) -> Any:
+        return None

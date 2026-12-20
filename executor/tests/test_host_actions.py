@@ -10,9 +10,14 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from athena_executor.actions.host import HostAction, host_plan
+from athena_executor.actions.host import HostAction, NodeHostActions, host_plan
 from athena_executor.canonical import canonical_json
-from athena_executor.credentials import ApplyContext, context_factory
+from athena_executor.credentials import (
+    ApplyContext,
+    activate,
+    context_factory,
+    deactivate,
+)
 from athena_executor.grants import GrantVerifier, VerifiedGrant
 from athena_executor.nodes import (
     NodeChannel,
@@ -197,3 +202,60 @@ def test_a_node_result_must_be_signed_by_the_node_and_bound_to_the_task():
         )
     with pytest.raises(NodeResultRejected, match="no helper status"):
         _verified_result(public, *_signed(key, {**binding, "helper": {}}), **binding)
+
+
+def _indicator_grant(direction: str = "both") -> VerifiedGrant:
+    return VerifiedGrant(
+        **{
+            **grant().__dict__,
+            "action": "indicator.block",
+            "parameters": {"indicator": "8.8.8.0/24", "direction": direction},
+        }
+    )
+
+
+def test_node_host_actions_map_block_and_unblock_onto_the_applied_grant():
+    nodes = FakeNodes(
+        {"apply": [{"status": "verified"}], "rollback": [{"status": "rolled_back"}]}
+    )
+    host = NodeHostActions()
+    context = ApplyContext(GRANT_ID, {}, grant=_indicator_grant(), nodes=nodes)
+    cidr = {"cidr": "8.8.8.0/24", "direction": "both"}
+    token = activate(context)
+    try:
+        assert host.perform(NODE, "host.firewall_block", cidr)["present"] is True
+        assert host.perform(NODE, "host.firewall_unblock", cidr)["present"] is False
+        with pytest.raises(NodeUnavailable, match="no verb"):
+            host.perform(NODE, "host.shell", cidr)
+        with pytest.raises(NodeUnavailable, match="does not belong"):
+            host.perform(str(uuid.uuid4()), "host.firewall_block", cidr)
+        with pytest.raises(NodeUnavailable, match="does not match"):
+            host.perform(NODE, "host.firewall_block", {**cidr, "direction": "inbound"})
+    finally:
+        deactivate(token)
+    assert nodes.ops == ["apply", "rollback"]
+    with pytest.raises(NodeUnavailable, match="only while a grant"):
+        host.perform(NODE, "host.firewall_block", cidr)
+
+
+def test_an_indicator_block_runs_through_the_helper_with_the_delegating_action():
+    from athena_executor.actions.delegated import IndicatorBlockAction
+    from athena_executor.actions.host_plans import indicator_plan
+
+    parameters = {"indicator": "8.8.8.0/24", "direction": "both"}
+    plan = indicator_plan(f"node:{NODE}", parameters)
+    signed = VerifiedGrant(
+        **{
+            **_indicator_grant().__dict__,
+            "dry_run_hash": plan_digest(plan),
+        }
+    )
+    nodes = FakeNodes(
+        {"apply": [{"status": "refused"}], "rollback": [{"status": "nothing_applied"}]}
+    )
+    runner = Runner(
+        ActionRegistry([IndicatorBlockAction(NodeHostActions())]),
+        context_factory(nodes=nodes),
+    )
+    assert runner.run(signed).status is RunStatus.ROLLED_BACK
+    assert nodes.ops == ["apply", "rollback"]

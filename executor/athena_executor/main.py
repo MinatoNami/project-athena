@@ -9,6 +9,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 
 from athena_executor.config import ExecutorSettings
 from athena_executor.credentials import SealedCredentialStore, context_factory
+from athena_executor.actions.host import NodeHostActions
 from athena_executor.grants import GrantVerifier
 from athena_executor.nodes import NodeChannel
 from athena_executor.registry import default_registry
@@ -47,7 +48,7 @@ def serve(executor: Executor, *, poll_interval: float, stop: threading.Event) ->
 def main() -> int:
     settings = ExecutorSettings()
     verifier = GrantVerifier(settings.grant_public_key, max_lifetime=settings.grant_max_lifetime)
-    registry = default_registry()
+    registry = default_registry(host=NodeHostActions())
 
     def handle(signum, _frame):
         log.info("executor.shutdown", signal=signum)

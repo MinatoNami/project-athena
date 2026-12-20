@@ -104,6 +104,17 @@ class Settings(BaseSettings):
             raise ValueError("at most 256 integrity paths may be configured")
         return [validate_system_path(path) for path in value]
 
+    athena_networks: list[str] = Field(default_factory=list)
+
+    @field_validator("athena_networks")
+    @classmethod
+    def _athena_networks_are_networks(cls, value: list[str]) -> list[str]:
+        import ipaddress
+
+        if len(value) > 64:
+            raise ValueError("at most 64 Athena networks may be configured")
+        return [str(ipaddress.ip_network(item, strict=False)) for item in value]
+
     code_scans_enabled: bool = True
     reachability_scans_enabled: bool = False
     gitleaks_image: str = (
@@ -168,6 +179,8 @@ class Settings(BaseSettings):
     notify_dashboard_url: str = ""
     notify_delivery_attempts: int = Field(default=5, ge=1, le=10)
     notify_delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    tracecat_webhook_url: str | None = None
+    tracecat_webhook_url_file: str | None = None
 
     sla_days_critical: int = 7
     sla_days_high: int = 30
@@ -203,6 +216,17 @@ class Settings(BaseSettings):
     selfwatch_threshold: float = Field(default=6.0, gt=0)
     selfwatch_eval_lookback_hours: int = Field(default=3, ge=1, le=48)
     selfwatch_pause_on_drift: bool = False
+
+    reporting_nis2_enabled: bool = False
+    reporting_cra_manufacturer_products: str = ""
+    reporting_cra_destination: str = ""
+    reporting_nis2_destination: str = ""
+    reporting_reminder_hours: str = "12,3"
+
+    csaf_publisher_name: str = "Athena operator"
+    csaf_publisher_namespace: str = "https://athena.invalid"
+    csaf_publisher_category: str = "user"
+    csaf_tlp_label: str = "AMBER"
 
     log_level: str = "INFO"
     environment: str = Field(default="production")

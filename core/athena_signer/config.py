@@ -8,13 +8,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from athena.signing.wire import API_CALLER, WORKER_CALLER
 from athena_signer.auth import CallerAuthenticator, load_caller_secret
-from athena_signer.mandates import MandatePolicy
-from athena_signer.webauthn import RelyingParty
-
-DEFAULT_MANDATE_TOOLS = (
-    "get_asset,list_listening_ports,get_component,get_advisory,"
-    "count_affected_assets,get_related_findings"
+from athena_signer.mandates import (
+    DEFAULT_MAX_CALLS,
+    DEFAULT_MAX_CALLS_PER_TOOL,
+    DEFAULT_MAX_EVIDENCE_REQUESTS,
+    MandatePolicy,
+    allowlisted_evidence_ids,
+    registry_tools,
 )
+from athena_signer.webauthn import RelyingParty
 
 
 def _names(value: str) -> frozenset[str]:
@@ -36,19 +38,37 @@ class SignerSettings(BaseSettings):
     api_secret_file: str | None = "/run/secrets/signer_api_secret"  # noqa: S105
     worker_secret_file: str | None = "/run/secrets/signer_worker_secret"  # noqa: S105
     max_skew_seconds: int = Field(default=60, ge=5, le=600)
-    mandate_tools: str = DEFAULT_MANDATE_TOOLS
-    mandate_evidence_ids: str = ""
-    mandate_max_calls: int = Field(default=8, ge=1, le=256)
-    mandate_max_calls_per_tool: int = Field(default=3, ge=1, le=256)
+    mandate_tools: str | None = None
+    mandate_evidence_ids: str | None = None
+    mandate_max_calls: int = Field(default=DEFAULT_MAX_CALLS, ge=1, le=256)
+    mandate_max_calls_per_tool: int = Field(default=DEFAULT_MAX_CALLS_PER_TOOL, ge=1, le=256)
+    mandate_max_evidence_requests: int = Field(default=DEFAULT_MAX_EVIDENCE_REQUESTS, ge=0, le=64)
     mandate_max_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
 
     @property
     def mandate_policy(self) -> MandatePolicy:
+        registry = registry_tools()
+        allowlist = allowlisted_evidence_ids()
+        tools = registry if self.mandate_tools is None else _names(self.mandate_tools)
+        evidence = (
+            allowlist if self.mandate_evidence_ids is None else _names(self.mandate_evidence_ids)
+        )
+        if not tools <= registry:
+            raise ValueError(
+                f"ATHENA_SIGNER_MANDATE_TOOLS names tools outside the registry: "
+                f"{', '.join(sorted(tools - registry))}"
+            )
+        if not evidence <= allowlist:
+            raise ValueError(
+                f"ATHENA_SIGNER_MANDATE_EVIDENCE_IDS names ids outside the allowlist: "
+                f"{', '.join(sorted(evidence - allowlist))}"
+            )
         return MandatePolicy(
-            allowed_tools=_names(self.mandate_tools),
-            evidence_ids=_names(self.mandate_evidence_ids),
+            allowed_tools=tools,
+            evidence_ids=evidence,
             max_calls=self.mandate_max_calls,
             max_calls_per_tool=self.mandate_max_calls_per_tool,
+            max_evidence_requests=self.mandate_max_evidence_requests,
             max_ttl=timedelta(seconds=self.mandate_max_ttl_seconds),
         )
 

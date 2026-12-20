@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar, Token
 from typing import Any, Protocol
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -102,6 +103,10 @@ class ApplyContext:
     def active(self) -> bool:
         return self._open
 
+    @property
+    def egress(self) -> tuple[str, ...]:
+        return self._egress
+
     def close(self) -> None:
         self._open = False
 
@@ -129,6 +134,10 @@ class ApplyContext:
         return f"http://{self._grant_id}:@{self._egress_proxy}"
 
 
+    @property
+    def grant(self) -> VerifiedGrant | None:
+        return self._grant
+
     def node_exchange(self, op: str) -> Mapping[str, Any]:
         if not self._open:
             raise NodeUnavailable("a node is only reachable while applying a grant")
@@ -137,6 +146,22 @@ class ApplyContext:
         if self._grant is None:
             raise NodeUnavailable("no signed grant is bound to this apply")
         return self._nodes.exchange(self._grant, op)
+
+
+_ACTIVE: ContextVar[ApplyContext | None] = ContextVar("athena_apply_context", default=None)
+
+
+def active_context() -> ApplyContext | None:
+    context = _ACTIVE.get()
+    return context if context is not None and context.active else None
+
+
+def activate(context: ApplyContext) -> Token[ApplyContext | None]:
+    return _ACTIVE.set(context)
+
+
+def deactivate(token: Token[ApplyContext | None]) -> None:
+    _ACTIVE.reset(token)
 
 
 ContextFactory = Callable[..., ApplyContext]

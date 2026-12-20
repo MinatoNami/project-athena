@@ -13,6 +13,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from athena.approvals.host_plans import HostPlanError, pin_plan
 from athena.config import Settings, get_settings
 from athena.db.models import Asset, AssetComponent, Component, Finding, Vulnerability
 from athena.findings.kinds import VULNERABILITY
@@ -146,6 +147,29 @@ def dry_run_digest(*, repository: str, branch: str, diff_sha256: str) -> str:
     return hashlib.sha256(canonical_json(plan)).hexdigest()
 
 
+def pin_parameters(*, branch: str, diff_sha256: str, upgrade: Upgrade) -> dict[str, str]:
+    return {
+        "branch": branch,
+        "diff_sha256": diff_sha256,
+        "ecosystem": upgrade.ecosystem,
+        "package": upgrade.package,
+        "from_version": upgrade.from_version,
+        "to_version": upgrade.to_version,
+    }
+
+
+def pin_dry_run_plan(
+    *, repository: str, branch: str, diff_sha256: str, upgrade: Upgrade
+) -> dict[str, Any]:
+    return pin_plan(
+        repository, pin_parameters(branch=branch, diff_sha256=diff_sha256, upgrade=upgrade)
+    )
+
+
+def plan_digest(plan: Any) -> str:
+    return hashlib.sha256(canonical_json(plan)).hexdigest()
+
+
 def diff_digest(diff: str) -> str:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
@@ -153,7 +177,8 @@ def diff_digest(diff: str) -> str:
 def branch_name(upgrade: Upgrade) -> str:
     package = _BRANCH_UNSAFE.sub("-", upgrade.package).strip("-.") or "package"
     version = _BRANCH_UNSAFE.sub("-", upgrade.to_version).strip("-.") or "fixed"
-    name = f"athena/{upgrade.ecosystem}/{package}-{version}"
+    kind = f"pin/{upgrade.ecosystem}" if upgrade.exact else upgrade.ecosystem
+    name = f"athena/{kind}/{package}-{version}"
     while ".." in name:
         name = name.replace("..", ".")
     return name.removesuffix(".lock")
@@ -220,6 +245,79 @@ def patch_target(session: Session, finding: Finding) -> PatchTarget:
             package=component.name,
             from_version=component.version,
             to_version=finding.fixed_version,
+        ),
+        repository=source.repository,
+        clone_url=source.clone_url,
+        base_branch=source.default_branch,
+        manifest_hint=hint,
+        advisory_revision=finding.advisory_revision,
+    )
+
+
+MALICIOUS_KIND = "malicious_package"
+_CLEAN_VERSION = re.compile(r"^v?[0-9A-Za-z][0-9A-Za-z.+_~-]{0,99}$")
+
+
+def known_malicious(session: Session, *, ecosystem: str, package: str, version: str) -> bool:
+    row = session.execute(
+        select(Finding.id)
+        .join(Component, Component.id == Finding.component_id)
+        .outerjoin(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
+        .where(
+            Component.name == package,
+            Component.version == version,
+            Component.ecosystem.ilike(ecosystem),
+            (Finding.kind == MALICIOUS_KIND) | (Vulnerability.malicious.is_(True)),
+        )
+        .limit(1)
+    ).first()
+    return row is not None
+
+
+def pin_target(session: Session, finding: Finding, clean_version: str) -> PatchTarget:
+    if finding.component_id is None or finding.asset_id is None:
+        raise NotPatchable("only a dependency finding can be pinned")
+    vulnerability = (
+        session.get(Vulnerability, finding.vulnerability_id) if finding.vulnerability_id else None
+    )
+    if finding.kind != MALICIOUS_KIND and not (vulnerability and vulnerability.malicious):
+        raise NotPatchable("a pin replaces a malicious version; upgrade a vulnerable one instead")
+    if not isinstance(clean_version, str) or not _CLEAN_VERSION.fullmatch(clean_version):
+        raise NotPatchable("the clean version is not a version")
+    asset = session.get(Asset, finding.asset_id)
+    component = session.get(Component, finding.component_id)
+    if asset is None or component is None:
+        raise NotPatchable("the finding's asset or component no longer exists")
+    if asset.tombstoned_at is not None:
+        raise NotPatchable("the asset is tombstoned")
+    ecosystem = (component.ecosystem or "").lower()
+    if ecosystem not in SUPPORTED_ECOSYSTEMS:
+        raise NotPatchable(f"the patch workspace does not edit {ecosystem or 'unknown'} manifests")
+    if clean_version == component.version:
+        raise NotPatchable("the clean version is the malicious version that is installed")
+    if known_malicious(session, ecosystem=ecosystem, package=component.name, version=clean_version):
+        raise NotPatchable(f"{component.name} {clean_version} is itself a known malicious version")
+    placement = session.execute(
+        select(AssetComponent.scope, AssetComponent.install_path).where(
+            AssetComponent.asset_id == finding.asset_id,
+            AssetComponent.component_id == finding.component_id,
+        )
+    ).first()
+    if placement is not None and placement.scope == "transitive":
+        raise NotPatchable("a transitive dependency is pinned through the package that needs it")
+    source = source_for(session, asset)
+    if source is None or not source.clone_url:
+        raise NotPatchable("no source repository with a clone URL is known for this asset")
+    hint = placement.install_path if placement and asset.kind == AssetKind.REPOSITORY else None
+    return PatchTarget(
+        finding_id=finding.id,
+        asset_id=asset.id,
+        upgrade=Upgrade(
+            ecosystem=ecosystem,
+            package=component.name,
+            from_version=component.version,
+            to_version=clean_version,
+            exact=True,
         ),
         repository=source.repository,
         clone_url=source.clone_url,
@@ -600,12 +698,24 @@ def _prepare(
     if outcome.tests.outcome != PASSED:
         return _block(outcome, f"the project's tests did not pass ({outcome.tests.outcome})")
 
-    outcome.dry_run = dry_run_plan(
-        repository=target.repository, branch=outcome.branch, diff_sha256=outcome.diff_sha256
-    )
-    outcome.digest = dry_run_digest(
-        repository=target.repository, branch=outcome.branch, diff_sha256=outcome.diff_sha256
-    )
+    if upgrade.exact:
+        try:
+            outcome.dry_run = pin_dry_run_plan(
+                repository=target.repository,
+                branch=outcome.branch,
+                diff_sha256=outcome.diff_sha256,
+                upgrade=upgrade,
+            )
+        except HostPlanError as exc:
+            return _block(outcome, f"the pin cannot be planned: {exc}")
+        outcome.digest = plan_digest(outcome.dry_run)
+    else:
+        outcome.dry_run = dry_run_plan(
+            repository=target.repository, branch=outcome.branch, diff_sha256=outcome.diff_sha256
+        )
+        outcome.digest = dry_run_digest(
+            repository=target.repository, branch=outcome.branch, diff_sha256=outcome.diff_sha256
+        )
     if open_prs is not None:
         match = _equivalent(open_prs, target, outcome.branch, outcome.diff_sha256)
         if match is not None:

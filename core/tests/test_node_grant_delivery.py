@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from athena_executor.actions.host import NodeHostActions
 from athena_executor.actions.host import host_plan as executor_host_plan
 from athena_executor.credentials import context_factory
 from athena_executor.grants import GrantVerifier
@@ -30,7 +31,7 @@ from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 
 from athena.approvals.controls import configure_autonomy
-from athena.approvals.host_plans import host_plan as core_host_plan
+from athena.approvals.helper_plans import helper_plan as core_host_plan
 from athena.approvals.records import create_change_record
 from athena.audit import verify_chain
 from athena.db.roles import API, EXECUTOR, SIGNER
@@ -253,7 +254,7 @@ class FakeNode:
             assert response.status_code == 200, response.text
 
 
-def _executor(role_engines, grant_key, fake_node) -> Executor:
+def _executor(role_engines, grant_key, fake_node, **registry) -> Executor:
     channel = NodeChannel(
         role_engines[EXECUTOR],
         timeout=timedelta(seconds=30),
@@ -263,7 +264,7 @@ def _executor(role_engines, grant_key, fake_node) -> Executor:
     return Executor(
         role_engines[EXECUTOR],
         GrantVerifier(grant_key.public_key),
-        default_registry(),
+        default_registry(**registry),
         contexts=context_factory(nodes=channel),
     )
 
@@ -560,8 +561,8 @@ def test_the_node_task_key_cannot_sign_a_grant(task_key, grant_key):
 @pytest.mark.parametrize(
     ("action", "parameters"),
     [
-        ("host.firewall_block", {"address": "203.0.113.7", "direction": "inbound"}),
-        ("host.firewall_block", {"address": "2001:db8::1/48", "direction": "outbound"}),
+        ("host.firewall_block", {"cidr": "203.0.113.7", "direction": "inbound"}),
+        ("host.firewall_block", {"cidr": "2001:db8::1/48", "direction": "outbound"}),
         ("host.service_stop", {"unit": "nginx.service", "disable": False}),
         ("host.container_isolate", {"container": "web-1"}),
         (
@@ -580,10 +581,10 @@ def test_core_and_the_executor_plan_host_actions_identically(action, parameters)
 @pytest.mark.parametrize(
     ("action", "parameters"),
     [
-        ("host.firewall_block", {"address": "0.0.0.0/0", "direction": "inbound"}),
-        ("host.firewall_block", {"address": "127.0.0.1", "direction": "inbound"}),
-        ("host.firewall_block", {"address": "203.0.113.7", "direction": "both"}),
-        ("host.firewall_block", {"address": "203.0.113.7", "direction": "inbound", "port": 22}),
+        ("host.firewall_block", {"cidr": "0.0.0.0/0", "direction": "inbound"}),
+        ("host.firewall_block", {"cidr": "127.0.0.1", "direction": "inbound"}),
+        ("host.firewall_block", {"cidr": "203.0.113.7", "direction": "sideways"}),
+        ("host.firewall_block", {"cidr": "203.0.113.7", "direction": "inbound", "port": 22}),
         ("host.service_stop", {"unit": "--now sshd.service", "disable": False}),
         ("host.service_stop", {"unit": "nginx.service", "disable": "yes"}),
         ("host.container_isolate", {"container": "-v"}),
@@ -617,3 +618,53 @@ def test_isolation_is_capped_at_one_click_approval(session):
         actor="user:test",
     )
     assert configured.level == 1
+
+
+def test_an_indicator_block_dispatches_through_the_helper_end_to_end(
+    engine, role_engines, api, grant_key, signer, people, approver, node
+):
+    change = _change(
+        engine,
+        people,
+        node[0],
+        action="indicator.block",
+        parameters={"indicator": "8.8.8.0/24", "direction": "both"},
+    )
+    grant_id = _approve(signer, people, approver, change)
+    fake = FakeNode(api, node, [{"status": "verified", "grant_id": str(grant_id)}])
+
+    outcome = _executor(role_engines, grant_key, fake, host=NodeHostActions()).run_once()
+
+    assert outcome.record_state == "verified", outcome
+    [envelope] = fake.envelopes
+    assert envelope["args"]["op"] == "apply"
+    assert json.loads(envelope["args"]["grant_payload"])["action"] == "indicator.block"
+
+
+def test_a_failed_indicator_block_is_unblocked_through_the_helper(
+    engine, role_engines, api, grant_key, signer, people, approver, node
+):
+    change = _change(
+        engine,
+        people,
+        node[0],
+        action="indicator.block",
+        parameters={"indicator": "8.8.8.8", "direction": "inbound"},
+    )
+    _approve(signer, people, approver, change)
+    fake = FakeNode(api, node, [{"status": "refused"}, {"status": "nothing_applied"}])
+
+    outcome = _executor(role_engines, grant_key, fake, host=NodeHostActions()).run_once()
+
+    assert outcome.record_state == "rolled_back"
+    assert [e["args"]["op"] for e in fake.envelopes] == ["apply", "rollback"]
+
+
+def test_the_helper_planners_are_byte_identical_copies():
+    import pathlib
+
+    from athena.approvals import helper_plans
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    executor = root / "executor" / "athena_executor" / "actions" / "helper_plans.py"
+    assert pathlib.Path(helper_plans.__file__).read_bytes() == executor.read_bytes()

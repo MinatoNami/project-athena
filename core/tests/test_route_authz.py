@@ -62,6 +62,12 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/approvals/windows/{window_id}/cancel"),
     ("POST", "/api/v1/grants/{grant_id}/revoke"),
     ("POST", "/api/v1/executor/credentials"),
+    ("POST", "/api/v1/playbooks/import"),
+    ("POST", "/api/v1/playbooks/runs"),
+    ("POST", "/api/v1/playbooks/runs/{run_id}/advance"),
+    ("POST", "/api/v1/playbooks/runs/{run_id}/steps/{step_id}/complete"),
+    ("POST", "/api/v1/playbooks/runs/{run_id}/export/tracecat"),
+    ("POST", "/api/v1/reports/{event_id}/stages/{stage}/submitted"),
 }
 
 MUTATION_WORDS = {"apply", "rotate", "block", "isolate", "revoke", "execute", "delete"}
@@ -228,6 +234,8 @@ READ_ROUTES = [
     "/api/v1/selfwatch/baselines",
     "/api/v1/selfwatch/drift",
     "/api/v1/selfwatch/destinations",
+    "/api/v1/playbooks",
+    "/api/v1/playbooks/runs",
 ]
 
 DENIED_ONLY_ROUTES = ["/api/v1/events"]

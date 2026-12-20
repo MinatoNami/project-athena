@@ -8,6 +8,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from athena.approvals.plans import IRREVERSIBLE_ACTIONS
+
 RECOMMEND_ONLY = 0
 ONE_CLICK = 1
 STANDING = 2
@@ -92,6 +94,8 @@ def configure_autonomy(
             f"{action_class} is capped at level {cap}: isolation runs only under a grant an "
             "approver signs, never automatically (decision 6.3)"
         )
+    if action_class in IRREVERSIBLE_ACTIONS and level > ONE_CLICK:
+        raise ValueError(f"{action_class} is irreversible: autonomy level 0 or 1 only")
     if level == STANDING:
         raise DeferredLevel(
             "level 2 standing approval is deferred until the signer can verify a scoped "

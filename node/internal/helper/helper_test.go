@@ -107,7 +107,7 @@ func (r *rig) do(op, payload, sig string, revoked ...string) Response {
 }
 
 func block(address string) map[string]any {
-	return map[string]any{"address": address, "direction": "inbound"}
+	return map[string]any{"cidr": address, "direction": "inbound"}
 }
 
 func expectStatus(t *testing.T, resp Response, status, reason string) {
@@ -155,7 +155,7 @@ func TestFirewallBlockAppliesVerifiesAndRollsBack(t *testing.T) {
 
 func TestOutboundIPv6UsesDaddr(t *testing.T) {
 	r := newRig(t)
-	payload, sig := r.grant(ActionFirewallBlock, map[string]any{"address": "2001:db8::/48", "direction": "outbound"}, nil)
+	payload, sig := r.grant(ActionFirewallBlock, map[string]any{"cidr": "2001:db8::/48", "direction": "outbound"}, nil)
 	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
 	found := false
 	for _, line := range r.run.argv() {
@@ -311,9 +311,10 @@ func TestBadParametersAreRefused(t *testing.T) {
 		action string
 		params map[string]any
 	}{
-		"extra key":        {ActionFirewallBlock, map[string]any{"address": "203.0.113.7", "direction": "inbound", "port": 22}},
-		"bad direction":    {ActionFirewallBlock, map[string]any{"address": "203.0.113.7", "direction": "sideways"}},
-		"hostname":         {ActionFirewallBlock, map[string]any{"address": "evil.example", "direction": "inbound"}},
+		"extra key":        {ActionFirewallBlock, map[string]any{"cidr": "203.0.113.7", "direction": "inbound", "port": 22}},
+		"bad direction":    {ActionFirewallBlock, map[string]any{"cidr": "203.0.113.7", "direction": "sideways"}},
+		"hostname":         {ActionFirewallBlock, map[string]any{"cidr": "evil.example", "direction": "inbound"}},
+		"indicator keys":   {ActionIndicatorBlock, map[string]any{"cidr": "203.0.113.7", "direction": "inbound"}},
 		"unit injection":   {ActionServiceStop, map[string]any{"unit": "--now nginx.service", "disable": false}},
 		"unit not service": {ActionServiceStop, map[string]any{"unit": "nginx.socket", "disable": false}},
 		"container option": {ActionContainerIsolate, map[string]any{"container": "-f"}},
@@ -625,4 +626,30 @@ func TestGrantKeyLoadsRawOrBase64(t *testing.T) {
 	if err != nil || host != "core.example.test" {
 		t.Fatalf("%s %v", host, err)
 	}
+}
+
+func TestAnIndicatorBlockGrantBlocksBothDirectionsAndUnblocks(t *testing.T) {
+	r := newRig(t)
+	payload, sig := r.grant(ActionIndicatorBlock, map[string]any{"indicator": "203.0.113.0/24", "direction": "both"}, nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
+	comment := `"athena-00000000-0000-4000-8000-000000000001"`
+	var rules []string
+	for _, line := range r.run.argv() {
+		if strings.HasPrefix(line, "nft add rule") {
+			rules = append(rules, line)
+		}
+	}
+	want := []string{
+		"nft add rule inet athena_helper input ip saddr 203.0.113.0/24 drop comment " + comment,
+		"nft add rule inet athena_helper output ip daddr 203.0.113.0/24 drop comment " + comment,
+	}
+	if !reflect.DeepEqual(rules, want) {
+		t.Fatalf("rules:\n got %q\nwant %q", rules, want)
+	}
+	expectStatus(t, r.do(OpRollback, payload, sig), StatusRolledBack, "")
+	if len(r.run.nftRules) != 0 {
+		t.Fatalf("rules left behind: %v", r.run.nftRules)
+	}
+	payload, sig = r.grant(ActionIndicatorBlock, map[string]any{"indicator": coreIP, "direction": "outbound"}, nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusRefused, "management path")
 }

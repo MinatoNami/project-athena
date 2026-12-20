@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
-from athena.approvals.host_plans import HOST_ACTIONS, planner
+from athena.approvals.connector_plans import REVOKE, ROTATE, VALIDATE, revoke_plan, validate_plan
+from athena.approvals.helper_plans import HELPER_ACTIONS, helper_plan
+from athena.approvals.host_plans import BLOCK_INDICATOR, PIN_PACKAGE, indicator_plan, pin_plan
+from athena.config import get_settings
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
 from athena.remediation.workspace import dry_run_plan as pull_request_plan
 
@@ -47,12 +52,47 @@ def _open_pull_request(target: str, parameters: Mapping[str, Any]) -> dict[str, 
     return pull_request_plan(repository=target, branch=branch, diff_sha256=diff_sha256)
 
 
+def _validate_secret(target: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
+    return validate_plan(target, parameters)
+
+
+def _revoke(target: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
+    return revoke_plan(REVOKE, target, parameters)
+
+
+def _rotate(target: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
+    return revoke_plan(ROTATE, target, parameters)
+
+
+class OwnAddress(ValueError):
+    pass
+
+
+def athena_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    return [ipaddress.ip_network(n, strict=False) for n in get_settings().athena_networks]
+
+
+def _block_indicator(target: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
+    plan = indicator_plan(target, parameters)
+    blocked = ipaddress.ip_network(plan["indicator"])
+    for own in athena_networks():
+        if blocked.version == own.version and blocked.overlaps(own):
+            raise OwnAddress(f"{blocked} covers Athena's own address {own}")
+    return plan
+
+
 PLANNERS: dict[str, Planner] = {
     "noop": _noop,
     OPEN_PULL_REQUEST: _open_pull_request,
-    **{action: planner(action) for action in sorted(HOST_ACTIONS)},
+    VALIDATE: _validate_secret,
+    REVOKE: _revoke,
+    ROTATE: _rotate,
+    BLOCK_INDICATOR: _block_indicator,
+    PIN_PACKAGE: pin_plan,
+    **{action: partial(helper_plan, action) for action in sorted(HELPER_ACTIONS)},
 }
-WORKSPACE_ACTIONS: frozenset[str] = frozenset({OPEN_PULL_REQUEST})
+WORKSPACE_ACTIONS: frozenset[str] = frozenset({OPEN_PULL_REQUEST, PIN_PACKAGE})
+IRREVERSIBLE_ACTIONS: frozenset[str] = frozenset({REVOKE, ROTATE})
 
 
 def dry_run(action: str, target: str, parameters: Mapping[str, Any]) -> tuple[Any, str]:
