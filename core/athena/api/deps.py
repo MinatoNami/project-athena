@@ -23,6 +23,7 @@ ROLES = (VIEWER, OPERATOR, APPROVER, AUDITOR, ADMIN)
 READ_ROLES = ROLES
 OPERATE_ROLES = (OPERATOR, ADMIN)
 ADMIN_ROLES = (ADMIN,)
+APPROVE_ROLES = (APPROVER, ADMIN)
 
 
 def db(request: Request) -> Session:
@@ -99,3 +100,4 @@ can_operate = require_role(*OPERATE_ROLES)
 can_administer = require_role(*ADMIN_ROLES)
 operate_with_step_up = require_step_up(*OPERATE_ROLES)
 administer_with_step_up = require_step_up(*ADMIN_ROLES)
+approve_with_step_up = require_step_up(*APPROVE_ROLES)

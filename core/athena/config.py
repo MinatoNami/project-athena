@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     master_key_file: str | None = None
     master_key: str | None = None
     node_signing_key_file: str | None = None
+    signer_url: str = "http://signer:8100"
+    signer_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    mandate_public_key_file: str | None = None
 
     bind_host: str = "0.0.0.0"  # noqa: S104
     bind_port: int = 8000

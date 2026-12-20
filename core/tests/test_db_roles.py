@@ -3,10 +3,9 @@ from __future__ import annotations
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
-from urllib.parse import quote, urlsplit, urlunsplit
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
 
 from athena.db.roles import (
@@ -28,39 +27,6 @@ from athena.db.roles import (
 INSUFFICIENT_PRIVILEGE = "42501"
 UNGRANTED_TABLES = {"secret"}
 AUDIT_WRITERS = {API, WORKER, SCHEDULER, SIGNER, EXECUTOR, SANDBOX_RUNNER}
-
-
-def _dsn_for(dsn: str, user: str, password: str) -> str:
-    parts = urlsplit(dsn)
-    host = parts.hostname or "localhost"
-    port = f":{parts.port}" if parts.port else ""
-    netloc = f"{quote(user, safe='')}:{quote(password, safe='')}@{host}{port}"
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-
-
-@pytest.fixture(scope="module")
-def role_engines(engine, tmp_path_factory):
-    secrets_dir = tmp_path_factory.mktemp("role-secrets")
-    passwords = {}
-    for service, role in SERVICE_ROLES.items():
-        password = secrets.token_urlsafe(24)
-        (secrets_dir / f"{service}_db_password").write_text(password + "\n", encoding="utf-8")
-        passwords[role] = password
-
-    with engine.begin() as connection:
-        outcome = provision_logins(connection, secrets_dir)
-    assert outcome == {"enabled": sorted(SERVICE_ROLES.values()), "skipped": []}
-
-    engines = {
-        role: create_engine(_dsn_for(engine.url.render_as_string(hide_password=False), role, pw))
-        for role, pw in passwords.items()
-    }
-    yield engines
-    for made in engines.values():
-        made.dispose()
-    with engine.begin() as connection:
-        for role in SERVICE_ROLES.values():
-            connection.execute(text(f'ALTER ROLE "{role}" NOLOGIN'))
 
 
 def _denied(role_engine, statement: str, params: dict | None = None) -> None:
@@ -169,7 +135,7 @@ def test_executor_reads_jobs(role_engines):
         (SCHEDULER, "UPDATE asset SET owner = owner"),
         (SCHEDULER, "UPDATE app_user SET role = role"),
         (SCHEDULER, "DELETE FROM finding"),
-        (SIGNER, "SELECT 1 FROM finding LIMIT 1"),
+        (SIGNER, "SELECT title FROM finding LIMIT 1"),
         (SIGNER, "INSERT INTO job (kind, key) VALUES ('system.echo', 'smuggled')"),
         (API, "INSERT INTO vulnerability (id) VALUES ('SMUGGLED-1')"),
         (API, "DELETE FROM finding"),
@@ -484,3 +450,14 @@ def test_sandbox_runner_touches_only_the_run_ledger_and_the_audit_chain(role_eng
 )
 def test_the_worker_can_no_longer_write_egress_grants(role_engines, statement):
     _denied(role_engines[WORKER], statement)
+
+
+def test_the_column_grant_helper_refuses_delete_and_the_audit_table(engine):
+    from athena.db.roles import grant_column_privileges
+
+    with engine.connect() as connection:
+        with pytest.raises(ValueError):
+            grant_column_privileges(connection, {API: {"finding": {"DELETE": ("id",)}}})
+        with pytest.raises(ValueError):
+            grant_column_privileges(connection, {API: {"audit_event": {"SELECT": ("seq",)}}})
+        connection.rollback()
