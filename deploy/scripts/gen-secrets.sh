@@ -35,6 +35,14 @@ else
     echo "  create  grant keypair"
 fi
 
+if [[ -s secrets/mandate_private_key ]]; then
+    echo "  keep    mandate keypair"
+else
+    ( set -o noclobber; openssl genpkey -algorithm ed25519 -out secrets/mandate_private_key )
+    openssl pkey -in secrets/mandate_private_key -pubout -outform DER | tail -c 32 > secrets/mandate_public_key
+    echo "  create  mandate keypair"
+fi
+
 if [[ -s secrets/node_signing_key ]]; then
     echo "  keep    node signing key"
 else

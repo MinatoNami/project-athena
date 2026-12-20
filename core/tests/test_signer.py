@@ -595,3 +595,40 @@ def test_issued_grants_are_signed_with_canonical_json(signer, people, enrolled, 
     assert datetime.fromisoformat(body["issued_at"]).tzinfo is not None
     assert body["key_id"] == grant_key.key_id
     assert datetime.fromisoformat(body["issued_at"]) <= datetime.now(UTC) + timedelta(seconds=5)
+
+
+def test_enroll_first_admin_runs_on_the_signer_host(
+    engine, role_engines, people, monkeypatch, tmp_path
+):
+    from cryptography.hazmat.primitives import serialization
+
+    import athena.db.base as base
+    from athena_signer.cli import main
+
+    key_file = tmp_path / "grant_private_key"
+    key_file.write_bytes(
+        Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    monkeypatch.setenv("ATHENA_SIGNER_GRANT_PRIVATE_KEY_FILE", str(key_file))
+    monkeypatch.setenv("ATHENA_SIGNER_MANDATE_PRIVATE_KEY_FILE", str(tmp_path / "absent"))
+    monkeypatch.setenv("ATHENA_SIGNER_RP_ID", RELYING_PARTY.rp_id)
+    monkeypatch.setenv("ATHENA_SIGNER_RP_ORIGINS", ",".join(RELYING_PARTY.origins))
+    monkeypatch.setattr(
+        base, "_factory", sessionmaker(bind=role_engines[SIGNER], expire_on_commit=False)
+    )
+    monkeypatch.setattr(base, "_engine", role_engines[SIGNER])
+
+    registration = tmp_path / "registration.json"
+    registration.write_text(json.dumps(FakeAuthenticator().registration()), encoding="utf-8")
+    command = ["enroll-first-admin", "--user", str(people.admin), "--registration"]
+    assert main([*command, str(registration)]) == 0
+    assert main([*command, str(registration)]) == 1
+    assert main([*command, str(tmp_path / "missing.json")]) == 2
+    assert _audit_actions(engine, f"user:{people.admin}")[-2:] == [
+        "SIGNER_FIRST_ADMIN_ENROLLED",
+        "SIGNER_FIRST_ADMIN_REFUSED",
+    ]
