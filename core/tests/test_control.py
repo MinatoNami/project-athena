@@ -495,6 +495,52 @@ def test_cancel_closes_a_follow_up_job_a_worker_already_claimed(session, finding
     assert claim(session, kinds=["triage.finding"]) is None
 
 
+def test_finish_with_a_stale_job_keeps_a_cancellation_committed_after_the_read(session, finding):
+    from athena.db.base import session_scope
+    from athena.db.models import Job
+    from athena.queue import finish
+
+    triage_job = _triage_job(session, finding.id)
+    session.commit()
+    claimed = claim(session, kinds=["triage.finding"])
+    assert claimed is not None and claimed.id == triage_job
+    session.commit()
+
+    stale = session.get(Job, triage_job)
+    assert stale.finished_at is None
+
+    with session_scope() as other:
+        assert cancel_investigation(other, finding.id) == [triage_job]
+
+    assert stale.finished_at is None
+    finish(session, stale, succeeded=True, result={"ok": True})
+    session.commit()
+
+    session.expire_all()
+    job = session.get(Job, triage_job)
+    assert job.succeeded is False
+    assert job.result is None
+    assert job.finished_at is not None
+
+
+def test_finish_with_a_stale_job_whose_row_was_deleted_does_nothing(session, finding):
+    from athena.db.base import session_scope
+    from athena.db.models import Job
+    from athena.queue import finish
+
+    triage_job = _triage_job(session, finding.id)
+    session.commit()
+    stale = session.get(Job, triage_job)
+
+    with session_scope() as other:
+        assert cancel_investigation(other, finding.id) == [triage_job]
+
+    finish(session, stale, succeeded=True)
+    session.commit()
+    session.expire_all()
+    assert session.get(Job, triage_job) is None
+
+
 def test_triage_in_flight_during_cancel_and_resume_records_nothing_and_keeps_the_cancelled_job(
     session, sweep_ready, monkeypatch
 ):
