@@ -2,6 +2,7 @@ FROM python:3.12-slim AS build
 WORKDIR /build
 COPY pyproject.toml ./
 COPY athena ./athena
+COPY athena_signer ./athena_signer
 RUN pip install --no-cache-dir --prefix=/install .
 
 FROM python:3.12-slim
@@ -14,6 +15,7 @@ COPY --from=build /install /usr/local
 WORKDIR /app
 COPY alembic.ini ./
 COPY athena ./athena
+COPY athena_signer ./athena_signer
 COPY evals ./evals
 USER athena
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
