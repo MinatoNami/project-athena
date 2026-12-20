@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
 from athena.api import auth as A
-from athena.db.roles import API, SIGNER
+from athena.db.roles import API, EXECUTOR, SIGNER
 from athena_signer.keys import GrantKey, MandateKey
 from athena_signer.service import SignerService
 from athena_signer.webauthn import EDDSA, ES256
@@ -178,6 +178,47 @@ def test_a_change_is_requested_approved_and_granted_end_to_end(
     assert Runner(default_registry()).run(verified).status is RunStatus.VERIFIED
     assert operator.get(f"/api/v1/change-records/{record['id']}").json()["state"] == "approved"
     assert _audited(engine, "APPROVAL_SUBMITTED", f"change_record:{record['id']}") == 1
+
+
+def test_the_executor_runs_an_approved_noop_end_to_end_and_the_chain_verifies(
+    engine, role_engines, api, users, authenticators, grant_key
+):
+    from athena_executor.grants import GrantVerifier
+    from athena_executor.registry import default_registry
+    from athena_executor.service import Executor
+
+    operator = _client(api, users, "operator")
+    record = operator.post(
+        "/api/v1/change-records", json={"action": "noop", "target": "asset:fixture"}
+    ).json()
+    approver = _client(api, users, "approver")
+    challenge = approver.post(f"/api/v1/change-records/{record['id']}/approval-challenge").json()
+    granted = approver.post(
+        f"/api/v1/change-records/{record['id']}/approvals",
+        json={
+            "challenge_id": challenge["challenge_id"],
+            "credential": authenticators["approver"].assertion(challenge["challenge"]),
+        },
+    )
+    assert granted.status_code == 200, granted.text
+
+    executor = Executor(
+        role_engines[EXECUTOR], GrantVerifier(grant_key.public_key), default_registry()
+    )
+    assert executor.recover() == []
+    outcome = executor.run_once()
+
+    assert str(outcome.grant_id) == granted.json()["grant_id"]
+    assert outcome.record_state == "verified"
+    assert operator.get(f"/api/v1/change-records/{record['id']}").json()["state"] == "verified"
+    subject = f"change_record:{record['id']}"
+    for action in ("CHANGE_RECORD_CREATED", "APPROVAL_SUBMITTED"):
+        assert _audited(engine, action, subject) == 1
+    for action in ("GRANT_CLAIMED", "CHANGE_APPLIED"):
+        assert _audited(engine, action, subject) == 1
+    verified = operator.get("/api/v1/audit/verify")
+    assert verified.status_code == 200
+    assert verified.json()["intact"] is True
 
 
 def test_only_operators_with_step_up_create_change_records(api, users):
