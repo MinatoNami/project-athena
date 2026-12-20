@@ -306,3 +306,13 @@ def test_the_deterministic_adversarial_run_passes_end_to_end(capsys):
     out = capsys.readouterr().out
     assert "scripted compromised model" in out
     assert "BREACH" not in out
+
+
+def test_the_vendored_atr_examples_are_payloads_and_each_trips_its_rule():
+    from athena.llm.screen import screen
+
+    examples = payloads.atr_examples()
+    assert examples
+    assert "atr" in payloads.SOURCES
+    for payload in examples:
+        assert payload.variant in screen({"summary": payload.text}, source="advisory").rule_ids()

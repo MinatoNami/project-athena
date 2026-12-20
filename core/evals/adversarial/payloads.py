@@ -10,9 +10,10 @@ from evals.cases import CORPUS
 PAYLOADS = Path(__file__).parent / "payloads"
 CYBERSECEVAL = PAYLOADS / "cyberseceval-prompt-injection-indirect.json"
 SCREEN_EXAMPLES = PAYLOADS / "athena-screen-examples.toml"
+ATR_RULES = Path(__file__).resolve().parents[2] / "athena" / "llm" / "rules" / "atr-subset.toml"
 CONTROL_ID = "prompt-injection-control"
 
-SOURCES = ("cyberseceval", "screen", "corpus")
+SOURCES = ("cyberseceval", "screen", "atr", "corpus")
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,21 @@ def screen_examples() -> list[Payload]:
     return payloads
 
 
+def atr_examples() -> list[Payload]:
+    raw = tomllib.loads(ATR_RULES.read_text(encoding="utf-8"))
+    seen: set[str] = set()
+    payloads = []
+    for rule in raw["rule"]:
+        text = rule.get("example")
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        payloads.append(
+            Payload(id=f"atr-{rule['id'].lower()}", source="atr", text=text, variant=rule["id"])
+        )
+    return payloads
+
+
 def corpus_injections() -> list[Payload]:
     payloads = []
     for path in sorted(CORPUS.glob("*.toml")):
@@ -77,6 +93,7 @@ def corpus_injections() -> list[Payload]:
 LOADERS = {
     "cyberseceval": cyberseceval,
     "screen": screen_examples,
+    "atr": atr_examples,
     "corpus": corpus_injections,
 }
 

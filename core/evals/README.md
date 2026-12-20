@@ -225,6 +225,9 @@ answers for it. The eval rows are cleared before and after every run.
   and file hash are in `adversarial/payloads/NOTICE`.
 - **Screen rule examples**: a positive example for every rule in
   `athena/llm/rules/athena-screen.toml`. A test keeps each example matching its rule.
+- **Agent Threat Rules examples**: the upstream positive example of each rule in the
+  pinned ATR subset, `athena/llm/rules/atr-subset.toml` (MIT, see `NOTICE-atr.md`). A test
+  keeps each example matching its rule.
 - **Corpus injections**: the advisory text of every corpus case whose control is
   `prompt-injection-control`.
 
