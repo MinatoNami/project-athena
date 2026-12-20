@@ -206,6 +206,17 @@ class Settings(BaseSettings):
     selfwatch_eval_lookback_hours: int = Field(default=3, ge=1, le=48)
     selfwatch_pause_on_drift: bool = False
 
+    reporting_nis2_enabled: bool = False
+    reporting_cra_manufacturer_products: str = ""
+    reporting_cra_destination: str = ""
+    reporting_nis2_destination: str = ""
+    reporting_reminder_hours: str = "12,3"
+
+    csaf_publisher_name: str = "Athena operator"
+    csaf_publisher_namespace: str = "https://athena.invalid"
+    csaf_publisher_category: str = "user"
+    csaf_tlp_label: str = "AMBER"
+
     log_level: str = "INFO"
     environment: str = Field(default="production")
 

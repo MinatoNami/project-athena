@@ -37,6 +37,7 @@ include = ["athena*"]
 "athena.llm" = ["rules/*.toml", "rules/NOTICE-atr.md", "policies/*.toml"]
 "athena.intel" = ["attack_data/*.toml", "attack_data/*.md"]
 "athena.playbooks" = ["d3fend.toml", "NOTICE-d3fend.md", "shipped/*.json"]
+"athena.export" = ["schemas/*.json", "schemas/*.md"]
 
 [tool.ruff]
 line-length = 100

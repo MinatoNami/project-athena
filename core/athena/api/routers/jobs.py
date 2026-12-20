@@ -27,6 +27,7 @@ from athena.workers import (
     investigate,  # noqa: F401
     node_ingest,  # noqa: F401
     notify_jobs,  # noqa: F401
+    reporting_jobs,  # noqa: F401
     repository,  # noqa: F401
     rescore,  # noqa: F401
     selfwatch_jobs,  # noqa: F401
