@@ -19,12 +19,13 @@ _INSERT = (
     "updated_at, health_state, window_ends_at, rollback_requested_at, rollback_requested_by, "
     "rollback_reason"
 )
-_SELECT = (
+_SELECT_FROM = (
     "SELECT id, action, target, parameters, finding_id, advisory_revision, dry_run_output, "
     "dry_run_digest, requester_id, state, claimed_by_grant, created_at, updated_at, "
     "health_state, window_ends_at, rollback_requested_at, rollback_requested_by, rollback_reason "
-    "FROM change_record WHERE id = :id"
+    "FROM change_record"
 )
+_SELECT = f"{_SELECT_FROM} WHERE id = :id"
 
 
 def create_change_record(
@@ -91,3 +92,22 @@ def as_dict(row: Any) -> dict[str, Any]:
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+def list_change_records(
+    session: Session, *, state: str | None, limit: int, offset: int
+) -> tuple[list[dict[str, Any]], int]:
+    where = "WHERE state = :state " if state is not None else ""
+    params = {"state": state, "limit": limit, "offset": offset}
+    rows = session.execute(
+        text(
+            f"{_SELECT_FROM} {where}"  # noqa: S608
+            "ORDER BY created_at DESC, id LIMIT :limit OFFSET :offset"
+        ),
+        params,
+    ).all()
+    total = session.execute(
+        text(f"SELECT count(*) FROM change_record {where}"),  # noqa: S608
+        params,
+    ).scalar_one()
+    return [as_dict(r) for r in rows], int(total)

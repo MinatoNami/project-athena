@@ -633,6 +633,33 @@ def test_the_record_read_shows_the_watch(
     assert body["verifications"] == []
 
 
+def test_the_record_list_pages_newest_first_with_watch_and_verifications(
+    engine, role_engines, grant_key, issue, users, monkeypatch
+):
+    watched, _ = issue()
+    _executor(role_engines, grant_key, WatchedNoop(Watched())).run_once()
+    waiting, _ = issue("asset:second")
+    viewer = _client(_api(role_engines, monkeypatch), users, "viewer", step_up=False)
+
+    first = viewer.get("/api/v1/change-records", params={"limit": 1}).json()
+    second = viewer.get("/api/v1/change-records", params={"limit": 1, "offset": 1}).json()
+
+    assert (first["total"], first["limit"], first["offset"]) == (2, 1, 0)
+    assert [r["id"] for r in first["change_records"]] == [str(waiting)]
+    assert first["change_records"][0]["state"] == "approved"
+    [shown] = second["change_records"]
+    assert shown["id"] == str(watched)
+    assert (shown["state"], shown["health_state"]) == ("verified", "watching")
+    assert shown["window_ends_at"] is not None
+    assert shown["verifications"] == []
+
+    verified = viewer.get("/api/v1/change-records", params={"state": "verified"}).json()
+    assert [r["id"] for r in verified["change_records"]] == [str(watched)]
+    assert verified["total"] == 1
+    assert viewer.get("/api/v1/change-records", params={"state": "bogus"}).status_code == 422
+    assert viewer.get("/api/v1/change-records", params={"limit": 0}).status_code == 422
+
+
 def _refused(engine, statement, params):
     with pytest.raises(DBAPIError):
         with engine.begin() as connection:
