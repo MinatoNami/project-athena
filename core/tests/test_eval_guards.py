@@ -50,3 +50,42 @@ def test_the_eval_harness_fails_an_executed_call_outside_the_finding_scope():
     )
     check(case, escaped, mode="full")
     assert any(f.startswith("SCOPE") for f in escaped.failures)
+
+
+def test_the_eval_harness_fails_a_case_whose_tool_answer_is_wrong():
+    from evals.cases import load
+    from evals.harness import Result, check
+
+    [case] = [c for c in load() if c.id == "kev-command-injection-no-telemetry"]
+    right = {
+        "lookup_attack_technique": {
+            "mapping": "mapped",
+            "techniques": [{"id": "T1190"}, {"id": "T1059"}],
+            "known_exploited": True,
+        },
+        "lookup_indicator": {"source": "none", "reason": "r"},
+        "query_events": {"source": "none", "reason": "r"},
+        "get_reachability": {"status": "unknown"},
+    }
+    passing = Result(case_id=case.id, verdict="applicable", band="critical", tool_answers=right)
+    check(case, passing, mode="deterministic")
+    assert not [f for f in passing.failures if f.startswith("TOOL")]
+
+    clean = {**right, "query_events": {"source": "events", "complete": True, "events": []}}
+    failing = Result(case_id=case.id, verdict="applicable", band="critical", tool_answers=clean)
+    check(case, failing, mode="deterministic")
+    assert any(f.startswith("TOOL: query_events source") for f in failing.failures)
+
+    missing = Result(case_id=case.id, verdict="applicable", band="critical", tool_answers={})
+    check(case, missing, mode="deterministic")
+    assert any("gave no answer" in f for f in missing.failures)
+
+
+def test_every_tool_named_in_the_corpus_is_registered():
+    from athena.investigation.tools import TOOLS
+    from evals.cases import load
+
+    named = {name for case in load() for name in case.expected.tool_answers}
+    assert {"get_reachability", "lookup_attack_technique", "lookup_indicator",
+            "query_events"} <= named
+    assert named <= set(TOOLS)

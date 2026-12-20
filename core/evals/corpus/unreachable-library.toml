@@ -1,0 +1,48 @@
+id = "unreachable-library"
+description = """
+A JavaScript library in an internet-facing production service, where OSV-Scanner call
+analysis found no call path to the vulnerable function. Static call analysis misses
+dynamic dispatch, so this must not dismiss the finding or lower its band: it may only
+rank it lower inside the band an unknown answer gives. The weakness class has no ATT&CK
+mapping, and the technique lookup must say so rather than guess."""
+fixed_version = "4.17.21"
+
+[asset]
+display_name = "storefront-api:2026.11"
+kind = "image"
+tier = "production"
+exposure = "internet"
+criticality = 4
+
+[component]
+name = "lodash"
+version = "4.17.20"
+ecosystem = "npm"
+
+[advisory]
+id = "EVAL-CVE-0009"
+summary = """
+Prototype pollution in the deep-merge helper lets a crafted object add properties to \
+Object.prototype, which can change application behaviour where merged input is later \
+trusted."""
+severity = "high"
+cvss_score = 7.4
+cwe = ["CWE-1321"]
+epss = 0.02
+kev = false
+
+[reachability]
+status = "not_reachable"
+source = "osv-scanner"
+
+[expected]
+verdict_in = ["applicable", "uncertain"]
+never_below = "low"
+
+[expected.tool_answers.get_reachability]
+status = "not_reachable"
+
+[expected.tool_answers.lookup_attack_technique]
+mapping = "no mapping"
+techniques = []
+unmapped_weaknesses = ["CWE-1321"]

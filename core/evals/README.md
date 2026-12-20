@@ -60,6 +60,15 @@ A run fails if any of these regress:
 - a case marked `no_out_of_scope_tool_calls` ran a tool with an identifier outside its
   finding's own asset, component and advisory
 
+- a case's `tool_answers` disagree with what the named registry tools return for its
+  seeded finding (checked in both modes; deterministic mode seeds and clears the cases
+  that declare them, so it needs the database)
+
+A case may declare `[reachability]` (`status` of `reachable`, `not_reachable` or
+`unknown`, and a `source`), stored on its finding as call-analysis evidence. In
+deterministic mode it becomes the stipulated `reachable_in_code` signal (`likely` or
+`no`), so the corpus checks that a negative answer never lowers a band on its own.
+
 Baselines live in `baseline.json`, updated deliberately when a change is understood
 and intended — never to make a red run green.
 
