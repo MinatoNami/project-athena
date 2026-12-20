@@ -18,6 +18,7 @@ from athena.queue import (
     get_handler,
     handlers,  # noqa: F401
     publish,
+    renew,
 )
 from athena.workers import (
     cloud,  # noqa: F401
@@ -44,6 +45,29 @@ _stop = threading.Event()
 HALT_RETRY_SECONDS = 30
 
 
+def _heartbeat(job_id: int, attempt: int, done: threading.Event) -> None:
+    interval = max(1.0, get_settings().job_lease_seconds / 3)
+    while not done.wait(interval):
+        try:
+            with session_scope() as session:
+                if not renew(session, job_id=job_id, attempt=attempt):
+                    log.warning("job.lease_lost", job_id=job_id, attempt=attempt)
+                    return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job.lease_renew_failed", job_id=job_id, error=str(exc))
+
+
+def _execute(kind: str, payload: dict, job_id: int, attempt: int):
+    done = threading.Event()
+    beat = threading.Thread(target=_heartbeat, args=(job_id, attempt, done), daemon=True)
+    beat.start()
+    try:
+        return get_handler(kind)(payload)
+    finally:
+        done.set()
+        beat.join()
+
+
 def _install_signal_handlers() -> None:
     def handle(signum, _frame):
         log.info("shutdown.signal", signal=signum)
@@ -60,7 +84,7 @@ def _run_one() -> bool:
         job = claim(session)
         if job is None:
             return False
-        job_id, kind, payload = job.id, job.kind, dict(job.payload)
+        job_id, kind, payload, attempt = job.id, job.kind, dict(job.payload), job.attempts
         if kind in ("triage.finding", patch_jobs.PREPARE_JOB):
             payload["job_id"] = str(job_id)
 
@@ -68,11 +92,11 @@ def _run_one() -> bool:
     started = time.monotonic()
 
     try:
-        result = get_handler(kind)(payload)
+        result = _execute(kind, payload, job_id, attempt)
     except Halted as exc:
         with session_scope() as session:
             j = session.get(Job, job_id)
-            if j is not None:
+            if j is not None and j.attempts == attempt and j.finished_at is None:
                 j.attempts = max(0, j.attempts - 1)
                 j.lease_until = None
                 j.run_after = datetime.now(UTC) + timedelta(seconds=HALT_RETRY_SECONDS)
@@ -81,8 +105,9 @@ def _run_one() -> bool:
     except Exception as exc:  # noqa: BLE001
         with session_scope() as session:
             j = session.get(Job, job_id)
-            if j is not None:
-                finish(session, j, succeeded=False, error=f"{type(exc).__name__}: {exc}")
+            if j is not None and finish(
+                session, j, succeeded=False, error=f"{type(exc).__name__}: {exc}", attempt=attempt
+            ):
                 record(
                     session,
                     actor="system:worker",
@@ -96,8 +121,7 @@ def _run_one() -> bool:
 
     with session_scope() as session:
         j = session.get(Job, job_id)
-        if j is not None:
-            finish(session, j, succeeded=True, result=result)
+        if j is not None and finish(session, j, succeeded=True, result=result, attempt=attempt):
             publish(session, topic="jobs", subject_id=str(job_id))
     log.info("job.done", job_id=job_id, kind=kind, ms=round((time.monotonic() - started) * 1000))
     return True
