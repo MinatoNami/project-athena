@@ -163,6 +163,12 @@ class Settings(BaseSettings):
 
     investigation_floor: str = "all"
 
+    selfwatch_window_hours: int = Field(default=14 * 24, ge=24, le=90 * 24)
+    selfwatch_min_samples: int = Field(default=72, ge=12)
+    selfwatch_threshold: float = Field(default=6.0, gt=0)
+    selfwatch_eval_lookback_hours: int = Field(default=3, ge=1, le=48)
+    selfwatch_pause_on_drift: bool = False
+
     log_level: str = "INFO"
     environment: str = Field(default="production")
 

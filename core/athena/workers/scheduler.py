@@ -30,6 +30,7 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("suppression-review", HOUR, "suppression.review", {}),
     ("notify-dispatch", 5 * 60, "notify.dispatch", {}),
     ("evidence-sweep", 60, "evidence.sweep", {}),
+    ("selfwatch", 15 * 60, "selfwatch.evaluate", {}),
 ]
 
 
