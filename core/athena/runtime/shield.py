@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from athena.audit import record
+
 LAB_ENVIRONMENT = "lab"
 SHIELD_ACTION = "runtime.shirudo_shield"
+ATTESTATION_EVENT = "SHIRUDO_ATTESTATION"
 
 
 class ShirudoGateClosed(PermissionError):
@@ -54,3 +58,28 @@ def require_shirudo_lab(settings: Any) -> None:
 def prepare_shield_request(request: ShieldRequest, settings: Any) -> ShieldRequest:
     require_shirudo_lab(settings)
     return request
+
+
+class ShieldAttestation(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    node_id: uuid.UUID
+    profile: str = Field(pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=63)
+    quote_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pcr_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    attested_at: datetime
+    finding_id: uuid.UUID | None = None
+    grant_id: uuid.UUID | None = None
+
+
+def record_attestation(
+    session: Any, attestation: ShieldAttestation, settings: Any, *, actor: str
+) -> None:
+    require_shirudo_lab(settings)
+    record(
+        session,
+        actor=actor,
+        action=ATTESTATION_EVENT,
+        subject=f"node:{attestation.node_id}",
+        detail={"source": "shirudo attest", **attestation.model_dump(mode="json")},
+    )
