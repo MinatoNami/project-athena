@@ -9,7 +9,17 @@ release_fail() {
 }
 
 release_escape_regexp() {
-    sed 's/[][\.*^$()+?{}|]/\\&/g' <<<"$1"
+    local text=$1 escaped="" char i
+    local special='][\.*^$()+?{}|'
+    for ((i = 0; i < ${#text}; i++)); do
+        char=${text:i:1}
+        if [[ $special == *"$char"* ]]; then
+            escaped+="\\$char"
+        else
+            escaped+=$char
+        fi
+    done
+    printf '%s\n' "$escaped"
 }
 
 release_identity_load() {

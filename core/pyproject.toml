@@ -52,4 +52,5 @@ ignore = ["S101", "B008"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 filterwarnings = ["error::DeprecationWarning"]
