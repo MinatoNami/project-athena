@@ -18,6 +18,7 @@ gen() {
 }
 
 gen db_password           openssl rand -base64 32
+gen migrate_db_password   openssl rand -base64 32
 gen api_db_password       openssl rand -base64 32
 gen worker_db_password    openssl rand -base64 32
 gen scheduler_db_password openssl rand -base64 32
