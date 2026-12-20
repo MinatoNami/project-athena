@@ -22,6 +22,10 @@ class Scripted:
             raise OperationalError("SELECT 1", {}, Exception("db down"))
         return []
 
+    def watch(self):
+        self.calls.append("watch")
+        return []
+
     def run_once(self):
         self.calls.append("run_once")
         if not self.script:
@@ -43,9 +47,13 @@ def test_serve_recovers_once_before_claiming_and_retries_database_errors():
     assert executor.calls == [
         "recover",
         "recover",
+        "watch",
         "run_once",
+        "watch",
         "run_once",
+        "watch",
         "run_once",
+        "watch",
         "run_once",
     ]
 

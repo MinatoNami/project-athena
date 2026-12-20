@@ -3,6 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, ClassVar
 
 
@@ -15,6 +16,7 @@ class ActionRequest:
 class Action(ABC):
     name: ClassVar[str]
     reversible: ClassVar[bool] = True
+    health_window: timedelta = timedelta(0)
 
     @abstractmethod
     def plan(self, request: ActionRequest) -> Any: ...
@@ -27,3 +29,6 @@ class Action(ABC):
 
     @abstractmethod
     def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None: ...
+
+    def health(self, request: ActionRequest, plan: Any) -> bool:
+        return True

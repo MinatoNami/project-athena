@@ -33,7 +33,8 @@ _COLUMNS = (
     "p.created_at, p.updated_at, c.action, c.target, c.parameters, c.finding_id, "
     "c.advisory_revision, c.dry_run_output, c.dry_run_digest, c.requester_id, "
     "c.state AS record_state, c.claimed_by_grant, c.created_at AS record_created_at, "
-    "c.updated_at AS record_updated_at"
+    "c.updated_at AS record_updated_at, c.health_state, c.window_ends_at, "
+    "c.rollback_requested_at, c.rollback_requested_by, c.rollback_reason"
 )
 _FROM = "FROM approval_proposal p JOIN change_record c ON c.id = p.change_record_id"
 
@@ -53,6 +54,11 @@ class _Record:
         self.claimed_by_grant = row.claimed_by_grant
         self.created_at = row.record_created_at
         self.updated_at = row.record_updated_at
+        self.health_state = row.health_state
+        self.window_ends_at = row.window_ends_at
+        self.rollback_requested_at = row.rollback_requested_at
+        self.rollback_requested_by = row.rollback_requested_by
+        self.rollback_reason = row.rollback_reason
 
 
 def change_of(row: Any) -> _Record:

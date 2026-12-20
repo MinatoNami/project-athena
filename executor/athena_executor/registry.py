@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import timedelta
 
 from athena_executor.actions.base import Action
-from athena_executor.actions.noop import NoopAction
+from athena_executor.actions.noop import NoopAction, fixed_health
 
 
 class UnknownAction(LookupError):
@@ -34,5 +35,9 @@ class ActionRegistry:
         return frozenset(self._actions)
 
 
-def default_registry() -> ActionRegistry:
-    return ActionRegistry([NoopAction()])
+def default_registry(
+    *, noop_health_window: timedelta = timedelta(0), noop_healthy: bool = True
+) -> ActionRegistry:
+    return ActionRegistry(
+        [NoopAction(health_window=noop_health_window, health_check=fixed_health(noop_healthy))]
+    )

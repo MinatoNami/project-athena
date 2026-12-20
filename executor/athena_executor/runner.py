@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import hmac
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -26,6 +27,7 @@ class RunResult:
     steps: tuple[str, ...]
     plan_digest: str | None = None
     reason: str | None = None
+    health_window: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -85,7 +87,7 @@ class Runner:
 
         steps.append("verify")
         if _verified(action, request, plan, applied):
-            return result(RunStatus.VERIFIED)
+            return _watched(result(RunStatus.VERIFIED), action)
         if not action.reversible:
             return result(RunStatus.NEEDS_HUMAN, "verify failed")
         return self._compensate(action, request, plan, applied, steps, result, "verify failed")
@@ -112,10 +114,47 @@ class Runner:
         request = ActionRequest(target=grant.target, parameters=grant.parameters)
         steps.append("verify")
         if _verified(action, request, approved_plan, None):
-            return result(RunStatus.VERIFIED, "the interrupted apply had completed")
+            completed = result(RunStatus.VERIFIED, "the interrupted apply had completed")
+            return _watched(completed, action)
         return self._compensate(
             action, request, approved_plan, None, steps, result, "an apply was interrupted"
         )
+
+    def check_health(self, grant: VerifiedGrant, approved_plan: Any) -> bool:
+        if not isinstance(grant, VerifiedGrant):
+            raise TypeError("the runner only accepts a grant the verifier authenticated")
+        if not _plan_matches(approved_plan, grant):
+            return False
+        try:
+            action = self._registry.get(grant.action)
+        except UnknownAction:
+            return False
+        request = ActionRequest(target=grant.target, parameters=grant.parameters)
+        try:
+            return action.health(request, approved_plan) is True
+        except Exception:
+            return False
+
+    def roll_back(self, grant: VerifiedGrant, approved_plan: Any, reason: str) -> RunResult:
+        if not isinstance(grant, VerifiedGrant):
+            raise TypeError("the runner only accepts a grant the verifier authenticated")
+
+        steps: list[str] = []
+        digest = plan_digest(approved_plan)
+
+        def result(status: RunStatus, why: str | None = None) -> RunResult:
+            return RunResult(status, grant.action, tuple(steps), digest, why)
+
+        if not _plan_matches(approved_plan, grant):
+            return result(RunStatus.NEEDS_HUMAN, "the stored plan does not match the grant")
+        try:
+            action = self._registry.get(grant.action)
+        except UnknownAction:
+            return result(RunStatus.NEEDS_HUMAN, f"no action named {grant.action} is registered")
+        if not action.reversible:
+            return result(RunStatus.NEEDS_HUMAN, f"{reason}; the action is irreversible")
+        request = ActionRequest(target=grant.target, parameters=grant.parameters)
+        return self._compensate(action, request, approved_plan, None, steps, result, reason)
 
     @staticmethod
     def _compensate(
@@ -133,6 +172,17 @@ class Runner:
         except Exception as exc:
             return result(RunStatus.ROLLBACK_FAILED, f"rollback failed: {type(exc).__name__}")
         return result(RunStatus.ROLLED_BACK, reason)
+
+
+def _plan_matches(plan: Any, grant: VerifiedGrant) -> bool:
+    return hmac.compare_digest(plan_digest(plan).encode(), grant.dry_run_hash.encode())
+
+
+def _watched(verified: RunResult, action: Action) -> RunResult:
+    window = action.health_window
+    if window <= timedelta(0):
+        return verified
+    return replace(verified, health_window=window)
 
 
 def _verified(action: Action, request: ActionRequest, plan: Any, applied: Any) -> bool:

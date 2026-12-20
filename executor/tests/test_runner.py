@@ -235,3 +235,96 @@ def test_noop_round_trip_from_dry_run_to_verified():
     assert result.status is RunStatus.VERIFIED
     assert result.plan_digest == dry_run.digest
     assert result.steps == ("plan", "apply", "verify")
+
+
+class Watched(Recording):
+    def __init__(self, *, window: timedelta, healthy: Any = True, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.health_window = window
+        self.healthy = healthy
+
+    def health(self, request: ActionRequest, plan: Any) -> bool:
+        self._step("health")
+        return self.healthy
+
+
+def test_a_verified_run_carries_the_actions_health_window():
+    result = run_with(Watched(window=timedelta(minutes=10)))
+    assert result.status is RunStatus.VERIFIED
+    assert result.health_window == timedelta(minutes=10)
+
+
+def test_an_action_without_a_window_is_not_watched():
+    assert run_with(Recording()).health_window is None
+
+
+def test_a_recovered_apply_that_completed_is_watched_too():
+    action = Watched(window=timedelta(seconds=30))
+    result = Runner(ActionRegistry([action])).recover(grant(), {"steps": ["touch"]})
+    assert result.status is RunStatus.VERIFIED
+    assert result.health_window == timedelta(seconds=30)
+
+
+@pytest.mark.parametrize("answer", [True, False, "yes", None])
+def test_only_a_true_health_answer_counts_as_healthy(answer):
+    runner = Runner(ActionRegistry([Watched(window=timedelta(1), healthy=answer)]))
+    assert runner.check_health(grant(), {"steps": ["touch"]}) is (answer is True)
+
+
+def test_a_raising_health_check_is_unhealthy():
+    action = Watched(window=timedelta(1), fail_in="health")
+    assert Runner(ActionRegistry([action])).check_health(grant(), {"steps": ["touch"]}) is False
+
+
+def test_health_is_never_checked_against_an_unapproved_plan():
+    action = Watched(window=timedelta(1))
+    runner = Runner(ActionRegistry([action]))
+    assert runner.check_health(grant(), {"steps": ["other"]}) is False
+    assert action.calls == []
+
+
+def test_roll_back_compensates_a_verified_change():
+    action = Recording()
+    result = Runner(ActionRegistry([action])).roll_back(grant(), {"steps": ["touch"]}, "asked")
+    assert action.calls == ["rollback"]
+    assert (result.status, result.reason, result.steps) == (
+        RunStatus.ROLLED_BACK,
+        "asked",
+        ("rollback",),
+    )
+
+
+def test_roll_back_of_an_irreversible_action_needs_a_human():
+    action = Irreversible()
+    result = Runner(ActionRegistry([action])).roll_back(grant(), {"steps": ["touch"]}, "asked")
+    assert action.calls == []
+    assert result.status is RunStatus.NEEDS_HUMAN
+
+
+def test_roll_back_refuses_a_stored_plan_the_grant_did_not_approve():
+    action = Recording()
+    result = Runner(ActionRegistry([action])).roll_back(grant(), {"steps": ["other"]}, "asked")
+    assert action.calls == []
+    assert result.status is RunStatus.NEEDS_HUMAN
+
+
+def test_a_failing_roll_back_is_reported():
+    action = Recording(fail_in="rollback")
+    result = Runner(ActionRegistry([action])).roll_back(grant(), {"steps": ["touch"]}, "asked")
+    assert result.status is RunStatus.ROLLBACK_FAILED
+
+
+def test_the_noop_health_check_and_window_are_configurable():
+    registry = default_registry(noop_health_window=timedelta(seconds=5), noop_healthy=False)
+    noop = registry.get("noop")
+    request = ActionRequest(target="node:7")
+    assert noop.health_window == timedelta(seconds=5)
+    assert noop.health(request, noop.plan(request)) is False
+    plain = default_registry().get("noop")
+    assert plain.health_window == timedelta(0)
+    assert plain.health(request, plain.plan(request)) is True
+
+
+def test_a_negative_noop_window_is_refused():
+    with pytest.raises(ValueError):
+        NoopAction(health_window=timedelta(seconds=-1))
