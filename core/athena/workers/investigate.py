@@ -504,7 +504,7 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
     if context is None:
         return {"status": "skipped"}
 
-    from athena.control import Halted, is_investigation_blocked
+    from athena.control import Halted, is_investigation_blocked, lock_controls
 
     with session_scope() as session:
         if is_investigation_blocked(session, uuid.UUID(str(finding_id))):
@@ -517,6 +517,7 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
         if finding is None:
             return {"status": "gone"}
 
+        lock_controls(session, exclusive=False)
         if is_investigation_blocked(session, finding.id):
             raise Halted("investigation was halted or paused during triage; verdict not recorded")
 

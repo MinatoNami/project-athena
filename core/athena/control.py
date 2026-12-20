@@ -12,8 +12,16 @@ INVESTIGATION_KIND_PREFIX = "investigate."
 TRIAGE_KIND = "triage.finding"
 
 
+CONTROL_LOCK_KEY = 0x41544845_4E410001
+
+
 class Halted(RuntimeError):
     pass
+
+
+def lock_controls(session: Session, *, exclusive: bool) -> None:
+    function = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    session.execute(text(f"SELECT {function}(:key)"), {"key": CONTROL_LOCK_KEY})
 
 
 @dataclass
@@ -46,6 +54,7 @@ def is_halted(session: Session) -> bool:
 
 
 def set_halt(session: Session, *, halted: bool, reason: str | None, actor: str) -> HaltState:
+    lock_controls(session, exclusive=True)
     session.execute(
         text(
             """
@@ -76,6 +85,7 @@ def is_investigation_blocked(session: Session, finding_id: uuid.UUID) -> bool:
 
 
 def pause_investigation(session: Session, finding_id: uuid.UUID, *, actor: str) -> bool:
+    lock_controls(session, exclusive=True)
     row = session.execute(
         text(
             """

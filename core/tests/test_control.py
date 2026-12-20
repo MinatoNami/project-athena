@@ -530,6 +530,53 @@ def test_a_control_committed_while_triage_computes_blocks_the_verdict(
     assert _open_jobs(session, finding.id) == []
 
 
+def _try_lock(function: str) -> bool:
+    from athena.control import CONTROL_LOCK_KEY
+    from athena.db.base import session_scope
+
+    with session_scope() as other:
+        return bool(
+            other.execute(
+                text(f"SELECT {function}(:key)"), {"key": CONTROL_LOCK_KEY}
+            ).scalar()
+        )
+
+
+@pytest.mark.parametrize("control", ["halt", "pause"])
+def test_a_control_change_holds_the_lock_until_it_commits(session, sweep_ready, control):
+    from athena.db.base import session_scope
+
+    with session_scope() as mutating:
+        if control == "halt":
+            set_halt(mutating, halted=True, reason="drill", actor="test")
+        else:
+            pause_investigation(mutating, sweep_ready.id, actor="test")
+        assert _try_lock("pg_try_advisory_xact_lock_shared") is False
+    assert _try_lock("pg_try_advisory_xact_lock_shared") is True
+    session.rollback()
+    set_halt(session, halted=False, reason=None, actor="test")
+    resume_investigation(session, sweep_ready.id)
+    session.commit()
+
+
+def test_triage_blocks_control_changes_between_its_final_check_and_its_commit(
+    session, sweep_ready, triaged_to_investigate, monkeypatch
+):
+    import athena.workers.investigate as investigate
+
+    seen = {}
+    real_record = investigate.record
+
+    def probing_record(*args, **kwargs):
+        seen["exclusive"] = _try_lock("pg_try_advisory_xact_lock")
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(investigate, "record", probing_record)
+    assert _run_triage(triaged_to_investigate.id)["status"] == "triaged"
+    assert seen == {"exclusive": False}
+    assert _try_lock("pg_try_advisory_xact_lock") is True
+
+
 @pytest.fixture
 def triaged_to_investigate(session, finding, monkeypatch):
     from types import SimpleNamespace
