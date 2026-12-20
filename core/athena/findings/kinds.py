@@ -201,3 +201,43 @@ def resolve_absent(
             detail={"kind": finding.kind, "fingerprint": finding.fingerprint},
         )
     return resolved
+
+
+def resolve_observed_clean(
+    session: Session,
+    *,
+    kind: str,
+    subject: Subject,
+    key: str,
+    evidence: dict[str, Any] | None = None,
+) -> Finding | None:
+    from athena.audit import record
+
+    if kind == VULNERABILITY or kind not in RECORDABLE_KINDS:
+        raise ValueError(f"Finding kind {kind!r} is not resolved here")
+    if subject.is_empty():
+        raise ValueError("Resolving needs a subject to scope it")
+    identity = fingerprint(kind, subject, key)
+    finding = session.execute(
+        select(Finding)
+        .where(
+            Finding.kind == kind,
+            Finding.fingerprint == identity,
+            Finding.state.notin_(CLOSED_STATES),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if finding is None:
+        return None
+    now = datetime.now(UTC)
+    finding.state = "resolved"
+    finding.state_changed_at = now
+    finding.last_evaluated_at = now
+    record(
+        session,
+        actor="system:findings",
+        action="FINDING_RESOLVED",
+        subject=f"finding:{finding.id}",
+        detail={"kind": kind, "fingerprint": identity, "observed_clean": evidence or {}},
+    )
+    return finding
