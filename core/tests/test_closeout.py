@@ -105,7 +105,7 @@ def test_a_resolved_finding_reports_its_timeline_evidence_and_chain(session):
     report = _report(session, finding)
 
     assert report["scope"]["basis"] == "finding"
-    assert "reserved" in report["scope"]["note"]
+    assert "deterministic" in report["scope"]["note"]
     assert report["status"]["closed"] is True
     actions = [e["action"] for e in report["timeline"]["events"]]
     assert actions == ["HOST_OBSERVED", "FINDING_RESOLVED"]

@@ -73,8 +73,9 @@ def resolve_scope(session: Session, primary: Finding, related: Iterable[str] = (
     else:
         basis = "finding"
         note = (
-            "Incidents are a reserved finding kind with no creation path yet, so this "
-            "reports on a finding and any related findings named with it."
+            "This reports on a finding and any related findings named with it. Incidents "
+            "are opened by deterministic detection and compromise rules and report on "
+            f"the findings they link in {RELATED_KEY}."
         )
     return Scope(basis=basis, primary=primary, findings=findings, missing=missing, note=note)
 
