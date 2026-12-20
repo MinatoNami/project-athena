@@ -1,4 +1,4 @@
-# 0002 — File integrity findings and the accepted baseline
+# 0031 — File integrity findings and the accepted baseline
 
 **Status:** Accepted · **Date:** 21 December 2026
 **Related:** [Security Agent Implementation Plan](../SECURITY_AGENT_PLAN.md), item 2.3 · [Node agent](../../deploy/node/README.md)
