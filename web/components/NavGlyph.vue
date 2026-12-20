@@ -33,6 +33,9 @@ defineProps<{ name: string }>()
       <path d="M4 18.5a8.5 8.5 0 0116 0" /><path d="M7.5 18.5a4.5 4.5 0 019 0" />
       <circle cx="12" cy="18.5" r="1" />
     </template>
+    <template v-else-if="name === 'approvals'">
+      <path d="M12 3.8l7 2.6v5.2c0 4.3-2.9 7.6-7 8.8-4.1-1.2-7-4.5-7-8.8V6.4z" /><path d="M8.8 12.2l2.3 2.3 4.2-4.5" />
+    </template>
     <template v-else-if="name === 'users'">
       <circle cx="9" cy="8.5" r="3.2" /><path d="M3.5 19.5a5.5 5.5 0 0111 0" />
       <path d="M15.5 5.6a3.2 3.2 0 010 5.8" /><path d="M17.5 14.4a5.5 5.5 0 013 5.1" />
