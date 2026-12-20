@@ -80,6 +80,9 @@ class InvestigationScope:
     allowed_tools: frozenset[str]
     max_calls: int
     max_calls_per_tool: int
+    evidence_ids: frozenset[str] = frozenset()
+    max_evidence_requests: int = 0
+    mandate_id: str | None = None
 
     @classmethod
     def for_finding(
@@ -91,6 +94,9 @@ class InvestigationScope:
         allowed_tools: Iterable[str],
         max_calls: int,
         max_calls_per_tool: int = 3,
+        evidence_ids: Iterable[str] = (),
+        max_evidence_requests: int = 0,
+        mandate_id: str | None = None,
     ) -> InvestigationScope:
         return cls(
             asset_ids=frozenset({str(asset_id)}),
@@ -99,6 +105,9 @@ class InvestigationScope:
             allowed_tools=frozenset(allowed_tools),
             max_calls=max_calls,
             max_calls_per_tool=max_calls_per_tool,
+            evidence_ids=frozenset(str(i) for i in evidence_ids),
+            max_evidence_requests=max_evidence_requests,
+            mandate_id=mandate_id,
         )
 
     def ids_for(self, kind: str) -> frozenset[str]:
@@ -119,10 +128,14 @@ class ToolCallRequest:
 class CallLedger:
     total: int = 0
     per_tool: dict[str, int] = field(default_factory=dict)
+    evidence_requests: int = 0
 
     def record(self, name: str) -> None:
         self.total += 1
         self.per_tool[name] = self.per_tool.get(name, 0) + 1
+
+    def record_evidence_request(self) -> None:
+        self.evidence_requests += 1
 
 
 @dataclass(frozen=True)
@@ -130,6 +143,8 @@ class PolicyDecision:
     allowed: bool
     rule: str
     reason: str
+    policy_version: str = ""
+    policy_sha256: str = ""
 
     def as_refusal(self, name: Any) -> str:
         return (
@@ -222,6 +237,82 @@ def check_tool_call(
 ) -> PolicyDecision:
     for rule_name, rule in TOOL_CALL_RULES:
         reason = rule(call, scope, ledger)
+        if reason is not None:
+            return PolicyDecision(allowed=False, rule=rule_name, reason=reason)
+    return ALLOWED
+
+
+MAX_EVIDENCE_ID_CHARS = 64
+
+
+@dataclass(frozen=True)
+class EvidenceRequest:
+    query_id: Any
+    asset_id: Any
+
+
+EvidenceRule = Callable[[EvidenceRequest, InvestigationScope, CallLedger], str | None]
+
+
+def evidence_is_well_formed(
+    request: EvidenceRequest, scope: InvestigationScope, ledger: CallLedger
+) -> str | None:
+    if not isinstance(request.query_id, str) or not isinstance(request.asset_id, str):
+        return "query_id and asset_id must both be string identifiers"
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", request.query_id):
+        return "query_id must be an allowlisted evidence query id, not a query"
+    if len(request.asset_id) > MAX_ARGUMENT_CHARS:
+        return "asset_id is longer than any identifier in scope"
+    return None
+
+
+def evidence_is_allowed(
+    request: EvidenceRequest, scope: InvestigationScope, ledger: CallLedger
+) -> str | None:
+    if request.query_id not in scope.evidence_ids:
+        allowed = ", ".join(sorted(scope.evidence_ids)) or "none"
+        return (
+            f"{request.query_id!r} is not an evidence query this investigation may request. "
+            f"Allowed: {allowed}"
+        )
+    return None
+
+
+def evidence_asset_is_in_scope(
+    request: EvidenceRequest, scope: InvestigationScope, ledger: CallLedger
+) -> str | None:
+    if request.asset_id not in scope.asset_ids:
+        return (
+            f"asset_id={request.asset_id!r} is outside this investigation's scope; only the "
+            "asset given in the question may be named"
+        )
+    return None
+
+
+def within_evidence_budget(
+    request: EvidenceRequest, scope: InvestigationScope, ledger: CallLedger
+) -> str | None:
+    if ledger.evidence_requests >= scope.max_evidence_requests:
+        return (
+            f"the investigation may file {scope.max_evidence_requests} evidence request(s) "
+            "and has none left"
+        )
+    return None
+
+
+EVIDENCE_RULES: tuple[tuple[str, EvidenceRule], ...] = (
+    ("evidence_well_formed", evidence_is_well_formed),
+    ("evidence_allowed", evidence_is_allowed),
+    ("evidence_asset_in_scope", evidence_asset_is_in_scope),
+    ("evidence_budget", within_evidence_budget),
+)
+
+
+def check_evidence_request(
+    request: EvidenceRequest, scope: InvestigationScope, ledger: CallLedger
+) -> PolicyDecision:
+    for rule_name, rule in EVIDENCE_RULES:
+        reason = rule(request, scope, ledger)
         if reason is not None:
             return PolicyDecision(allowed=False, rule=rule_name, reason=reason)
     return ALLOWED

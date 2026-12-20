@@ -15,6 +15,7 @@ from athena.db.models import (
     Component,
     Finding,
     InvestigationRecord,
+    Node,
     Vulnerability,
 )
 from athena.intel.authority import SOURCE_AUTHORITY, Authority
@@ -48,6 +49,17 @@ def build(case) -> dict[str, Any]:
     with session_scope() as session:
         host = _asset(session, case, kind=case.asset.get("kind", "host"),
                       suffix="asset", spec=case.asset)
+        if case.node_enrolled:
+            session.flush()
+            session.add(
+                Node(
+                    asset_id=host.id,
+                    display_name=f"{EVAL_IDENTITY_PREFIX}{case.id}",
+                    public_key=uuid.uuid5(uuid.NAMESPACE_URL, case.id).bytes * 2,
+                    platform="linux",
+                    capabilities=[],
+                )
+            )
 
         for index, svc in enumerate(case.services):
             service = _asset(
@@ -181,6 +193,7 @@ def clear() -> int:
                 )
             ).scalars().all()
             session.execute(delete(Finding).where(Finding.asset_id.in_(asset_ids)))
+            session.execute(delete(Node).where(Node.asset_id.in_(asset_ids)))
             session.execute(
                 delete(AssetEdge).where(
                     AssetEdge.src_id.in_(asset_ids) | AssetEdge.dst_id.in_(asset_ids)

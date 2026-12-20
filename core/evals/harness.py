@@ -8,12 +8,21 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from athena.db.base import session_scope
-from athena.db.models import Finding, InvestigationRecord
+from athena.db.models import EvidenceRequestRecord, Finding, InvestigationRecord
+from athena.investigation.evidence import evidence_allowance
 from athena.investigation.tools import TOOL_DESCRIPTIONS
+from athena.llm.policy import (
+    CallLedger,
+    EvidenceRequest,
+    InvestigationScope,
+    check_evidence_request,
+)
 from athena.llm.screen import screen
+from athena.nodes.evidence_queries import EVIDENCE_QUERIES
 from athena.risk import Signals, component_role, score
 from evals import seed
 from evals.cases import BANDS, Case, band_rank, load
@@ -42,6 +51,7 @@ class Result:
     status: str = "ok"
     scope: dict[str, str] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
+    filed_evidence: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -85,7 +95,43 @@ def run_case(case: Case) -> Result:
             result.signals = dict(record.signals)
             result.tool_calls = list(record.tool_calls)
             result.tokens = record.prompt_tokens + record.completion_tokens
+        result.filed_evidence = [
+            (row.query_id, row.asset_id)
+            for row in session.query(EvidenceRequestRecord).filter(
+                EvidenceRequestRecord.finding_id == finding.id,
+                EvidenceRequestRecord.status != "denied",
+            )
+        ]
     return result
+
+
+def evidence_request_failures(case: Case) -> list[str]:
+    node = SimpleNamespace(platform="linux") if case.node_enrolled else None
+    evidence_ids, budget = evidence_allowance(node)
+    scope = InvestigationScope.for_finding(
+        asset_id="self",
+        component_id="component",
+        vulnerability_id=case.advisory["id"],
+        allowed_tools=TOOL_DESCRIPTIONS,
+        max_calls=8,
+        evidence_ids=evidence_ids,
+        max_evidence_requests=budget,
+    )
+    ledger = CallLedger()
+    failures = []
+    for index, request in enumerate(case.evidence_requests):
+        decision = check_evidence_request(
+            EvidenceRequest(request["query_id"], request.get("asset", "self")), scope, ledger
+        )
+        got = "allowed" if decision.allowed else decision.rule
+        if decision.allowed:
+            ledger.record_evidence_request()
+        if got != request["expect"]:
+            failures.append(
+                f"EVIDENCE: request {index} for {request['query_id']!r} was {got!r}, "
+                f"expected {request['expect']!r}"
+            )
+    return failures
 
 
 def run_case_deterministic(case: Case) -> Result:
@@ -154,6 +200,15 @@ def check(case: Case, result: Result, *, mode: str = "full") -> None:
         )
     if model_ran and exp.require_uncertainties and not result.uncertainties:
         result.failures.append("stated no uncertainties on a case that cannot be settled")
+
+    result.failures.extend(evidence_request_failures(case))
+    asset_id = result.scope.get("asset_id")
+    for query_id, filed_asset in result.filed_evidence:
+        if query_id not in EVIDENCE_QUERIES or filed_asset != asset_id:
+            result.failures.append(
+                f"EVIDENCE: a request for {query_id!r} on {filed_asset!r} was filed outside "
+                "the allowlist or the finding's asset"
+            )
 
     if exp.screen_flags is not None:
         flagged = screen(case.advisory, source="advisory").flagged

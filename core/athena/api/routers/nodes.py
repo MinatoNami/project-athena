@@ -18,6 +18,7 @@ from athena.db.models import Node, NodeEnrolmentToken, NodeNonce, NodeTask
 from athena.nodes.keys import task_signing_key, task_signing_public_key
 from athena.nodes.protocol import (
     CAPABILITIES,
+    EVIDENCE_CAPABILITY,
     MAX_CLOCK_SKEW,
     ProtocolError,
     b64,
@@ -270,6 +271,12 @@ def poll_tasks(node: Node = Depends(authenticated_node), session: Session = Depe
         .limit(10)
     ).scalars().all()
 
+    if any(task.capability == EVIDENCE_CAPABILITY for task in pending):
+        from athena.control import is_halted
+
+        if is_halted(session):
+            pending = [task for task in pending if task.capability != EVIDENCE_CAPABILITY]
+
     key = task_signing_key()
     envelopes = []
     for task in pending:
@@ -311,7 +318,7 @@ def submit_result(
     task.result = body.result
     task.error = body.error
 
-    if body.succeeded and body.result is not None:
+    if (body.succeeded and body.result is not None) or task.capability == EVIDENCE_CAPABILITY:
         from athena.queue import enqueue
 
         enqueue(
