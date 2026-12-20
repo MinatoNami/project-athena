@@ -8,13 +8,23 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from athena.approvals.connector_plans import FINDING_TABLES, OBSERVED_ACTIONS
 from athena.approvals.controls import STALE_REVISION, staleness
+from athena.approvals.host_plans import PIN_PACKAGE, HostPlanError
 from athena.approvals.plans import WORKSPACE_ACTIONS
 from athena.approvals.records import as_dict as record_dict
 from athena.approvals.records import create_change_record
 from athena.db.models import Finding, PatchWorkspace
+from athena.remediation.upgrade import Upgrade
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
-from athena.remediation.workspace import PROPOSED, diff_digest, dry_run_digest
+from athena.remediation.workspace import (
+    PROPOSED,
+    diff_digest,
+    dry_run_digest,
+    pin_dry_run_plan,
+    pin_parameters,
+    plan_digest,
+)
 
 ROLLOUT_STAGES = ("single", "canary", "fleet")
 
@@ -189,6 +199,12 @@ def propose_from_plan(
         raise ValueError("rollout_stage is single, canary or fleet")
     if (rollout_stage == "single") != (rollout_group is None):
         raise ValueError("a canary or fleet proposal names its rollout group, a single one none")
+    if action in OBSERVED_ACTIONS:
+        table, _, value = target.partition(":")
+        if table not in FINDING_TABLES:
+            raise ValueError(f"{action} targets the finding the credential leaked in")
+        if table == "finding" and str(finding_id) != value:
+            raise ValueError(f"{action} names the same finding as its target")
     finding = None
     if finding_id is not None:
         finding = session.get(Finding, finding_id)
@@ -245,11 +261,7 @@ def propose_from_workspace(
         raise ProposalConflict("the patch workspace already has a proposal")
     if workspace.diff is None or workspace.diff_sha256 != diff_digest(workspace.diff):
         raise ProposalConflict("the stored diff does not match its digest")
-    expected = dry_run_digest(
-        repository=workspace.repository, branch=workspace.branch, diff_sha256=workspace.diff_sha256
-    )
-    if workspace.digest != expected:
-        raise ProposalConflict("the workspace dry-run digest does not match its diff")
+    action, parameters = _workspace_change(workspace)
     finding = session.get(Finding, workspace.finding_id)
     if finding is None:
         raise ProposalConflict("the finding no longer exists")
@@ -257,9 +269,9 @@ def propose_from_workspace(
         raise ProposalConflict(STALE_REVISION)
     created = create_change_record(
         session,
-        action=OPEN_PULL_REQUEST,
+        action=action,
         target=workspace.repository,
-        parameters={"branch": workspace.branch, "diff_sha256": workspace.diff_sha256},
+        parameters=parameters,
         requester_id=requester_id,
         finding_id=finding.id,
         advisory_revision=workspace.advisory_revision,
@@ -292,8 +304,8 @@ def propose_from_workspace(
         source="patch_workspace",
         workspace_id=workspace.id,
         summary=(
-            f"Upgrade {workspace.package} from {workspace.from_version} to "
-            f"{workspace.to_version} in {workspace.repository}"
+            f"{'Pin' if action == PIN_PACKAGE else 'Upgrade'} {workspace.package} from "
+            f"{workspace.from_version} to {workspace.to_version} in {workspace.repository}"
         ),
         evidence=evidence,
         diff=workspace.diff,
@@ -301,6 +313,37 @@ def propose_from_workspace(
         rollout_stage="single",
         requested_by=requested_by,
     )
+
+
+def _workspace_change(workspace: PatchWorkspace) -> tuple[str, dict[str, Any]]:
+    upgrade = Upgrade(
+        ecosystem=workspace.ecosystem,
+        package=workspace.package,
+        from_version=workspace.from_version,
+        to_version=workspace.to_version,
+        exact=True,
+    )
+    try:
+        pinned = plan_digest(
+            pin_dry_run_plan(
+                repository=workspace.repository,
+                branch=workspace.branch,
+                diff_sha256=workspace.diff_sha256,
+                upgrade=upgrade,
+            )
+        )
+    except HostPlanError:
+        pinned = None
+    if pinned is not None and workspace.digest == pinned:
+        return PIN_PACKAGE, pin_parameters(
+            branch=workspace.branch, diff_sha256=workspace.diff_sha256, upgrade=upgrade
+        )
+    expected = dry_run_digest(
+        repository=workspace.repository, branch=workspace.branch, diff_sha256=workspace.diff_sha256
+    )
+    if workspace.digest != expected:
+        raise ProposalConflict("the workspace dry-run digest does not match its diff")
+    return OPEN_PULL_REQUEST, {"branch": workspace.branch, "diff_sha256": workspace.diff_sha256}
 
 
 class _CreatedRecord:

@@ -31,6 +31,7 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("notify-dispatch", 5 * 60, "notify.dispatch", {}),
     ("evidence-sweep", 60, "evidence.sweep", {}),
     ("selfwatch", 15 * 60, "selfwatch.evaluate", {}),
+    ("connector-observations", 60, "connector.observations", {}),
 ]
 
 

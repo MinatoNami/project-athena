@@ -19,6 +19,7 @@ from athena.remediation.workspace import (
     WorkspaceOutcome,
     branch_name,
     patch_target,
+    pin_target,
     prepare_workspace,
 )
 
@@ -39,6 +40,7 @@ def prepare_job_key(finding_id: uuid.UUID | str) -> str:
 def prepare_patch(payload: dict[str, Any]) -> dict[str, Any]:
     finding_id = uuid.UUID(str(payload["finding_id"]))
     requested_by = str(payload.get("requested_by") or "system:worker")
+    clean_version = payload.get("clean_version")
     job_id = payload.get("job_id")
 
     with session_scope() as session:
@@ -48,7 +50,11 @@ def prepare_patch(payload: dict[str, Any]) -> dict[str, Any]:
         if finding is None:
             return {"status": "skipped", "reason": "no such finding"}
         try:
-            target = patch_target(session, finding)
+            target = (
+                pin_target(session, finding, clean_version)
+                if clean_version is not None
+                else patch_target(session, finding)
+            )
         except NotPatchable as exc:
             record(
                 session,
@@ -86,6 +92,7 @@ def prepare_patch(payload: dict[str, Any]) -> dict[str, Any]:
                 "repository": target.repository,
                 "package": target.upgrade.package,
                 "to_version": target.upgrade.to_version,
+                "pin": target.upgrade.exact,
             },
         )
 

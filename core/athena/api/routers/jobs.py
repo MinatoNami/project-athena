@@ -19,9 +19,10 @@ from athena.queue import (
     handlers,  # noqa: F401
     known_kinds,
 )
-from athena.remediation.workspace import NotPatchable, patch_target
+from athena.remediation.workspace import NotPatchable, patch_target, pin_target
 from athena.workers import (
     compromise_jobs,  # noqa: F401
+    connector_jobs,  # noqa: F401
     image,  # noqa: F401
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
@@ -47,6 +48,7 @@ class PatchPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     finding_id: UUID
+    clean_version: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 Admission = Callable[[Session, Principal, str, Any], tuple[str, dict]]
@@ -128,16 +130,19 @@ def _admit_patch(
             principal, kind, "no such finding", status.HTTP_404_NOT_FOUND, "No such finding"
         )
     try:
-        patch_target(session, finding)
+        if payload.clean_version is not None:
+            pin_target(session, finding, payload.clean_version)
+        else:
+            patch_target(session, finding)
     except NotPatchable as exc:
         raise _refuse(
             principal, kind, "finding is not patchable",
             status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc),
         ) from None
-    return prepare_job_key(finding.id), {
-        "finding_id": str(finding.id),
-        "requested_by": principal.actor,
-    }
+    admitted = {"finding_id": str(finding.id), "requested_by": principal.actor}
+    if payload.clean_version is not None:
+        admitted["clean_version"] = payload.clean_version
+    return prepare_job_key(finding.id), admitted
 
 
 USER_ENQUEUEABLE: dict[str, Enqueueable] = {
