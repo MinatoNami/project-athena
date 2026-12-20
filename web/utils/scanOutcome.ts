@@ -38,7 +38,7 @@ export function scanOutcome(run: {
       : run.kind === 'startup-hook' ? 'start-up hooks'
         : run.kind === 'malicious_package' ? 'YARA rule matches' : 'misconfigurations'
     const scope = run.kind === 'secret'
-      ? ' (working tree; history not searched)'
+      ? ' in the working tree and git history'
       : run.kind === 'startup-hook'
         ? run.stats?.pth_files != null ? ` across ${run.stats.pth_files} .pth files` : ''
         : run.stats?.files_checked != null ? ` across ${run.stats.files_checked} config files` : ''
