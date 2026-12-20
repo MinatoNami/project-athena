@@ -22,6 +22,9 @@ class ExecutorSettings(BaseSettings):
     grant_public_key_file: str | None = None
     grant_max_lifetime_seconds: int = Field(default=900, gt=0)
 
+    forge_hosts: str = "github.com=github,gitlab.com=gitlab"
+    forge_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+
     def database_url(self) -> URL:
         password = None
         if self.db_password_file:

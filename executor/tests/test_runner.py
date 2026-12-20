@@ -197,7 +197,7 @@ def test_the_runner_takes_only_admitted_grants():
 
 def test_the_registry_refuses_duplicates_and_unknown_names():
     registry = default_registry()
-    assert registry.names() == frozenset({"noop"})
+    assert registry.names() == frozenset({"noop", "forge.open_pull_request"})
     with pytest.raises(ValueError, match="already"):
         registry.register(NoopAction())
     with pytest.raises(UnknownAction):

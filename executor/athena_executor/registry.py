@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from athena_executor.actions.base import Action
+from athena_executor.actions.forge import OpenPullRequest
 from athena_executor.actions.noop import NoopAction
 
 
@@ -34,5 +35,9 @@ class ActionRegistry:
         return frozenset(self._actions)
 
 
-def default_registry() -> ActionRegistry:
-    return ActionRegistry([NoopAction()])
+def default_registry(
+    *, forge_hosts: str = "github.com=github", forge_timeout: float = 20.0
+) -> ActionRegistry:
+    return ActionRegistry(
+        [NoopAction(), OpenPullRequest(forge_hosts=forge_hosts, timeout=forge_timeout)]
+    )

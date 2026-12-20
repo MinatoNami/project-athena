@@ -45,7 +45,9 @@ def serve(executor: Executor, *, poll_interval: float, stop: threading.Event) ->
 def main() -> int:
     settings = ExecutorSettings()
     verifier = GrantVerifier(settings.grant_public_key, max_lifetime=settings.grant_max_lifetime)
-    registry = default_registry()
+    registry = default_registry(
+        forge_hosts=settings.forge_hosts, forge_timeout=settings.forge_timeout_seconds
+    )
 
     def handle(signum, _frame):
         log.info("executor.shutdown", signal=signum)
