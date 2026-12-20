@@ -302,3 +302,48 @@ def test_an_rpm_major_release_stream_covers_its_minor_releases(
         ranges=[unfixed], distro_release=host_release,
     )
     assert affected is applies
+
+
+def _rhel_streams():
+    mainline = FakeRange(source="redhat", authority=Authority.DISTRO_TRACKER,
+                         introduced="0", fixed="2.4.62-1.el9", distro_release="9")
+    eus = FakeRange(source="redhat", authority=Authority.DISTRO_TRACKER,
+                    introduced="0", fixed="2.4.53-11.el9_2.5", range_id=2,
+                    distro_release="9.2")
+    mainline.channel, eus.channel = "standard", "eus"
+    return [mainline, eus]
+
+
+@pytest.mark.parametrize(
+    ("version", "release", "affected", "matched_release"),
+    [
+        ("2.4.53-11.el9_2.10", "9.2", False, None),
+        ("2.4.53-11.el9_2.4", "9.2", True, "9.2"),
+        ("2.4.57-8.el9", "9.2", True, "9"),
+        ("2.4.62-1.el9", "9.2", False, None),
+        ("2.4.53-11.el9_2.10", "9.4", True, "9"),
+        ("2.4.57-8.el9", "9.4", True, "9"),
+    ],
+)
+def test_an_eus_host_is_matched_against_its_stream_and_the_mainline(
+    version, release, affected, matched_release
+):
+    result, method, _, matched, rationale, conflicts = evaluate(
+        ecosystem="rpm", package="httpd", version=version,
+        ranges=_rhel_streams(), distro_release=release,
+    )
+    assert result is affected
+    assert (matched.distro_release if matched else None) == matched_release
+    if version == "2.4.53-11.el9_2.10" and release == "9.2":
+        assert "EUS fix 2.4.53-11.el9_2.5" in rationale
+        assert any(c["says"] == "affected" and c["fixed"] == "2.4.62-1.el9" for c in conflicts)
+
+
+def test_an_eus_fix_without_a_minor_dist_tag_never_clears_a_host():
+    ranges = _rhel_streams()
+    ranges[1].fixed = "2.4.53-11"
+    affected, *_ = evaluate(
+        ecosystem="rpm", package="httpd", version="2.4.53-12",
+        ranges=ranges, distro_release="9.2",
+    )
+    assert affected is True

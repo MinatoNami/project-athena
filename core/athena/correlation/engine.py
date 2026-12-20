@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,6 +37,8 @@ from athena.versions.compare import (
 
 log = structlog.get_logger(__name__)
 
+
+RPM_STREAM_SOURCES = frozenset({"redhat", "rocky", "alma"})
 
 MATCH_CONFIDENCE: dict[str, float] = {
     "distro_advisory": 0.95,
@@ -90,6 +93,43 @@ def _applies_to_release(
     )
 
 
+DIST_TAG = re.compile(r"\.(el\d+_\d+)")
+
+
+def _minor_stream(r: AffectedRange, distro_release: str | None, ecosystem: str) -> bool:
+    if ecosystem.lower() != "rpm" or distro_release is None or r.distro_release is None:
+        return False
+    return "." in distro_release and r.distro_release.split(":")[0] == distro_release
+
+
+def _dist_tag(version: str | None) -> str | None:
+    found = DIST_TAG.findall(version or "")
+    return found[-1] if found else None
+
+
+def _stream_fix(
+    ecosystem: str, version: str, ranges: list[AffectedRange], distro_release: str | None
+) -> AffectedRange | None:
+    tag = _dist_tag(version)
+    if tag is None:
+        return None
+    for r in ranges:
+        if not _minor_stream(r, distro_release, ecosystem) or not r.fixed:
+            continue
+        if _dist_tag(r.fixed) != tag:
+            continue
+        try:
+            affected = in_affected_range(
+                ecosystem, version,
+                introduced=r.introduced, fixed=r.fixed, last_affected=r.last_affected,
+            )
+        except (UncomparableVersions, UnknownEcosystem):
+            continue
+        if not affected:
+            return r
+    return None
+
+
 def evaluate(
     *,
     ecosystem: str,
@@ -126,6 +166,8 @@ def evaluate(
         is_partial(Authority(r.authority)) for r in authoritative
     )
     advisory_only = [r for r in ranges if r not in authoritative]
+    authoritative.sort(key=lambda r: not _minor_stream(r, distro_release, ecosystem))
+    stream_fix = _stream_fix(ecosystem, version, authoritative, distro_release)
 
     for r in advisory_only:
         try:
@@ -175,6 +217,20 @@ def evaluate(
             conflicts.append({"source": r.source, "says": "uncomparable", "error": str(exc)})
             continue
 
+        if affected and stream_fix is not None:
+            channel = getattr(stream_fix, "channel", None) or "standard"
+            conflicts.append(
+                {
+                    "source": r.source,
+                    "says": "affected",
+                    "fixed": r.fixed,
+                    "note": (
+                        f"release {r.distro_release} range; the host carries the "
+                        f"{channel.upper()} fix {stream_fix.fixed} for {distro_release}"
+                    ),
+                }
+            )
+            continue
         if affected:
             method = _method_for(ecosystem, Authority(r.authority))
             rationale = (
@@ -203,10 +259,17 @@ def evaluate(
             }
         )
     fixed_versions = sorted({r.fixed for r in authoritative if r.fixed})
-    rationale = (
-        f"{normalised} {version} is outside every authoritative affected range"
-        + (f" (fixed in {', '.join(fixed_versions)})" if fixed_versions else "")
-    )
+    if stream_fix is not None:
+        channel = getattr(stream_fix, "channel", None) or "standard"
+        rationale = (
+            f"{normalised} {version} carries the {channel.upper()} fix {stream_fix.fixed} "
+            f"for release {distro_release}, which supersedes the major-release range"
+        )
+    else:
+        rationale = (
+            f"{normalised} {version} is outside every authoritative affected range"
+            + (f" (fixed in {', '.join(fixed_versions)})" if fixed_versions else "")
+        )
     return False, "none", 0.0, None, rationale, conflicts
 
 
@@ -402,11 +465,23 @@ def _attach_evidence(
         source_ref=f"advisory:{vulnerability.id}@rev{vulnerability.revision}",
     )
     if candidate.fix_channel and candidate.fix_channel != "standard":
+        channel = candidate.fix_channel.upper()
+        if candidate.matched_source in RPM_STREAM_SOURCES:
+            text_ = (
+                f"The fix for release {candidate.matched_release} ({candidate.fixed_version}) "
+                f"is delivered through the {channel} stream, which needs a {channel} "
+                "subscription. Without one, upgrading to the latest minor release brings "
+                "the mainline fix instead."
+            )
+        else:
+            text_ = (
+                f"The only published fix ({candidate.fixed_version}) is delivered through "
+                f"the {channel} channel, which needs an Ubuntu Pro "
+                "entitlement. Without one this package cannot be upgraded on this host."
+            )
         add(
             "fix_availability",
-            f"The only published fix ({candidate.fixed_version}) is delivered through "
-            f"the {candidate.fix_channel.upper()} channel, which needs an Ubuntu Pro "
-            "entitlement. Without one this package cannot be upgraded on this host.",
+            text_,
             {"channel": candidate.fix_channel, "fixed_version": candidate.fixed_version},
         )
     for conflict in candidate.conflicts:
