@@ -10,7 +10,7 @@ release_fail() {
 
 release_escape_regexp() {
     local text=$1 escaped="" char i
-    local special='][\.*^$()+?{}|'
+    local special="][\\.*^\$()+?{}|"
     for ((i = 0; i < ${#text}; i++)); do
         char=${text:i:1}
         if [[ $special == *"$char"* ]]; then
