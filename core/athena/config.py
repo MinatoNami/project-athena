@@ -162,6 +162,19 @@ class Settings(BaseSettings):
 
     investigation_floor: str = "all"
 
+    nvd_enabled: bool = True
+    nvd_api_key: str | None = None
+    nvd_api_key_file: str | None = None
+    nvd_backfill_days: int = Field(default=120, ge=1, le=3650)
+    nvd_window_days: int = Field(default=7, ge=1, le=120)
+    nvd_windows_per_poll: int = Field(default=4, ge=1)
+
+    cve_services_url: str = "https://cveawg.mitre.org/api/cve/{cve}"
+
+    vulnerability_lookup_url: str = ""
+    vulnerability_lookup_api_key_file: str | None = None
+    vulnerability_lookup_api_key: str | None = None
+
     log_level: str = "INFO"
     environment: str = Field(default="production")
 
@@ -169,6 +182,10 @@ class Settings(BaseSettings):
     def _resolve_secret_files(self) -> Settings:
         self.db_password = self.db_password or _read_secret_file(self.db_password_file)
         self.master_key = self.master_key or _read_secret_file(self.master_key_file)
+        self.nvd_api_key = self.nvd_api_key or _read_secret_file(self.nvd_api_key_file)
+        self.vulnerability_lookup_api_key = self.vulnerability_lookup_api_key or (
+            _read_secret_file(self.vulnerability_lookup_api_key_file)
+        )
         return self
 
     @property

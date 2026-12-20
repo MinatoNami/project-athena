@@ -566,7 +566,9 @@ def refresh_intel(
             priority=4,
         ):
             queued += 1
-    for kind in ("intel.poll.kev", "intel.poll.epss", "intel.enrich.vulnrichment"):
+    for kind in (
+        "intel.poll.kev", "intel.poll.epss", "intel.poll.nvd", "intel.enrich.cisa_adp",
+    ):
         if enqueue(session, kind=kind, key=stamp, payload={}, priority=3):
             queued += 1
 

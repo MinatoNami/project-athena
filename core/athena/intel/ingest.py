@@ -379,7 +379,7 @@ def record_source_result(
         source.last_error = (error or "unknown error")[:2000]
 
 
-STALE_AFTER = {"epss": 2 * 86400, "vulnrichment": 2 * 86400}
+STALE_AFTER = {"epss": 2 * 86400, "vulnrichment": 2 * 86400, "cisa-adp": 2 * 86400}
 STALE_AFTER_DEFAULT = 6 * 3600
 
 
