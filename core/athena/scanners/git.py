@@ -13,9 +13,11 @@ from athena.scanners.sandbox import Mount, SandboxSpec, run_sandboxed
 log = structlog.get_logger(__name__)
 
 CLONE_TIMEOUT = 600
+LS_REMOTE_TIMEOUT = 120
 
 _SAFE_URL = re.compile(r"^(https://|git@|ssh://)[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 CLONE_PURPOSE = "git.clone"
+LS_REMOTE_PURPOSE = "git.ls-remote"
 
 
 class CheckoutError(RuntimeError):
@@ -31,7 +33,7 @@ def _validate(url: str) -> None:
             raise CheckoutError(f"Refusing to clone a URL containing {scheme!r}")
 
 
-def clone_egress(url: str) -> EgressAllowlist:
+def clone_egress(url: str, *, purpose: str = CLONE_PURPOSE) -> EgressAllowlist:
     parts = urlsplit(url)
     if parts.scheme != "https":
         raise CheckoutError(
@@ -43,7 +45,7 @@ def clone_egress(url: str) -> EgressAllowlist:
     except (EgressPolicyError, ValueError) as exc:
         raise CheckoutError(f"Refusing to clone from an unusable host: {exc}") from exc
     return EgressAllowlist(
-        purpose=CLONE_PURPOSE,
+        purpose=purpose,
         destinations=(destination,),
         subject=_without_credentials(url),
     )
@@ -98,6 +100,26 @@ def clone(
     )
     commit = head.stdout.strip() if head.ok else ""
     return checkout, commit
+
+
+def remote_heads(url: str) -> str:
+    _validate(url)
+    egress = clone_egress(url, purpose=LS_REMOTE_PURPOSE)
+    result = run_sandboxed(
+        SandboxSpec(
+            image=get_settings().git_image,
+            command=["ls-remote", "--heads", "--", url],
+            egress=egress,
+            timeout=LS_REMOTE_TIMEOUT,
+            env={"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+    )
+    if not result.ok:
+        raise CheckoutError(
+            f"Listing branches failed ({'timeout' if result.timed_out else result.exit_code}): "
+            f"{result.stderr.strip()[-400:]}"
+        )
+    return result.stdout
 
 
 def remove_checkout(checkout: str, *, work_volume: str) -> None:

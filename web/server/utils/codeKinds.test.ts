@@ -4,7 +4,7 @@ import { CODE_FINDING_KINDS, CODE_KIND_LABELS, codeFindingFilter, codeKindTag } 
 import { CODE_SCAN_KINDS, scanOutcome } from '../../utils/scanOutcome.ts'
 
 test('every code finding kind the API serves has a filter', () => {
-  assert.deepEqual([...CODE_FINDING_KINDS], ['secret', 'misconfiguration', 'startup-hook', 'malicious_package'])
+  assert.deepEqual([...CODE_FINDING_KINDS], ['secret', 'misconfiguration', 'startup-hook', 'malicious_package', 'supply-chain'])
   for (const k of CODE_FINDING_KINDS) assert.ok(CODE_KIND_LABELS[k].filter)
 })
 
@@ -47,4 +47,10 @@ test('a YARA-X scan run is reported as a code scan of rule matches', () => {
 test('a complete secret scan says it covered git history too', () => {
   const clean = scanOutcome({ status: 'succeeded', kind: 'secret', stats: { findings: 0 } })
   assert.equal(clean.headline, 'Checked for secrets in the working tree and git history: none found.')
+})
+
+test('a supply-chain scan run is reported as a code scan of campaign traces', () => {
+  assert.equal(codeKindTag('supply-chain'), 'supply chain')
+  const hit = scanOutcome({ status: 'succeeded', kind: 'supply-chain', stats: { findings: 1 } })
+  assert.equal(hit.headline, 'Checked for supply-chain traces: 1 open.')
 })

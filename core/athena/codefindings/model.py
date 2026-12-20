@@ -13,6 +13,7 @@ SCAN_KIND_TO_FINDING_KIND = {
     "malicious_package": "malicious_package",
     "ai-asset": "ai_asset",
     "ai-asset-scan": "ai_asset",
+    "supply-chain": "misconfiguration",
 }
 
 
