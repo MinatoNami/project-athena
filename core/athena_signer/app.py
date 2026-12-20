@@ -5,6 +5,7 @@ import binascii
 import uuid
 from typing import Any
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
@@ -15,6 +16,8 @@ from athena_signer.auth import OPEN_ROUTES, Caller, CallerAuthenticator, CallerR
 from athena_signer.service import SIGNER_ACTOR, SignerRefusal, SignerService
 
 MAX_BODY_BYTES = 131072
+
+log = structlog.get_logger(__name__)
 
 
 class ApprovalChallengeRequest(BaseModel):
@@ -53,7 +56,7 @@ class GrantRevocation(BaseModel):
 
 def _audit_rejection(service: SignerService, request: Request, rejected: CallerRejected) -> None:
     service.audit(
-        actor=f"service:{rejected.caller}" if rejected.caller else "service:unknown",
+        actor=f"service:{rejected.caller}",
         action="SIGNER_CALL_REJECTED",
         subject=f"signer:{request.method} {request.url.path}"[:200],
         detail={"reason": rejected.reason, "status": rejected.status, "by": SIGNER_ACTOR},
@@ -98,10 +101,16 @@ def create_app(service: SignerService, authenticator: CallerAuthenticator) -> Fa
                 request.method, request.url.path, request.headers, body
             )
         except CallerRejected as rejected:
-            await run_in_threadpool(_audit_rejection, service, request, rejected)
             refusal = JSONResponse({"detail": rejected.reason}, status_code=rejected.status)
             if rejected.authentic is None:
+                log.warning(
+                    "signer.call_unauthenticated",
+                    caller=rejected.caller,
+                    path=request.url.path,
+                    reason=rejected.reason,
+                )
                 return refusal
+            await run_in_threadpool(_audit_rejection, service, request, rejected)
             return await _signed(rejected.authentic, refusal)
         request.state.caller = caller.name
         return await _signed(caller, await call_next(request))

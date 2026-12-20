@@ -136,12 +136,20 @@ def _signed_post(http, caller: str, secret: bytes, path: str, body: dict, **head
     return http.post(path, content=raw, headers=headers), headers
 
 
-def test_an_unsigned_call_is_refused_and_audited(engine, http):
+def _rejections(engine) -> int:
+    with engine.connect() as connection:
+        return connection.execute(
+            text("SELECT count(*) FROM audit_event WHERE action = 'SIGNER_CALL_REJECTED'")
+        ).scalar_one()
+
+
+def test_an_unsigned_call_is_refused_without_growing_the_audit_chain(engine, http):
+    before = _rejections(engine)
     answer = http.post("/v1/mandates/sign", json={"body": "e30="})
     assert answer.status_code == 401
+    assert answer.json()["detail"] == "the request names no caller"
     assert RESPONSE_SIGNATURE_HEADER not in answer.headers
-    audited = _last_audit(engine, "SIGNER_CALL_REJECTED")
-    assert audited.detail["reason"] == "the request names no caller"
+    assert _rejections(engine) == before
 
 
 def test_an_unknown_caller_or_a_wrong_secret_is_refused(http):
