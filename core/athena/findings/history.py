@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
 from athena.db.models import FINDING_STATES, AuditEvent, Finding
@@ -20,6 +20,28 @@ MITIGATING_STATES = frozenset({"mitigated", "resolved"})
 DISMISSING_STATES = frozenset({"false_positive", "accepted_risk"})
 REOPEN_STATES = frozenset(FINDING_STATES) - MITIGATING_STATES - DISMISSING_STATES
 SUBJECT_PREFIX = "finding:"
+CHANGE_APPLIED = "CHANGE_APPLIED"
+PLAYBOOK_STEP_SUCCEEDED = "PLAYBOOK_STEP_SUCCEEDED"
+VERIFICATION_PASSED = "VERIFICATION_PASSED"
+UNDONE_CHANGE_STATES = ("rolled_back", "failed", "cancelled")
+
+_CHANGE_MITIGATIONS = (
+    "SELECT a.seq, a.at, c.finding_id FROM audit_event a "
+    "JOIN change_record c ON a.subject = 'change_record:' || c.id::text "
+    "WHERE a.action = 'CHANGE_APPLIED' AND a.detail->>'record_state' = 'verified' "
+    "AND c.finding_id IS NOT NULL AND c.state <> ALL(:undone)"
+)
+_PLAYBOOK_MITIGATIONS = (
+    "SELECT a.seq, a.at, r.finding_id FROM audit_event a "
+    "JOIN playbook_run r ON a.subject = 'playbook_run:' || r.id::text "
+    "JOIN playbook_step_state s ON s.run_id = r.id AND s.step_id = a.detail->>'step_id' "
+    "WHERE a.action = 'PLAYBOOK_STEP_SETTLED' AND a.detail->>'outcome' = 'success' "
+    "AND s.kind = 'executor'"
+)
+_VERIFIED_RESOLUTIONS = (
+    "SELECT 0 AS seq, v.completed_at AS at, v.finding_id FROM verification_run v "
+    "WHERE v.state = 'resolved'"
+)
 
 
 @dataclass(frozen=True)
@@ -102,6 +124,42 @@ def transitions(
         t = _transition(event)
         if t is not None:
             out.setdefault(t.finding_id, []).append(t)
+    touched: set[uuid.UUID] = set()
+    for t in action_transitions(session, finding_ids):
+        out.setdefault(t.finding_id, []).append(t)
+        touched.add(t.finding_id)
+    for finding_id in touched:
+        out[finding_id].sort(key=lambda t: (t.at, t.seq))
+    return out
+
+
+def action_transitions(
+    session: Session, finding_ids: Iterable[uuid.UUID] | None = None
+) -> list[Transition]:
+    ids = None if finding_ids is None else sorted(set(finding_ids), key=str)
+    if ids is not None and not ids:
+        return []
+    out: list[Transition] = []
+    for sql, column, action, state, verified in (
+        (_CHANGE_MITIGATIONS, "c.finding_id", CHANGE_APPLIED, "mitigated", False),
+        (_PLAYBOOK_MITIGATIONS, "r.finding_id", PLAYBOOK_STEP_SUCCEEDED, "mitigated", False),
+        (_VERIFIED_RESOLUTIONS, "v.finding_id", VERIFICATION_PASSED, "resolved", True),
+    ):
+        params: dict = {"undone": list(UNDONE_CHANGE_STATES)} if ":undone" in sql else {}
+        if ids is not None:
+            sql = f"{sql} AND {column} = ANY(:ids)"
+            params["ids"] = ids
+        for row in session.execute(text(sql), params):
+            out.append(
+                Transition(
+                    finding_id=row.finding_id,
+                    seq=row.seq,
+                    at=row.at,
+                    action=action,
+                    state=state,
+                    verified=verified,
+                )
+            )
     return out
 
 

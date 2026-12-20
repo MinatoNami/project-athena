@@ -345,8 +345,8 @@ def mean_time_to_remediation(session: Session) -> Metric:
         what="taken to a verified resolution",
     )
     m.note = (
-        f"{m.note} Verified means a complete rescan no longer saw it. Vulnerability "
-        "findings are not yet resolved this way, so they are not counted."
+        f"{m.note} Verified means a passing verification run after a change, or a "
+        "complete rescan that no longer saw it. A resolution without either is not counted."
     ).strip()
     return m
 
@@ -375,8 +375,10 @@ def time_to_mitigate(session: Session) -> Metric:
         what="mitigated or resolved",
     )
     m.note = (
-        f"{m.note} Dismissals as a false positive or an accepted risk are not mitigation "
-        "and are not counted."
+        f"{m.note} Mitigation is the first applied change or successful executor playbook "
+        "step against the finding, a mitigated state, or a resolution. A change that was "
+        "rolled back, failed or cancelled does not count, and dismissals as a false "
+        "positive or an accepted risk are not mitigation."
     ).strip()
     return m
 
