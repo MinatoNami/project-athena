@@ -1,0 +1,8 @@
++-o J716cAP  <class IOPlatformExpertDevice, id 0x100000000, registered, matched, active, busy 0 (252551 ms), retain 45>
+    {
+      "manufacturer" = <"Apple Inc.">
+      "compatible" = <"J716cAP","Mac17,6","AppleARM">
+      "IOPlatformSerialNumber" = "XXXXXXXXXX"
+      "model" = <"Mac17,6">
+      "IOPlatformUUID" = "0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9"
+    }
