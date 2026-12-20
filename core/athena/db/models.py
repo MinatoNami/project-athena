@@ -814,3 +814,21 @@ class CodeFinding(Base):
     __table_args__ = (
         UniqueConstraint("asset_id", "fingerprint", name="uq_code_finding_identity"),
     )
+
+
+class InvestigationMandate(Base):
+    __tablename__ = "investigation_mandate"
+
+    mandate_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    finding_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    parent_mandate_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("investigation_mandate.mandate_id")
+    )
+    key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_body: Mapped[str] = mapped_column(Text, nullable=False)
+    signature: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
