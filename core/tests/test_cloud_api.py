@@ -16,7 +16,6 @@ from athena.db.models import (
     Asset,
     AuditEvent,
     CloudAccount,
-    CloudCredential,
     Finding,
     Job,
     ScanRun,
@@ -68,7 +67,6 @@ def cleanup(engine):
         s.execute(delete(Job).where(Job.kind == cloud_worker.SCAN_CLOUD))
         s.execute(delete(CloudAccount))
         s.execute(delete(ScanRun).where(ScanRun.kind == cloud_worker.SCAN_KIND))
-        s.execute(delete(CloudCredential))
         s.commit()
 
 
@@ -96,10 +94,7 @@ def _body(ref=None, **overrides):
         "account_ref": ref or f"{uuid.uuid4().int % 10**12:012d}",
         "display_name": "Production",
         "regions": ["us-east-1", "eu-west-1"],
-        "credential": {
-            "access_key_id": "AKIAABCDEFGHIJKLMNOP",
-            "secret_access_key": SECRET_VALUE,
-        },
+        "credential_profile": "prod",
     }
     body.update(overrides)
     return body
@@ -116,54 +111,49 @@ def _audited(session, subject):
     )
 
 
-def test_an_admin_manages_a_cloud_account_and_never_sees_the_credential(app, session, cleanup):
+def test_an_admin_manages_a_cloud_account_by_profile_name_only(app, session, cleanup):
     client = _signed_in(app, session, "admin")
     created = client.post(BASE, json=_body())
     assert created.status_code == 201, created.text
     account_id = created.json()["id"]
     assert created.json()["regions"] == ["eu-west-1", "us-east-1"]
-    assert created.json()["credential_access"] == "read_only"
+    assert created.json()["credential_profile"] == "prod"
+    assert created.json()["credential_holder"] == "sandbox-runner"
+    assert created.json()["credential_file"] == "cloud_aws_prod"
 
-    listed = client.get(BASE)
-    one = client.get(f"{BASE}/{account_id}")
     patched = client.patch(
         f"{BASE}/{account_id}", json={"enabled": False, "regions": ["us-east-1"]}
     )
     assert patched.status_code == 200
     assert patched.json()["enabled"] is False and patched.json()["regions"] == ["us-east-1"]
-    rotated = client.put(
-        f"{BASE}/{account_id}/credential",
-        json={
-            "credential": {
-                "access_key_id": "AKIAQRSTUVWXYZ012345",
-                "secret_access_key": SECRET_VALUE + "-rotated",
-            }
-        },
+    moved = client.put(
+        f"{BASE}/{account_id}/credential-profile", json={"credential_profile": "audit"}
     )
-    assert rotated.status_code == 200
-    for response in (created, listed, one, patched, rotated):
-        assert SECRET_VALUE not in response.text
-
-    session.expire_all()
-    account = session.get(CloudAccount, uuid.UUID(account_id))
-    assert session.execute(select(CloudCredential)).scalars().all() == [
-        session.get(CloudCredential, account.credential_id)
-    ]
-    credential = session.get(CloudCredential, account.credential_id)
-    assert SECRET_VALUE.encode() not in credential.ciphertext
-    assert credential.rotated_at is not None
+    assert moved.status_code == 200 and moved.json()["credential_profile"] == "audit"
+    assert (
+        client.put(
+            f"{BASE}/{account_id}/credential-profile", json={"credential_profile": "../x"}
+        ).status_code
+        == 422
+    )
 
     deleted = client.delete(f"{BASE}/{account_id}")
     assert deleted.status_code == 200
     assert client.get(f"{BASE}/{account_id}").status_code == 404
-    session.expire_all()
-    assert session.execute(select(CloudCredential)).scalars().all() == []
     assert _audited(session, f"cloud_account:{account_id}") == [
         "CLOUD_ACCOUNT_CREATED",
         "CLOUD_ACCOUNT_UPDATED",
-        "CLOUD_CREDENTIAL_REPLACED",
+        "CLOUD_CREDENTIAL_PROFILE_CHANGED",
         "CLOUD_ACCOUNT_DELETED",
     ]
+
+
+def test_a_credential_value_is_never_accepted(app, session, cleanup):
+    client = _signed_in(app, session, "admin")
+    body = _body(credential={"access_key_id": "AKIAABCDEFGHIJKLMNOP", "secret_access_key": "x"})
+    refused = client.post(BASE, json=body)
+    assert refused.status_code == 422
+    assert SECRET_VALUE not in refused.text
 
 
 @pytest.mark.parametrize(
@@ -172,9 +162,9 @@ def test_an_admin_manages_a_cloud_account_and_never_sees_the_credential(app, ses
         {"account_ref": "12345"},
         {"regions": []},
         {"regions": ["mars-north-1"]},
-        {"credential": {"access_key_id": "nope", "secret_access_key": SECRET_VALUE}},
-        {"credential": {"access_key_id": "AKIAABCDEFGHIJKLMNOP"}},
-        {"credential": {"extra": SECRET_VALUE}},
+        {"credential_profile": "Prod"},
+        {"credential_profile": "a/b"},
+        {"credential_profile": "p" * 40},
         {"provider": "azure", "regions": ["us-east-1"]},
     ],
 )
@@ -198,7 +188,12 @@ def test_only_admins_change_cloud_accounts(app, session, cleanup, role):
     assert client.get(BASE).status_code == 200
     assert client.post(BASE, json=_body()).status_code == 403
     assert client.patch(f"{BASE}/{some}", json={"enabled": False}).status_code == 403
-    assert client.put(f"{BASE}/{some}/credential", json={"credential": {}}).status_code == 403
+    assert (
+        client.put(
+            f"{BASE}/{some}/credential-profile", json={"credential_profile": "x"}
+        ).status_code
+        == 403
+    )
     assert client.delete(f"{BASE}/{some}").status_code == 403
 
 
@@ -208,7 +203,7 @@ def test_credential_changes_need_a_fresh_step_up(app, session, cleanup):
     client = _signed_in(app, session, "admin", step_up=False)
     for method, path, body in (
         ("post", BASE, _body()),
-        ("put", f"{BASE}/{account_id}/credential", {"credential": {}}),
+        ("put", f"{BASE}/{account_id}/credential-profile", {"credential_profile": "x"}),
         ("delete", f"{BASE}/{account_id}", None),
     ):
         kwargs = {"json": body} if body is not None else {}
@@ -251,8 +246,8 @@ def _committed_account(app, session):
 def _fake_scan(monkeypatch, *, records, complete, problem=None, timed_out=False):
     seen = {}
 
-    def scan(*, provider, account_ref, regions, secret):
-        seen.update(provider=provider, account_ref=account_ref, regions=regions, secret=secret)
+    def scan(*, provider, account_ref, regions, profile):
+        seen.update(provider=provider, account_ref=account_ref, regions=regions, profile=profile)
         return ProwlerRun(
             result=SandboxResult(exit_code=0, stdout="", stderr="", timed_out=timed_out),
             records=records,
@@ -265,7 +260,7 @@ def _fake_scan(monkeypatch, *, records, complete, problem=None, timed_out=False)
     return seen
 
 
-def test_the_worker_scans_with_the_unsealed_credential_and_records_the_run(
+def test_the_worker_scans_with_the_profile_name_and_records_the_run(
     app, session, cleanup, monkeypatch
 ):
     account_id = _committed_account(app, session)
@@ -275,7 +270,7 @@ def test_the_worker_scans_with_the_unsealed_credential_and_records_the_run(
     result = cloud_worker.scan_cloud({"cloud_account_id": account_id})
 
     assert result["status"] == "succeeded"
-    assert seen["secret"].values["secret_access_key"] == SECRET_VALUE
+    assert seen["profile"] == "prod"
     assert seen["regions"] == ["us-east-1"]
     session.expire_all()
     account = session.get(CloudAccount, uuid.UUID(account_id))

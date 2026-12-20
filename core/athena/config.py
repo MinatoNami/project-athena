@@ -185,6 +185,7 @@ class Settings(BaseSettings):
     yarax_max_file_bytes: int = Field(default=64 * 1024**2, ge=1)
 
     mcp_scanner_image: str = ""
+    cloud_credentials_dir: str = "/run/secrets"
 
     @field_validator("mcp_scanner_image")
     @classmethod

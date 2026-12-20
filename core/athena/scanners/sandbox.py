@@ -31,6 +31,9 @@ MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 NO_NETWORK = "none"
 REDACTED = "[redacted]"
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+CLOUD_PROFILE = re.compile(
+    r"^cloud:(?P<provider>aws|azure|gcp):(?P<name>[a-z0-9][a-z0-9_-]{0,31})$"
+)
 PROXY_ENV = (
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
     "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
@@ -105,9 +108,17 @@ class SandboxSpec:
     env: dict[str, str] = field(default_factory=dict)
     tmpfs_size: str = "256m"
     secret_env: dict[str, str] = field(default_factory=dict, repr=False)
+    credential_profile: str | None = None
 
     def __post_init__(self) -> None:
         check_network_declaration(self)
+        if self.credential_profile is not None:
+            if not CLOUD_PROFILE.fullmatch(self.credential_profile):
+                raise SandboxError(
+                    f"credential profile {self.credential_profile!r} is not cloud:<provider>:<name>"
+                )
+            if self.egress is None:
+                raise UndeclaredEgress("a sandbox with a cloud credential profile declares egress")
 
 
 def check_network_declaration(spec: SandboxSpec) -> None:
@@ -223,6 +234,11 @@ def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> S
         from athena.scanners.runner_client import RunnerClient
 
         return RunnerClient.from_settings(settings).run(spec)
+    if spec.credential_profile is not None:
+        raise SandboxError(
+            f"credential profile {spec.credential_profile} is held only by the sandbox runner; "
+            "set ATHENA_SANDBOX_RUNNER_URL"
+        )
     return run_locally(spec, ledger=ledger)
 
 
@@ -233,6 +249,10 @@ def run_locally(
     settings: Settings | None = None,
 ) -> SandboxResult:
     check_network_declaration(spec)
+    if spec.credential_profile is not None and not spec.secret_env:
+        raise SandboxError(
+            f"credential profile {spec.credential_profile} was not resolved by the sandbox runner"
+        )
     if spec.egress is None:
         ensure_image(spec.image)
         return _execute(spec, docker_arguments(spec, network=NO_NETWORK), network=NO_NETWORK)

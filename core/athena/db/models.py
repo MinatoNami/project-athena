@@ -970,23 +970,6 @@ class IndicatorMatch(Base):
 CLOUD_PROVIDERS = ("aws", "azure", "gcp")
 
 
-class CloudCredential(Base):
-    __tablename__ = "cloud_credential"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
-    provider: Mapped[str] = mapped_column(String(16), nullable=False)
-    access: Mapped[str] = mapped_column(String(16), nullable=False, default="read_only")
-    wrapped_dek: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    dek_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    created_by: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
-    )
-    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-
 class CloudAccount(Base):
     __tablename__ = "cloud_account"
 
@@ -995,9 +978,7 @@ class CloudAccount(Base):
     account_ref: Mapped[str] = mapped_column(Text, nullable=False)
     display_name: Mapped[str] = mapped_column(Text, nullable=False)
     regions: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, default=list)
-    credential_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("cloud_credential.id", ondelete="RESTRICT"), nullable=False
-    )
+    credential_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="default")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_by: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(

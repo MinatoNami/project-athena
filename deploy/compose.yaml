@@ -148,6 +148,7 @@ services:
       ATHENA_LAYER_IMAGE: ${ATHENA_LAYER_IMAGE:-}
       ATHENA_YARAX_IMAGE: ${ATHENA_YARAX_IMAGE:-}
       ATHENA_MCP_SCANNER_IMAGE: ${ATHENA_MCP_SCANNER_IMAGE:-}
+      ATHENA_PROWLER_IMAGE: ${ATHENA_PROWLER_IMAGE:-}
       ATHENA_SIGNER_CALLER: worker
       ATHENA_SIGNER_SECRET_FILE: /run/secrets/signer_worker_secret
     secrets: [worker_db_password, master_key, node_signing_key, sandbox_runner_secret, mandate_public_key, signer_worker_secret, forge_read_token]
@@ -182,7 +183,9 @@ services:
       ATHENA_LAYER_IMAGE: ${ATHENA_LAYER_IMAGE:-}
       ATHENA_YARAX_IMAGE: ${ATHENA_YARAX_IMAGE:-}
       ATHENA_MCP_SCANNER_IMAGE: ${ATHENA_MCP_SCANNER_IMAGE:-}
-    secrets: [sandbox_runner_db_password, sandbox_runner_secret]
+      ATHENA_PROWLER_IMAGE: ${ATHENA_PROWLER_IMAGE:-}
+      ATHENA_CLOUD_CREDENTIALS_DIR: /run/secrets
+    secrets: [sandbox_runner_db_password, sandbox_runner_secret, cloud_aws_default, cloud_azure_default, cloud_gcp_default]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"
       - "${DOCKER_SOCKET_GID:-0}"
@@ -403,3 +406,6 @@ secrets:
   mandate_private_key:   { file: ./secrets/mandate_private_key }
   node_signing_key:      { file: ./secrets/node_signing_key }
   forge_read_token:      { file: ./secrets/forge_read_token }
+  cloud_aws_default:     { file: ./secrets/cloud_aws_default }
+  cloud_azure_default:   { file: ./secrets/cloud_azure_default }
+  cloud_gcp_default:     { file: ./secrets/cloud_gcp_default }

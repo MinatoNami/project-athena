@@ -71,6 +71,15 @@ else
     echo "  create  forge_read_token (empty: open pull requests are not checked until a read-only token is written here)"
 fi
 
+for cloud in cloud_aws_default cloud_azure_default cloud_gcp_default; do
+    if [[ -e "secrets/$cloud" ]]; then
+        echo "  keep    $cloud"
+    else
+        : > "secrets/$cloud"
+        echo "  create  $cloud (empty: cloud scans with this profile fail until the sandbox runner's credential is written here)"
+    fi
+done
+
 chmod "$SECRET_MODE" secrets/* 2>/dev/null || true
 
 if [[ ! -f .env ]]; then

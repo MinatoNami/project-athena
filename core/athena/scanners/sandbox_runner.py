@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import threading
@@ -11,6 +12,8 @@ from typing import Any, Protocol
 import structlog
 
 from athena.config import Settings, get_settings
+from athena.scanners.cloud_profiles import ProfileUnavailable
+from athena.scanners.cloud_profiles import environment as profile_environment
 from athena.scanners.egress_ledger import DatabaseLedger, EgressLedger
 from athena.scanners.runner_auth import (
     SIGNATURE_HEADER,
@@ -76,6 +79,7 @@ def _describe(spec: SandboxSpec, settings: Settings) -> dict[str, Any]:
         ).hexdigest(),
         "timeout": spec.timeout,
         "memory": spec.memory,
+        "credential_profile": spec.credential_profile,
     }
 
 
@@ -101,8 +105,12 @@ class SandboxRunner:
         auditor: Auditor | None = None,
         executor: Executor = _execute_locally,
         puller: Callable[[str], None] = ensure_image,
+        profiles: Callable[[str], dict[str, str]] | None = None,
     ) -> None:
         self.settings = settings
+        self.profiles = profiles or (
+            lambda profile: profile_environment(profile, settings.cloud_credentials_dir)
+        )
         self.ledger = ledger or DatabaseLedger()
         self.auditor = auditor or DatabaseAuditor()
         self.executor = executor
@@ -141,7 +149,13 @@ class SandboxRunner:
             raise self._refuse("egress_not_permitted", str(exc), subject[:255]) from exc
         except UndeclaredEgress as exc:
             raise self._refuse("undeclared_egress", str(exc), subject[:255]) from exc
-        return spec
+        if spec.credential_profile is None:
+            return spec
+        try:
+            secrets = self.profiles(spec.credential_profile)
+        except ProfileUnavailable as exc:
+            raise self._refuse("credential_profile", str(exc), subject[:255]) from exc
+        return dataclasses.replace(spec, secret_env=secrets)
 
     def run(self, payload: Any) -> dict[str, Any]:
         spec = self._validated(payload)

@@ -8,6 +8,7 @@ from typing import Any
 from athena.config import Settings
 from athena.scanners.egress import Destination, EgressAllowlist, EgressPolicyError
 from athena.scanners.sandbox import (
+    CLOUD_PROFILE,
     NO_NETWORK,
     PROXY_ENV,
     Mount,
@@ -29,6 +30,7 @@ SPEC_KEYS = frozenset(
         "workdir",
         "env",
         "tmpfs_size",
+        "credential_profile",
     }
 )
 MOUNT_KEYS = frozenset({"volume", "target", "read_only"})
@@ -45,6 +47,7 @@ MAX_PIDS = 4096
 MAX_MEMORY_MB = 8 * 1024
 MAX_TMPFS_MB = 2 * 1024
 MAX_DESTINATIONS = 16
+CLOUD_PURPOSE = "prowler.cloud"
 
 PINNED_IMAGE = re.compile(
     r"^[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
@@ -89,6 +92,7 @@ def allowed_images(settings: Settings) -> frozenset[str]:
         settings.layer_image,
         settings.yarax_image,
         settings.mcp_scanner_image,
+        settings.prowler_image,
     }
     return frozenset(image for image in images if image)
 
@@ -118,6 +122,7 @@ def spec_to_wire(spec: SandboxSpec, settings: Settings) -> dict[str, Any]:
         "workdir": spec.workdir,
         "env": dict(spec.env),
         "tmpfs_size": spec.tmpfs_size,
+        "credential_profile": spec.credential_profile,
     }
 
 
@@ -308,6 +313,7 @@ def spec_from_wire(payload: Any, settings: Settings) -> SandboxSpec:
             f"{settings.sandbox_network} only with a declared egress allowlist"
         )
 
+    profile = _profile(entry["credential_profile"], image, egress, settings)
     workdir = entry["workdir"]
     return SandboxSpec(
         image=image,
@@ -320,7 +326,26 @@ def spec_from_wire(payload: Any, settings: Settings) -> SandboxSpec:
         workdir=None if workdir is None else _path(workdir, "workdir"),
         env=_env(entry["env"], settings),
         tmpfs_size=_size(entry["tmpfs_size"], "tmpfs_size", max_mb=MAX_TMPFS_MB),
+        credential_profile=profile,
     )
+
+
+def _profile(
+    value: Any, image: str, egress: EgressAllowlist | None, settings: Settings
+) -> str | None:
+    if value is None:
+        return None
+    profile = _text(value, "credential_profile", limit=64)
+    if not CLOUD_PROFILE.fullmatch(profile):
+        raise SpecRefused(f"credential profile {profile!r} is not cloud:<provider>:<name>")
+    if not settings.prowler_image or image != settings.prowler_image:
+        raise SpecRefused("only the Prowler image may use a cloud credential profile")
+    if egress is None or egress.purpose != CLOUD_PURPOSE:
+        raise SpecRefused(f"a cloud credential profile runs only under {CLOUD_PURPOSE} egress")
+    provider = CLOUD_PROFILE.fullmatch(profile)["provider"]
+    if not egress.subject.startswith(f"{provider}:"):
+        raise SpecRefused(f"the {provider} profile does not match the egress subject")
+    return profile
 
 
 def pull_from_wire(payload: Any, settings: Settings) -> str:

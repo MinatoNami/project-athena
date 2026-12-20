@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import re
 import shutil
@@ -11,7 +10,6 @@ from typing import Any
 
 import structlog
 
-from athena.cloud.accounts import CloudSecret
 from athena.config import get_settings
 from athena.scanners.egress import HTTPS_PORT, Destination, EgressAllowlist
 from athena.scanners.sandbox import (
@@ -143,23 +141,11 @@ def build_command(
     return command
 
 
-def secret_environment(secret: CloudSecret) -> dict[str, str]:
-    values = secret.values
-    if secret.provider == "aws":
-        env = {
-            "AWS_ACCESS_KEY_ID": values["access_key_id"],
-            "AWS_SECRET_ACCESS_KEY": values["secret_access_key"],
-        }
-        if values.get("session_token"):
-            env["AWS_SESSION_TOKEN"] = values["session_token"]
-        return env
-    if secret.provider == "azure":
-        return {
-            "AZURE_TENANT_ID": values["tenant_id"],
-            "AZURE_CLIENT_ID": values["client_id"],
-            "AZURE_CLIENT_SECRET": values["client_secret"],
-        }
-    return {}
+RUNNER_PROVIDERS = ("aws", "azure")
+
+
+def credential_profile(provider: str, profile: str) -> str:
+    return f"cloud:{provider}:{profile}"
 
 
 def build_spec(
@@ -167,14 +153,14 @@ def build_spec(
     provider: str,
     account_ref: str,
     regions: list[str],
-    secret: CloudSecret,
+    profile: str,
     scratch: str,
 ) -> SandboxSpec:
-    if secret.provider != provider:
-        raise ProwlerSpecError("The credential belongs to a different provider")
-    settings = get_settings()
+    if provider not in RUNNER_PROVIDERS:
+        raise ProwlerSpecError(
+            f"{provider} scans need a credential file the sandbox runner cannot deliver yet"
+        )
     sandbox_path = f"{SCRATCH_ROOT}/{scratch}"
-    credentials_file = f"{sandbox_path}/{CREDENTIALS_FILE}" if provider == "gcp" else None
     env = {
         "HOME": sandbox_path,
         "TMPDIR": sandbox_path,
@@ -184,20 +170,14 @@ def build_spec(
         env["AWS_EC2_METADATA_DISABLED"] = "true"
         env["AWS_DEFAULT_REGION"] = regions[0]
     return SandboxSpec(
-        image=settings.prowler_image,
-        command=build_command(
-            provider,
-            account_ref,
-            regions,
-            output_dir=sandbox_path,
-            credentials_file=credentials_file,
-        ),
-        mounts=[Mount(volume=settings.work_volume, target=SCRATCH_ROOT, read_only=False)],
+        image=get_settings().prowler_image,
+        command=build_command(provider, account_ref, regions, output_dir=sandbox_path),
+        mounts=[Mount(volume=get_settings().work_volume, target=SCRATCH_ROOT, read_only=False)],
         egress=cloud_egress(provider, account_ref, regions),
         timeout=TIMEOUT,
         memory=MEMORY,
         env=env,
-        secret_env=secret_environment(secret),
+        credential_profile=credential_profile(provider, profile),
     )
 
 
@@ -205,6 +185,8 @@ def run_prowler(spec: SandboxSpec) -> SandboxResult:
     refuse_fixers(spec.command)
     if spec.egress is None or spec.egress.purpose != PURPOSE:
         raise ProwlerSpecError("A Prowler sandbox must declare the cloud egress allowlist")
+    if spec.secret_env:
+        raise ProwlerSpecError("The worker never carries cloud credentials; name a profile")
     return run_sandboxed(spec)
 
 
@@ -228,22 +210,17 @@ def version_of(records: list[dict[str, Any]]) -> str | None:
     return None
 
 
-def scan(*, provider: str, account_ref: str, regions: list[str], secret: CloudSecret) -> ProwlerRun:
+def scan(*, provider: str, account_ref: str, regions: list[str], profile: str) -> ProwlerRun:
     settings = get_settings()
     scratch = f"cloudscan-{uuid.uuid4().hex[:12]}"
     local = pathlib.Path(settings.work_dir) / scratch
     local.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
-        if provider == "gcp":
-            key = local / CREDENTIALS_FILE
-            descriptor = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(secret.values["service_account"], handle)
         spec = build_spec(
             provider=provider,
             account_ref=account_ref,
             regions=regions,
-            secret=secret,
+            profile=profile,
             scratch=scratch,
         )
         result = run_prowler(spec)

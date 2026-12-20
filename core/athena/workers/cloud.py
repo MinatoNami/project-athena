@@ -6,10 +6,9 @@ from typing import Any
 import structlog
 
 from athena.audit import record
-from athena.cloud.accounts import open_credential
 from athena.cloud.ingest import ingest
 from athena.db.base import session_scope
-from athena.db.models import CloudAccount, CloudCredential
+from athena.db.models import CloudAccount
 from athena.inventory.service import finish_scan, start_scan
 from athena.queue import publish
 from athena.queue.registry import handler
@@ -32,19 +31,16 @@ def scan_cloud(payload: dict[str, Any]) -> dict[str, Any]:
             raise LookupError(f"No such cloud account {account_id}")
         if not account.enabled:
             return {"status": "skipped", "reason": "cloud account is disabled"}
-        credential = session.get(CloudCredential, account.credential_id)
-        if credential is None:
-            raise LookupError(f"Cloud account {account_id} has no credential")
-        secret = open_credential(credential)
-        provider, account_ref, regions = (
+        provider, account_ref, regions, profile = (
             account.provider,
             account.account_ref,
             list(account.regions),
+            account.credential_profile,
         )
 
     try:
         run = prowler.scan(
-            provider=provider, account_ref=account_ref, regions=regions, secret=secret
+            provider=provider, account_ref=account_ref, regions=regions, profile=profile
         )
     except SandboxError as exc:
         _finish(account_id, status="failed", error=str(exc)[:500], version=None, stats={})

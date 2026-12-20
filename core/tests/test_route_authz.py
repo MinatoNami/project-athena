@@ -53,7 +53,7 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/notify/channels/{channel_id}/disable"),
     ("POST", "/api/v1/notify/channels/{channel_id}/test"),
     ("POST", "/api/v1/cloud/accounts"),
-    ("PUT", "/api/v1/cloud/accounts/{account_id}/credential"),
+    ("PUT", "/api/v1/cloud/accounts/{account_id}/credential-profile"),
     ("DELETE", "/api/v1/cloud/accounts/{account_id}"),
     ("POST", "/api/v1/detection/rules/{rule_id}/status"),
     ("POST", "/api/v1/detection/findings/{finding_id}/suppress"),

@@ -7,6 +7,7 @@ from athena.db.roles import API, EGRESS_PROXY, EXECUTOR, SCHEDULER, SIGNER, WORK
 from athena.inventory.identity import AssetKind, IdentityError, identity_for
 
 CLOUD_TABLES = ("cloud_account", "cloud_credential")
+HEAD_TABLES = {"cloud_account"}
 
 
 def _tables(engine) -> set[str]:
@@ -42,40 +43,63 @@ def test_migration_0083_round_trips(engine):
     cfg.set_main_option("sqlalchemy.url", INTEGRATION_DSN)
     command.downgrade(cfg, "0029")
     assert _tables(engine) == set()
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0083")
     assert _tables(engine) == set(CLOUD_TABLES)
+    command.upgrade(cfg, "head")
+    assert _tables(engine) == HEAD_TABLES
     assert _privilege(engine, API, "cloud_account", "INSERT")
+
+
+def test_migration_0093_moves_credentials_out_of_the_database(engine):
+    from alembic import command
+    from alembic.config import Config
+
+    from tests.conftest import INTEGRATION_DSN
+
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", INTEGRATION_DSN)
+    command.downgrade(cfg, "0092")
+    assert _tables(engine) == set(CLOUD_TABLES)
+    assert _privilege(engine, WORKER, "cloud_credential", "SELECT")
+    command.upgrade(cfg, "head")
+    assert _tables(engine) == HEAD_TABLES
+    with engine.connect() as conn:
+        columns = set(
+            conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'cloud_account'"
+                )
+            ).scalars()
+        )
+    assert "credential_profile" in columns and "credential_id" not in columns
 
 
 @pytest.mark.parametrize(
     ("role", "table", "privilege", "expected"),
     [
         (API, "cloud_account", "DELETE", True),
-        (API, "cloud_credential", "INSERT", True),
         (WORKER, "cloud_account", "UPDATE", True),
         (WORKER, "cloud_account", "INSERT", False),
-        (WORKER, "cloud_credential", "SELECT", True),
-        (WORKER, "cloud_credential", "UPDATE", False),
-        (SCHEDULER, "cloud_credential", "SELECT", False),
-        (SIGNER, "cloud_credential", "SELECT", False),
-        (EXECUTOR, "cloud_credential", "SELECT", False),
-        (EGRESS_PROXY, "cloud_credential", "SELECT", False),
+        (SCHEDULER, "cloud_account", "UPDATE", False),
+        (SIGNER, "cloud_account", "SELECT", False),
+        (EXECUTOR, "cloud_account", "SELECT", False),
+        (EGRESS_PROXY, "cloud_account", "SELECT", False),
     ],
 )
 def test_cloud_tables_are_granted_least_privilege(engine, role, table, privilege, expected):
     assert _privilege(engine, role, table, privilege) is expected
 
 
-def test_a_credential_can_only_be_read_only(engine):
+def test_a_credential_profile_is_a_name_not_a_value(engine):
     with engine.connect() as conn:
         check = conn.execute(
             text(
                 "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
-                "WHERE conrelid = 'cloud_credential'::regclass AND contype = 'c' "
-                "AND pg_get_constraintdef(oid) LIKE '%access%'"
+                "WHERE conname = 'cloud_account_credential_profile_name'"
             )
         ).scalar_one()
-    assert "read_only" in check
+    assert "a-z0-9" in check
 
 
 @pytest.mark.parametrize(
