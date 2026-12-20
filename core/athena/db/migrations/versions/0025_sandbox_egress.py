@@ -2,10 +2,27 @@ from __future__ import annotations
 
 from alembic import op
 
+from athena.db.roles import (
+    EGRESS_PROXY,
+    WORKER,
+    ensure_roles,
+    grant_privileges,
+    revoke_everything,
+    revoke_privileges,
+)
+
 revision = "0025"
 down_revision = "0024"
 branch_labels = None
 depends_on = None
+
+GRANTS = {
+    WORKER: {"sandbox_run": ("SELECT", "INSERT", "UPDATE")},
+    EGRESS_PROXY: {
+        "sandbox_run": ("SELECT",),
+        "sandbox_connection": ("SELECT", "INSERT", "UPDATE"),
+    },
+}
 
 
 def upgrade() -> None:
@@ -48,8 +65,15 @@ def upgrade() -> None:
     op.execute(
         "CREATE INDEX sandbox_connection_denied_idx ON sandbox_connection (at) WHERE NOT allowed"
     )
+    bind = op.get_bind()
+    ensure_roles(bind, [EGRESS_PROXY])
+    revoke_everything(bind, [EGRESS_PROXY])
+    grant_privileges(bind, GRANTS)
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    revoke_privileges(bind, GRANTS)
+    revoke_everything(bind, [EGRESS_PROXY])
     op.execute("DROP TABLE IF EXISTS sandbox_connection")
     op.execute("DROP TABLE IF EXISTS sandbox_run")
