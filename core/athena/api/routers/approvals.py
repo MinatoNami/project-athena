@@ -52,6 +52,10 @@ class EnrolmentSubmission(BaseModel):
     credential: dict[str, Any]
 
 
+class GrantRevocation(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+
 def _refused(principal: Principal, action: str, subject: str, error: SignerError) -> None:
     record_isolated(
         actor=principal.actor,
@@ -216,3 +220,26 @@ def enrolment(
         detail={"credential": enrolled.get("credential"), "role": enrolled.get("role")},
     )
     return enrolled
+
+
+@router.post("/grants/{grant_id}/revoke")
+def revoke_grant(
+    grant_id: uuid.UUID,
+    body: GrantRevocation,
+    principal: Principal = Depends(approve_with_step_up),
+    session: Session = Depends(db),
+    signer: SignerClient = Depends(signer_client),
+) -> dict[str, Any]:
+    subject = f"approval_grant:{grant_id}"
+    try:
+        revoked = signer.revoke_grant(grant_id, principal.user.id, body.reason)
+    except SignerError as error:
+        _refused(principal, "GRANT_REVOCATION_DENIED", subject, error)
+    record(
+        session,
+        actor=principal.actor,
+        action="GRANT_REVOCATION_REQUESTED",
+        subject=subject,
+        detail={"change_record_id": revoked.get("change_record_id"), "reason": body.reason},
+    )
+    return revoked
