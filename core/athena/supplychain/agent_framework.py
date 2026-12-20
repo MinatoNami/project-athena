@@ -114,13 +114,31 @@ def _other_findings(session: Session, asset: Asset) -> set[str]:
     )
 
 
+def _matched_by_intel(session: Session, asset: Asset) -> set[str]:
+    rows = session.execute(
+        select(Finding.detail["version"].astext).where(
+            Finding.kind == KIND,
+            Finding.asset_id == asset.id,
+            Finding.state.notin_(CLOSED_STATES),
+            Finding.detail["source"].astext == "intel",
+            Finding.detail["ecosystem"].astext == ECOSYSTEM,
+            Finding.detail["package"].astext == PACKAGE,
+        )
+    ).scalars()
+    return {bad for version in rows if (bad := bad_version(version or ""))}
+
+
 def evaluate(session: Session, asset: Asset, *, complete: bool) -> dict[str, int]:
     from athena.audit import record
 
     subject = Subject(asset_id=asset.id)
     changes = {"created": 0, "regressed": 0, "refreshed": 0, "resolved": 0}
     present = _other_findings(session, asset)
+    covered = _matched_by_intel(session, asset)
     for version, observed in matches(session, asset).items():
+        if version in covered:
+            changes["deferred"] = changes.get("deferred", 0) + 1
+            continue
         finding, outcome = record_finding(
             session, spec(subject, version=version, observed=observed)
         )

@@ -206,3 +206,31 @@ def test_an_image_scan_evaluates_the_rule_and_a_partial_scan_keeps_it_open(sessi
     monkeypatch.setattr(image.syft, "parse", lambda _: ([], ["unresolved"], []))
     assert image.scan_image({"asset_id": str(asset.id)})["status"] == "partial"
     assert _findings(session, asset)[0].state == "discovered"
+
+
+@pytest.mark.usefixtures("engine")
+def test_the_rule_defers_to_an_intel_match_for_the_same_release(session):
+    asset = _asset(session)
+    _inventory(session, asset, _pypi("agent-framework", "1.26.1"))
+    agent_framework.evaluate(session, asset, complete=True)
+    intel, _ = record_finding(
+        session,
+        FindingSpec(
+            kind="malicious_package",
+            subject=Subject(asset_id=asset.id),
+            key="MAL-2026-20101:component",
+            title="Malicious package agent-framework 1.26.1 is installed (MAL-2026-20101)",
+            severity="critical",
+            detail={
+                "source": "intel",
+                "ecosystem": "pypi",
+                "package": "agent-framework",
+                "version": "1.26.1",
+            },
+        ),
+    )
+    changes = agent_framework.evaluate(session, asset, complete=True)
+    assert changes["deferred"] == 1 and changes["resolved"] == 1
+    states = {f.group_key: f.state for f in _findings(session, asset)}
+    assert states["malicious_package:agent-framework:1.26.1"] == "resolved"
+    assert intel.state == "discovered"
