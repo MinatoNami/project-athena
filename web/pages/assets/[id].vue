@@ -197,8 +197,10 @@ async function exportDoc(kind: 'sbom' | 'vex') {
       </div>
     </div>
 
-    <div v-if="asset.kind === 'repository'" class="card codecard">
-      <div class="lbl codelbl">Secrets &amp; configuration in this repository</div>
+    <div v-if="asset.kind === 'repository' || asset.kind === 'image'" class="card codecard">
+      <div class="lbl codelbl">
+        {{ asset.kind === 'image' ? 'Start-up hooks & YARA matches in this image' : 'Secrets & configuration in this repository' }}
+      </div>
       <CodeFindingsPanel :asset-id="String(route.params.id)" compact />
     </div>
 

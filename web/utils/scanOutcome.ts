@@ -16,7 +16,7 @@ const CAUSES: [RegExp, string][] = [
   [/clone|checkout|authentication|permission denied/i, 'Athena could not check the source out.'],
 ]
 
-export const CODE_SCAN_KINDS = ['secret', 'misconfiguration', 'startup-hook']
+export const CODE_SCAN_KINDS = ['secret', 'misconfiguration', 'startup-hook', 'malicious_package']
 
 export function scanOutcome(run: {
   status: string
@@ -34,8 +34,9 @@ export function scanOutcome(run: {
 
   if (run.kind && CODE_SCAN_KINDS.includes(run.kind) && run.status === 'succeeded') {
     const n = run.stats?.findings ?? 0
-    const what = run.kind === 'secret' ? 'secret'
-      : run.kind === 'startup-hook' ? 'start-up hook' : 'misconfiguration'
+    const what = run.kind === 'secret' ? 'secrets'
+      : run.kind === 'startup-hook' ? 'start-up hooks'
+        : run.kind === 'malicious_package' ? 'YARA rule matches' : 'misconfigurations'
     const scope = run.kind === 'secret'
       ? ' (working tree; history not searched)'
       : run.kind === 'startup-hook'
@@ -43,7 +44,7 @@ export function scanOutcome(run: {
         : run.stats?.files_checked != null ? ` across ${run.stats.files_checked} config files` : ''
     return {
       state: 'covered',
-      headline: `Checked for ${what}s${scope}: ${n ? `${n} open` : 'none found'}.`,
+      headline: `Checked for ${what}${scope}: ${n ? `${n} open` : 'none found'}.`,
       detail: null,
     }
   }
