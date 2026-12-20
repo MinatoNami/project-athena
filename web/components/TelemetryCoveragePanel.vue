@@ -2,6 +2,7 @@
 import type { Availability, TacticCoverage, TelemetrySource } from '~/utils/telemetryCoverage'
 import {
   FRESHNESS_LABEL,
+  completeness,
   formatDuration,
   gapSummary,
   sourceFreshness,
@@ -21,13 +22,16 @@ const rows = computed(() => {
   return props.sources.data.map((s) => {
     const freshness = sourceFreshness(s, now.value)
     const gaps = gapSummary(s.gaps, now.value)
-    return { s, freshness, gaps }
+    return { s, freshness, gaps, done: completeness(s) }
   })
 })
 
 const counts = computed(() => {
-  const out = { fresh: 0, stale: 0, silent: 0, never: 0 }
-  for (const r of rows.value) out[r.freshness] += 1
+  const out = { fresh: 0, stale: 0, silent: 0, never: 0, complete: 0 }
+  for (const r of rows.value) {
+    out[r.freshness] += 1
+    if (r.done.complete) out.complete += 1
+  }
   return out
 })
 
@@ -65,6 +69,8 @@ function when(value: string | null): string {
 
       <template v-else>
         <div class="tiles">
+          <StatTile label="Complete" :value="counts.complete" :of="`of ${rows.length}`"
+                    :status="counts.complete === rows.length ? 'good' : 'warn'" />
           <StatTile label="Receiving" :value="counts.fresh" :of="`of ${rows.length}`"
                     :status="counts.fresh === rows.length ? 'good' : 'warn'" />
           <StatTile v-if="counts.stale" label="Quiet" :value="counts.stale" of="past their window"
@@ -78,7 +84,7 @@ function when(value: string | null): string {
         <table class="sig">
           <thead>
             <tr>
-              <th>Source</th><th>State</th><th>Last event</th><th>Last ingest</th>
+              <th>Source</th><th>State</th><th>Window</th><th>Last event</th><th>Last ingest</th>
               <th>Accepted</th><th>Rejected</th><th>Over budget</th><th>Gaps</th>
             </tr>
           </thead>
@@ -89,6 +95,9 @@ function when(value: string | null): string {
                 <span v-if="r.s.kind" class="muted"> · <UntrustedText :text="r.s.kind" /></span>
               </td>
               <td><span class="pill" :class="r.freshness">{{ FRESHNESS_LABEL[r.freshness] }}</span></td>
+              <td>
+                <span class="pill" :class="r.done.complete ? 'fresh' : 'incomplete'">{{ r.done.label }}</span>
+              </td>
               <td class="muted">{{ when(r.s.last_event_at) }}</td>
               <td class="muted">{{ when(r.s.last_ingest_at) }}</td>
               <td class="mono tnum">{{ count(r.s.accepted) }}</td>
@@ -98,13 +107,20 @@ function when(value: string | null): string {
                 <template v-if="!r.gaps.count">none recorded</template>
                 <template v-else>
                   {{ r.gaps.count }} · {{ formatDuration(r.gaps.totalMs) }} unobserved{{ r.gaps.open ? ', still open' : '' }}
+                  <span class="reasons">
+                    <span v-for="g in r.gaps.reasons" :key="g.reason" class="reason" :class="g.reason">
+                      {{ g.label }}{{ g.count > 1 ? ` ×${g.count}` : '' }}
+                    </span>
+                  </span>
                 </template>
               </td>
             </tr>
           </tbody>
         </table>
         <p class="note muted">
-          A gap is time a source did not report. Anything that happened then was not seen.
+          A gap is time a source did not report, was dropped over budget, or aged out of
+          retention. Anything that happened then was not seen. Only a receiving source with no
+          gaps in the window counts as complete.
         </p>
       </template>
     </div>
@@ -143,6 +159,11 @@ function when(value: string | null): string {
 .pill.fresh { color: var(--good-ink); }
 .pill.stale { color: var(--warn-ink); }
 .pill.silent, .pill.never { color: var(--crit); }
+.pill.incomplete { color: var(--warn-ink); }
+.reasons { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .15rem; }
+.reason { font-size: .7rem; padding: 0 .35rem; border-radius: 5px; background: var(--plane); }
+.reason.over_budget, .reason.expired { color: var(--warn-ink); }
+.reason.silence, .reason.unobserved, .reason.unknown { color: var(--crit); }
 .note { font-size: .75rem; margin: .5rem 0 0; }
 .tactics { list-style: none; margin: .5rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .3rem; }
 .tactics li { display: grid; grid-template-columns: 11rem 1fr 9rem; gap: .6rem; align-items: center; font-size: .8rem; }
