@@ -56,9 +56,10 @@ RAW_PUBLIC_KEY_BYTES = 32
 
 
 class MandateRejected(Exception):
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, cause: BaseException | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.cause = cause
 
 
 class MandateWidened(MandateRejected):
@@ -372,7 +373,7 @@ def _audit_detail(mandate: Mandate) -> dict[str, Any]:
     }
 
 
-def _reject(*, actor: str, finding_id: str, reason: str, mandate: Mandate | None) -> None:
+def record_rejection(*, actor: str, finding_id: str, reason: str, mandate: Mandate | None) -> None:
     detail: dict[str, Any] = {"reason": reason}
     if mandate is not None:
         detail.update(_audit_detail(mandate))
@@ -438,12 +439,16 @@ def _issue(
         except MandateRejected:
             raise
         except Exception as exc:
-            raise MandateRejected(f"the signer refused: {type(exc).__name__}: {exc}") from None
+            raise MandateRejected(
+                f"the signer refused: {type(exc).__name__}: {exc}", cause=exc
+            ) from None
         if key_id != mandate.key_id:
             raise MandateRejected("the signer signed with a key other than the pinned one")
         signed = verifier.verify(mandate.signed(signature))
     except MandateRejected as exc:
-        _reject(actor=actor, finding_id=mandate.finding_id, reason=exc.reason, mandate=mandate)
+        record_rejection(
+            actor=actor, finding_id=mandate.finding_id, reason=exc.reason, mandate=mandate
+        )
         raise
     store(session, signed)
     record(
@@ -491,7 +496,7 @@ def request_mandate(
     try:
         mandate = Mandate.from_body(body)
     except MandateRejected as exc:
-        _reject(actor=actor, finding_id=str(finding.id), reason=exc.reason, mandate=None)
+        record_rejection(actor=actor, finding_id=str(finding.id), reason=exc.reason, mandate=None)
         raise
     return _issue(
         session, mandate, signer=signer, verifier=verifier, actor=actor, action=MANDATE_ISSUED
@@ -513,7 +518,9 @@ def issue_narrowed(
             raise MandateRejected("the parent mandate was never recorded")
         child = narrow(parent, now=verifier.now(), **changes)
     except MandateRejected as exc:
-        _reject(actor=actor, finding_id=parent.finding_id, reason=exc.reason, mandate=parent)
+        record_rejection(
+            actor=actor, finding_id=parent.finding_id, reason=exc.reason, mandate=parent
+        )
         raise
     return _issue(
         session, child, signer=signer, verifier=verifier, actor=actor, action=MANDATE_NARROWED
@@ -560,6 +567,8 @@ def scope_for_investigation(
         if not _is_recorded(session, mandate):
             raise MandateRejected("the mandate was never recorded")
     except MandateRejected as exc:
-        _reject(actor=actor, finding_id=str(finding.id), reason=exc.reason, mandate=mandate)
+        record_rejection(
+            actor=actor, finding_id=str(finding.id), reason=exc.reason, mandate=mandate
+        )
         return ScopeDecision(scope=None, mandate_id=mandate.mandate_id, refused=exc.reason)
     return ScopeDecision(scope=mandate.to_scope(), mandate_id=mandate.mandate_id)

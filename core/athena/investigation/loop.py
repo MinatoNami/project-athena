@@ -295,21 +295,33 @@ def investigate(
     evidence_ids: Any = (),
     max_evidence_requests: int = 0,
     evidence_results: list[dict[str, Any]] | None = None,
+    scope: InvestigationScope | None = None,
 ) -> Investigation:
     started = time.monotonic()
     result = Investigation(verdict=None)
     tools_called: set[str] = set()
     transcript: list[str] = []
-    scope = InvestigationScope.for_finding(
-        asset_id=asset_id,
-        component_id=component_id,
-        vulnerability_id=vulnerability_id,
-        allowed_tools=TOOL_DESCRIPTIONS,
-        max_calls=MAX_TOOL_CALLS,
-        max_calls_per_tool=MAX_CALLS_PER_TOOL,
-        evidence_ids=evidence_ids,
-        max_evidence_requests=max_evidence_requests,
-    )
+    if scope is None:
+        scope = InvestigationScope.for_finding(
+            asset_id=asset_id,
+            component_id=component_id,
+            vulnerability_id=vulnerability_id,
+            allowed_tools=TOOL_DESCRIPTIONS,
+            max_calls=MAX_TOOL_CALLS,
+            max_calls_per_tool=MAX_CALLS_PER_TOOL,
+            evidence_ids=evidence_ids,
+            max_evidence_requests=max_evidence_requests,
+        )
+    offered = {
+        name: desc for name, desc in TOOL_DESCRIPTIONS.items() if name in scope.allowed_tools
+    }
+    tool_choice = {
+        **TOOL_CHOICE_SCHEMA,
+        "properties": {
+            **TOOL_CHOICE_SCHEMA["properties"],
+            "tool": {"type": "string", "enum": sorted(offered)},
+        },
+    }
     result.scope = scope
     ledger = CallLedger()
     guard = _Guard(
@@ -323,7 +335,7 @@ def investigate(
         f"Does {vulnerability_id} actually apply to this asset?\n\n"
         f"Known starting facts:\n{guard.quote(seed_facts, source='seed_facts', step=None)}\n\n"
         f"Available tools:\n"
-        + "\n".join(f"- {name}: {desc}" for name, desc in sorted(TOOL_DESCRIPTIONS.items()))
+        + "\n".join(f"- {name}: {desc}" for name, desc in sorted(offered.items()))
         + f"\n\nIdentifiers you may pass: asset_id={asset_id}, "
         f"component_id={component_id}, vulnerability_id={vulnerability_id}"
         + _evidence_menu(scope)
@@ -364,7 +376,8 @@ def investigate(
 
         want_verdict = step == MAX_TOOL_CALLS - 1 or step > 0
         schema = VERDICT_SCHEMA if step == MAX_TOOL_CALLS - 1 else {
-            "anyOf": [TOOL_CHOICE_SCHEMA, EVIDENCE_REQUEST_SCHEMA, VERDICT_SCHEMA]
+            "anyOf": [*([tool_choice] if offered else []), EVIDENCE_REQUEST_SCHEMA,
+                      VERDICT_SCHEMA]
         }
 
         try:
