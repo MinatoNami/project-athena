@@ -22,12 +22,14 @@ from athena.closeout.timeline import Window, event_dict, events, verify_range
 from athena.db.models import Evidence, Finding, InvestigationRecord
 from athena.findings.history import episodes, transitions
 from athena.findings.kinds import CLOSED_STATES
+from athena.telemetry.service import MAX_REFERENCED_EVENTS, EventRef, referenced_events
 
 SCHEMA = "athena.closeout/1"
 MAX_RELATED = 50
 TECHNIQUE_KEYS = ("attack", "attack_techniques", "techniques", "tags")
 COUNTERMEASURE_KEYS = ("d3fend", "countermeasures")
 RELATED_KEY = "related_findings"
+TELEMETRY_KEY = "telemetry_events"
 
 
 @dataclass(frozen=True)
@@ -197,6 +199,58 @@ def _attack(
     }
 
 
+def _telemetry(
+    session: Session, findings: list[Finding], evidence: list[Evidence]
+) -> dict[str, Any]:
+    referrers: dict[EventRef, set[str]] = {}
+    invalid = 0
+    containers = [(f"finding:{f.id}", f.detail) for f in findings]
+    containers += [(f"evidence:{e.id}", e.value) for e in evidence]
+    for ref, container in containers:
+        raw = container.get(TELEMETRY_KEY) if isinstance(container, dict) else None
+        if raw is None:
+            continue
+        for item in raw if isinstance(raw, list) else [raw]:
+            parsed = EventRef.parse(item)
+            if parsed is None:
+                invalid += 1
+                continue
+            referrers.setdefault(parsed, set()).add(ref)
+    if not referrers and not invalid:
+        return {
+            "referenced": 0,
+            "events": [],
+            "missing": [],
+            "invalid_refs": 0,
+            "truncated": False,
+            "note": "No telemetry referenced.",
+        }
+    ordered = sorted(referrers, key=lambda r: (r.time, r.id))
+    found, missing = referenced_events(session, ordered)
+    by_key = {(e.id, e.time): e for e in found}
+    events = []
+    for ref in ordered[:MAX_REFERENCED_EVENTS]:
+        event = by_key.get((ref.id, ref.time))
+        if event is not None:
+            events.append({**event.as_dict(), "referenced_by": sorted(referrers[ref])})
+    notes = ["Screened events referenced by finding or evidence; their content is untrusted data."]
+    if missing:
+        notes.append(
+            "Some referenced events were not found: they may be past retention or the "
+            "reference may be wrong. Missing events are not evidence of absence."
+        )
+    if invalid:
+        notes.append(f"{invalid} malformed telemetry reference(s) were ignored.")
+    return {
+        "referenced": len(ordered),
+        "events": events,
+        "missing": [{**r.as_dict(), "referenced_by": sorted(referrers[r])} for r in missing],
+        "invalid_refs": invalid,
+        "truncated": len(ordered) > MAX_REFERENCED_EVENTS,
+        "note": " ".join(notes),
+    }
+
+
 def _evidence(session: Session, findings: list[Finding]) -> tuple[list[Evidence], list[Any]]:
     ids = [f.id for f in findings]
     rows = list(
@@ -293,6 +347,7 @@ def build_report(
                 }
                 for i in investigations
             ],
+            "telemetry": _telemetry(session, findings, evidence),
         },
         "attack": _attack(catalogue, findings, evidence),
     }

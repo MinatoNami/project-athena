@@ -1,7 +1,22 @@
+export type GapReason = 'unobserved' | 'silence' | 'over_budget' | 'expired' | 'unknown'
+
+export const GAP_REASONS: readonly GapReason[] = ['unobserved', 'silence', 'over_budget', 'expired', 'unknown']
+
+export const GAP_REASON_LABEL: Record<GapReason, string> = {
+  unobserved: 'never observed',
+  silence: 'source silent',
+  over_budget: 'over budget, dropped',
+  expired: 'past retention',
+  unknown: 'reason not given',
+}
+
 export interface TelemetryGap {
   start: string
   end: string | null
+  reason: GapReason
 }
+
+export type SourceState = 'fresh' | 'stale' | 'never'
 
 export interface TelemetrySource {
   source: string
@@ -12,6 +27,9 @@ export interface TelemetrySource {
   rejected: number | null
   over_budget: number | null
   gaps: TelemetryGap[]
+  state: SourceState | null
+  asset_id: string | null
+  complete: boolean
 }
 
 export interface TacticCoverage {
@@ -55,7 +73,14 @@ function parseGap(raw: unknown): TelemetryGap | null {
   if (!isRecord(raw)) return null
   const start = optionalTime(raw.start)
   if (!start) return null
-  return { start, end: optionalTime(raw.end) }
+  const reason = (GAP_REASONS as readonly unknown[]).includes(raw.reason) && raw.reason !== 'unknown'
+    ? raw.reason as GapReason
+    : 'unknown'
+  return { start, end: optionalTime(raw.end), reason }
+}
+
+function parseState(value: unknown): SourceState | null {
+  return value === 'fresh' || value === 'stale' || value === 'never' ? value : null
 }
 
 export function parseSources(raw: unknown): TelemetrySource[] | null {
@@ -75,6 +100,9 @@ export function parseSources(raw: unknown): TelemetrySource[] | null {
       gaps: Array.isArray(item.gaps)
         ? item.gaps.map(parseGap).filter((g): g is TelemetryGap => g !== null)
         : [],
+      state: parseState(item.state),
+      asset_id: typeof item.asset_id === 'string' && item.asset_id ? item.asset_id : null,
+      complete: item.complete === true,
     })
   }
   return out.sort((a, b) => a.source.localeCompare(b.source) || a.kind.localeCompare(b.kind))
@@ -94,8 +122,9 @@ export function parseTactics(raw: unknown): TacticCoverage[] | null {
 }
 
 export function sourceFreshness(s: TelemetrySource, now: number, staleAfterMs = STALE_AFTER_MS): Freshness {
-  if (!s.last_event_at && !s.last_ingest_at) return 'never'
+  if (s.state === 'never' || (!s.last_event_at && !s.last_ingest_at)) return 'never'
   if (s.gaps.some(g => g.end === null)) return 'silent'
+  if (s.state === 'stale') return 'stale'
   const latest = Math.max(
     s.last_event_at ? Date.parse(s.last_event_at) : 0,
     s.last_ingest_at ? Date.parse(s.last_ingest_at) : 0,
@@ -110,13 +139,33 @@ export const FRESHNESS_LABEL: Record<Freshness, string> = {
   never: 'never received, not clean',
 }
 
-export function gapSummary(gaps: TelemetryGap[], now: number): { count: number; open: boolean; totalMs: number } {
+export interface GapSummary {
+  count: number
+  open: boolean
+  totalMs: number
+  reasons: { reason: GapReason; label: string; count: number }[]
+}
+
+export function gapSummary(gaps: TelemetryGap[], now: number): GapSummary {
   let totalMs = 0
+  const byReason = new Map<GapReason, number>()
   for (const g of gaps) {
     const end = g.end ? Date.parse(g.end) : now
     totalMs += Math.max(0, end - Date.parse(g.start))
+    byReason.set(g.reason, (byReason.get(g.reason) ?? 0) + 1)
   }
-  return { count: gaps.length, open: gaps.some(g => g.end === null), totalMs }
+  const reasons = GAP_REASONS
+    .filter(r => byReason.has(r))
+    .map(reason => ({ reason, label: GAP_REASON_LABEL[reason], count: byReason.get(reason)! }))
+  return { count: gaps.length, open: gaps.some(g => g.end === null), totalMs, reasons }
+}
+
+export function completeness(s: TelemetrySource): { complete: boolean; label: string } {
+  if (s.complete && s.state === 'fresh' && !s.gaps.length) return { complete: true, label: 'complete' }
+  if (s.state === null) return { complete: false, label: 'incomplete: state not reported' }
+  if (s.state !== 'fresh') return { complete: false, label: `incomplete: ${FRESHNESS_LABEL[s.state]}` }
+  if (s.gaps.length) return { complete: false, label: 'incomplete: gaps in the window' }
+  return { complete: false, label: 'incomplete' }
 }
 
 export function formatDuration(ms: number): string {

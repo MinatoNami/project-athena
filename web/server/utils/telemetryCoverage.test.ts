@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   ATTACK_TACTICS,
+  completeness,
   formatDuration,
   gapSummary,
   loadOptional,
@@ -10,7 +11,7 @@ import {
   sourceFreshness,
   tacticRows,
 } from '../../utils/telemetryCoverage.ts'
-import { actionCount, chainVerdict, closeoutPath, days, techniqueLabel } from '../../utils/closeout.ts'
+import { actionCount, chainVerdict, closeoutPath, days, screenLabel, techniqueLabel } from '../../utils/closeout.ts'
 
 const NOW = Date.parse('2026-12-21T12:00:00Z')
 
@@ -23,6 +24,9 @@ const source = (over: Record<string, unknown> = {}) => ({
   rejected: 0,
   over_budget: 0,
   gaps: [],
+  state: 'fresh',
+  asset_id: null,
+  complete: true,
   ...over,
 })
 
@@ -53,6 +57,50 @@ test('an open gap means the source is silent even with a recent event', () => {
   assert.equal(sourceFreshness(s, NOW), 'silent')
 })
 
+test('the server state decides never and stale before the client clock does', () => {
+  const [never] = parseSources([source({ state: 'never' })])!
+  const [stale] = parseSources([source({ state: 'stale', complete: false })])!
+  assert.equal(sourceFreshness(never, NOW), 'never')
+  assert.equal(sourceFreshness(stale, NOW), 'stale')
+})
+
+test('gap reasons from the API are kept and counted, unknown ones are not dropped', () => {
+  const [s] = parseSources([source({
+    complete: false,
+    gaps: [
+      { start: '2026-12-21T09:00:00Z', end: '2026-12-21T09:10:00Z', reason: 'silence' },
+      { start: '2026-12-21T09:20:00Z', end: '2026-12-21T09:30:00Z', reason: 'over_budget' },
+      { start: '2026-12-21T09:40:00Z', end: '2026-12-21T09:50:00Z', reason: 'silence' },
+      { start: '2026-12-20T00:00:00Z', end: '2026-12-20T01:00:00Z', reason: 'expired' },
+      { start: '2026-12-20T02:00:00Z', end: '2026-12-20T03:00:00Z', reason: 'unobserved' },
+      { start: '2026-12-20T04:00:00Z', end: '2026-12-20T05:00:00Z', reason: '<b>odd</b>' },
+    ],
+  })])!
+  assert.deepEqual(s.gaps.map(g => g.reason), ['silence', 'over_budget', 'silence', 'expired', 'unobserved', 'unknown'])
+  const summary = gapSummary(s.gaps, NOW)
+  assert.deepEqual(summary.reasons.map(r => [r.reason, r.count]), [
+    ['unobserved', 1], ['silence', 2], ['over_budget', 1], ['expired', 1], ['unknown', 1],
+  ])
+  assert.equal(summary.reasons.find(r => r.reason === 'expired')!.label, 'past retention')
+})
+
+test('only a fresh source the server calls complete with no gaps renders as complete', () => {
+  const [ok] = parseSources([source()])!
+  assert.deepEqual(completeness(ok), { complete: true, label: 'complete' })
+  const [claimed] = parseSources([source({
+    gaps: [{ start: '2026-12-21T09:00:00Z', end: '2026-12-21T09:10:00Z', reason: 'silence' }],
+  })])!
+  assert.equal(completeness(claimed).complete, false)
+  assert.match(completeness(claimed).label, /gaps/)
+  const [stale] = parseSources([source({ state: 'stale', complete: false })])!
+  assert.match(completeness(stale).label, /^incomplete: quiet/)
+  const [unstated] = parseSources([source({ state: undefined, complete: undefined })])!
+  assert.equal(unstated.complete, false)
+  assert.equal(completeness(unstated).complete, false)
+  const [truthy] = parseSources([source({ complete: 'yes' })])!
+  assert.equal(completeness(truthy).complete, false)
+})
+
 test('freshness turns stale past the window', () => {
   const [recent] = parseSources([source()])!
   const [old] = parseSources([source({ last_event_at: '2026-12-21T10:00:00Z', last_ingest_at: '2026-12-21T10:00:00Z' })])!
@@ -63,12 +111,15 @@ test('freshness turns stale past the window', () => {
 test('gaps add up, with an open gap running to now', () => {
   const summary = gapSummary(
     [
-      { start: '2026-12-21T10:00:00Z', end: '2026-12-21T10:30:00Z' },
-      { start: '2026-12-21T11:00:00Z', end: null },
+      { start: '2026-12-21T10:00:00Z', end: '2026-12-21T10:30:00Z', reason: 'silence' },
+      { start: '2026-12-21T11:00:00Z', end: null, reason: 'silence' },
     ],
     NOW,
   )
-  assert.deepEqual(summary, { count: 2, open: true, totalMs: 90 * 60000 })
+  assert.deepEqual(
+    { count: summary.count, open: summary.open, totalMs: summary.totalMs },
+    { count: 2, open: true, totalMs: 90 * 60000 },
+  )
   assert.equal(formatDuration(summary.totalMs), '2h')
   assert.equal(formatDuration(45 * 60000), '45m')
   assert.equal(formatDuration(3 * 3600000), '3h')
@@ -126,4 +177,10 @@ test('an unavailable action source says so instead of reporting zero', () => {
 test('the close-out path encodes the finding id', () => {
   assert.equal(closeoutPath('a/b'), 'findings/a%2Fb/closeout')
   assert.equal(closeoutPath('x', 'markdown'), 'findings/x/closeout?format=markdown')
+})
+
+test('a telemetry event that was not fully screened never reads as screened', () => {
+  assert.equal(screenLabel({ flagged: false, complete: false, rules: [] }), 'screening incomplete')
+  assert.equal(screenLabel({ flagged: true, complete: true, rules: ['injection.override'] }), 'flagged: injection.override')
+  assert.equal(screenLabel({ flagged: false, complete: true, rules: [] }), 'screened')
 })

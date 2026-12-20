@@ -65,7 +65,7 @@ def list_indicators(
     session: Session = Depends(db),
 ) -> dict[str, Any]:
     if type is not None and type not in INDICATOR_TYPES:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown indicator type")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "unknown indicator type")
     now = datetime.now(UTC)
     stmt = select(Indicator)
     if type:

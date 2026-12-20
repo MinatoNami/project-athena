@@ -317,6 +317,56 @@ def investigation_events(
     return [_screened(e) for e in (store or default_store()).query(session, query)]
 
 
+MAX_REFERENCED_EVENTS = 100
+
+
+@dataclass(frozen=True)
+class EventRef:
+    id: int
+    time: datetime
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "time": self.time.isoformat()}
+
+    @classmethod
+    def parse(cls, raw: Any) -> EventRef | None:
+        if not isinstance(raw, dict):
+            return None
+        ident, when = raw.get("id"), raw.get("time")
+        if isinstance(ident, bool) or not isinstance(ident, int) or ident < 1:
+            return None
+        if not isinstance(when, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(when)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return cls(id=ident, time=parsed.astimezone(UTC))
+
+
+def referenced_events(
+    session: Session, refs: Sequence[EventRef], *, store: EventStore | None = None
+) -> tuple[list[ScreenedEvent], list[EventRef]]:
+    wanted = list(dict.fromkeys(refs))[:MAX_REFERENCED_EVENTS]
+    found: dict[EventRef, ScreenedEvent] = {}
+    for ref in wanted:
+        page = (store or default_store()).query(
+            session,
+            EventQuery(
+                since=ref.time,
+                until=ref.time + timedelta(microseconds=1),
+                ids=(ref.id,),
+                limit=1,
+            ),
+        )
+        if page:
+            found[ref] = _screened(page[0])
+    events = sorted(found.values(), key=lambda e: (e.time, e.id))
+    return events, [r for r in wanted if r not in found]
+
+
 def events_for_batch(
     session: Session, batch_id: uuid.UUID, *, store: EventStore | None = None
 ) -> list[StoredEvent]:

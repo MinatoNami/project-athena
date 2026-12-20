@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { CloseoutReport } from '~/utils/closeout'
-import { actionCount, chainVerdict, closeoutPath, days, techniqueLabel } from '~/utils/closeout'
+import { actionCount, chainVerdict, closeoutPath, days, screenLabel, techniqueLabel } from '~/utils/closeout'
 
 const props = defineProps<{ findingId: string }>()
 
@@ -90,6 +90,22 @@ const chain = computed(() => (report.value ? chainVerdict(report.value.timeline.
           <code>{{ ev.kind }}</code> <UntrustedText :text="ev.claim" />
         </li>
       </ul>
+
+      <h4>Telemetry</h4>
+      <p v-if="!report.evidence.telemetry" class="muted">Telemetry evidence is not in this report.</p>
+      <template v-else>
+        <p class="muted"><UntrustedText :text="report.evidence.telemetry.note" /></p>
+        <ul v-if="report.evidence.telemetry.events.length" class="plain">
+          <li v-for="te in report.evidence.telemetry.events" :key="te.id">
+            {{ new Date(te.time).toLocaleString() }} · <UntrustedText :text="te.source_id" />
+            <span v-if="te.hostname"> · <UntrustedText :text="te.hostname" /></span>
+            · class {{ te.class_uid }} · <span class="muted">{{ screenLabel(te.screen) }}</span>
+          </li>
+        </ul>
+        <p v-if="report.evidence.telemetry.missing.length" class="muted">
+          {{ report.evidence.telemetry.missing.length }} referenced event(s) not found; not evidence of absence.
+        </p>
+      </template>
 
       <h3>ATT&amp;CK and D3FEND</h3>
       <p v-if="!report.attack.catalogue.available" class="muted">
