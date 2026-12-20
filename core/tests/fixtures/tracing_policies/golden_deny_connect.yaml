@@ -1,0 +1,23 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicyNamespaced
+metadata:
+  name: athena-deny-connect-1ae57f6fba2c
+  namespace: payments
+  labels:
+    app.kubernetes.io/managed-by: athena
+    athena.io/mode: observe
+spec:
+  kprobes:
+  - call: tcp_connect
+    syscall: false
+    args:
+    - index: 0
+      type: sock
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: DAddr
+        values:
+        - "203.0.113.7/32"
+      matchActions:
+      - action: Post

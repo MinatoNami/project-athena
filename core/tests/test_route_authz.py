@@ -206,6 +206,7 @@ READ_ROUTES = [
     "/api/v1/code-findings",
     "/api/v1/export/openvex",
     "/api/v1/control",
+    "/api/v1/runtime-policies",
 ]
 
 DENIED_ONLY_ROUTES = ["/api/v1/events"]
