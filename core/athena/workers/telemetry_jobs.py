@@ -42,6 +42,10 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
                 subject=subject,
                 detail={"batch_id": str(batch_id), "over_budget": result.over_budget},
             )
+        if result.accepted:
+            from athena.workers.detect import queue_batch
+
+            queue_batch(session, result.batch_id)
         summary = result.as_dict()
     log.info(
         "telemetry.ingested",

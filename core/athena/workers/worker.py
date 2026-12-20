@@ -21,6 +21,7 @@ from athena.queue import (
 )
 from athena.workers import (
     cloud,  # noqa: F401
+    detect,  # noqa: F401
     image,  # noqa: F401
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
