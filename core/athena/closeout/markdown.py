@@ -28,6 +28,14 @@ def _table(headers: list[str], rows: list[list[Any]]) -> list[str]:
     return out
 
 
+def _screen(screen: dict[str, Any]) -> str:
+    if not screen.get("complete"):
+        return "screening incomplete"
+    if screen.get("flagged"):
+        return "flagged: " + ", ".join(screen.get("rules") or [])
+    return "screened"
+
+
 def _chain_line(chain: dict[str, Any]) -> str:
     status = chain.get("status")
     if status == "intact":
@@ -154,6 +162,33 @@ def render_markdown(report: dict[str, Any]) -> str:
                 for i in evidence["investigations"]
             ],
         )
+    telemetry = evidence["telemetry"]
+    lines += ["", "### Telemetry", "", md(telemetry["note"], limit=1000)]
+    if telemetry["events"]:
+        lines += [""]
+        lines += _table(
+            ["At", "Source", "Host", "Class", "Product", "Screen", "Referenced by"],
+            [
+                [
+                    e["time"],
+                    e["source_id"],
+                    e["hostname"],
+                    e["class_uid"],
+                    e["product"],
+                    _screen(e["screen"]),
+                    ", ".join(e["referenced_by"]),
+                ]
+                for e in telemetry["events"]
+            ],
+        )
+    if telemetry["missing"]:
+        lines += ["", "Not found:", ""]
+        lines += _table(
+            ["Event", "At", "Referenced by"],
+            [[m["id"], m["time"], ", ".join(m["referenced_by"])] for m in telemetry["missing"]],
+        )
+    if telemetry["truncated"]:
+        lines += ["", "The telemetry list was truncated; the JSON form has the same limit."]
 
     attack = report["attack"]
     catalogue = attack["catalogue"]

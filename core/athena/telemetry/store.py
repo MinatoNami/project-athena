@@ -147,6 +147,7 @@ class EventQuery:
     class_uids: tuple[int, ...] = ()
     after: tuple[datetime, int] | None = None
     limit: int = 100
+    ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -275,6 +276,8 @@ class PostgresEventStore:
             conditions.append(t.c.batch_id == query.batch_id)
         if query.class_uids:
             conditions.append(t.c.class_uid.in_(query.class_uids))
+        if query.ids:
+            conditions.append(t.c.id.in_(query.ids))
         if query.after is not None:
             after_time, after_id = query.after
             conditions.append(
