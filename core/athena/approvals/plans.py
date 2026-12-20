@@ -10,7 +10,13 @@ from typing import Any
 
 from athena.approvals.connector_plans import REVOKE, ROTATE, VALIDATE, revoke_plan, validate_plan
 from athena.approvals.helper_plans import HELPER_ACTIONS, helper_plan
-from athena.approvals.host_plans import BLOCK_INDICATOR, PIN_PACKAGE, indicator_plan, pin_plan
+from athena.approvals.host_plans import (
+    BLOCK_INDICATOR,
+    PIN_FORGE_KEYS,
+    PIN_PACKAGE,
+    indicator_plan,
+    pin_plan,
+)
 from athena.config import get_settings
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
 from athena.remediation.workspace import dry_run_plan as pull_request_plan
@@ -139,6 +145,13 @@ def _rotate(target: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
     return revoke_plan(ROTATE, target, parameters)
 
 
+def _pin_package(target: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
+    plan = pin_plan(target, parameters)
+    if PIN_FORGE_KEYS <= set(parameters):
+        _open_pull_request(target, {k: parameters[k] for k in PULL_REQUEST_PARAMETERS})
+    return plan
+
+
 class OwnAddress(ValueError):
     pass
 
@@ -163,7 +176,7 @@ PLANNERS: dict[str, Planner] = {
     REVOKE: _revoke,
     ROTATE: _rotate,
     BLOCK_INDICATOR: _block_indicator,
-    PIN_PACKAGE: pin_plan,
+    PIN_PACKAGE: _pin_package,
     **{action: partial(helper_plan, action) for action in sorted(HELPER_ACTIONS)},
 }
 WORKSPACE_ACTIONS: frozenset[str] = frozenset({OPEN_PULL_REQUEST, PIN_PACKAGE})

@@ -628,7 +628,7 @@ def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
             ),
             {"id": finding},
         ).one()
-    repository = "https://github.com/example/service"
+    repository = "github.com/example/service"
     diff = f"--- a/r.txt\n+++ b/r.txt\n-{found.name}==1.0\n+{found.name}==1.0.1\n"
     upgrade = Upgrade("pypi", found.name, "1.0", "1.0.1", exact=True)
     branch = ws.branch_name(upgrade)
@@ -641,9 +641,9 @@ def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
             text(
                 "INSERT INTO patch_workspace (id, finding_id, asset_id, requested_by, status, "
                 "repository, branch, ecosystem, package, from_version, to_version, "
-                "advisory_revision, diff, diff_sha256, test_outcome, scope_ok, dry_run, digest) "
-                "VALUES (:id, :finding, :asset, 'user:x', :status, :repo, :branch, 'pypi', "
-                ":package, '1.0', '1.0.1', 1, :diff, :sha, 'passed', true, "
+                "advisory_revision, diff, diff_sha256, base_commit, test_outcome, scope_ok, "
+                "dry_run, digest) VALUES (:id, :finding, :asset, 'user:x', :status, :repo, "
+                ":branch, 'pypi', :package, '1.0', '1.0.1', 1, :diff, :sha, :base, 'passed', true, "
                 "CAST(:plan AS jsonb), :digest)"
             ),
             {
@@ -656,6 +656,7 @@ def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
                 "package": found.name,
                 "diff": diff,
                 "sha": ws.diff_digest(diff),
+                "base": "c" * 40,
                 "plan": json.dumps(plan),
                 "digest": ws.plan_digest(plan),
             },

@@ -81,13 +81,19 @@ def indicator_plan(target: str, parameters: Mapping[str, Any]) -> dict[str, Any]
 PIN_KEYS = frozenset(
     {"branch", "diff_sha256", "ecosystem", "package", "from_version", "to_version"}
 )
+PIN_FORGE_KEYS = frozenset(
+    {"base", "base_commit", "diff", "title", "body", "egress", "credentials"}
+)
 
 
 def pin_plan(target: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(target, str) or not _REPOSITORY.fullmatch(target):
         raise HostPlanError("the target is a repository")
-    if set(parameters) != PIN_KEYS:
-        raise HostPlanError(f"package.pin takes exactly {', '.join(sorted(PIN_KEYS))}")
+    if set(parameters) not in (PIN_KEYS, PIN_KEYS | PIN_FORGE_KEYS):
+        raise HostPlanError(
+            f"package.pin takes exactly {', '.join(sorted(PIN_KEYS))}, "
+            f"optionally with {', '.join(sorted(PIN_FORGE_KEYS))}"
+        )
     branch = parameters["branch"]
     if not isinstance(branch, str) or not _BRANCH.fullmatch(branch) or ".." in branch:
         raise HostPlanError("branch is not a plain branch name")

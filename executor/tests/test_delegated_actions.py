@@ -113,15 +113,19 @@ class Forge:
         self.opened: list[tuple[str, str, str]] = []
         self.closed: list[tuple[str, str]] = []
 
-    def open(self, repository: str, branch: str, diff_sha256: str) -> Mapping[str, Any]:
-        self.opened.append((repository, branch, diff_sha256))
+    def check(self, request: ActionRequest) -> None:
+        return None
+
+    def open(self, request: ActionRequest) -> Mapping[str, Any]:
+        parameters = request.parameters
+        self.opened.append((request.target, parameters["branch"], parameters["diff_sha256"]))
         return {"number": 17}
 
-    def state(self, repository: str, branch: str) -> str | None:
-        return "open" if self.stays_open else "closed"
+    def is_open(self, request: ActionRequest, opened: Any) -> bool:
+        return self.stays_open and opened == {"number": 17}
 
-    def close(self, repository: str, branch: str) -> None:
-        self.closed.append((repository, branch))
+    def close(self, request: ActionRequest, opened: Any) -> None:
+        self.closed.append((request.target, request.parameters["branch"]))
 
 
 PIN = {

@@ -20,11 +20,13 @@ class HostActions(Protocol):
 
 
 class PullRequests(Protocol):
-    def open(self, repository: str, branch: str, diff_sha256: str) -> Mapping[str, Any]: ...
+    def check(self, request: ActionRequest) -> None: ...
 
-    def state(self, repository: str, branch: str) -> str | None: ...
+    def open(self, request: ActionRequest) -> Mapping[str, Any]: ...
 
-    def close(self, repository: str, branch: str) -> None: ...
+    def is_open(self, request: ActionRequest, opened: Any) -> bool: ...
+
+    def close(self, request: ActionRequest, opened: Any) -> None: ...
 
 
 class IndicatorBlockAction(Action):
@@ -60,16 +62,27 @@ class PackagePinAction(Action):
         self._pulls = pulls
 
     def plan(self, request: ActionRequest) -> dict[str, Any]:
-        return pin_plan(request.target, request.parameters)
+        plan = pin_plan(request.target, request.parameters)
+        self._pulls.check(request)
+        return plan
 
     def apply(self, request: ActionRequest, plan: Any) -> dict[str, Any]:
-        opened = self._pulls.open(plan["target"], plan["branch"], plan["diff_sha256"])
-        return {"branch": plan["branch"], "number": opened.get("number"), "pin": plan["pin"]}
+        opened = dict(self._pulls.open(request))
+        return {
+            "branch": plan["branch"],
+            "number": opened.get("number"),
+            "pin": plan["pin"],
+            "opened": opened,
+        }
 
     def verify(self, request: ActionRequest, plan: Any, applied: Any) -> bool:
-        return self._pulls.state(plan["target"], plan["branch"]) == "open"
+        return self._pulls.is_open(request, _opened(applied)) is True
 
     def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None:
         if plan["rollback"].get("reinstall_previous") is not False:
             raise RefusedRollback("a pin never reinstalls the version it replaced")
-        self._pulls.close(plan["target"], plan["branch"])
+        self._pulls.close(request, _opened(applied))
+
+
+def _opened(applied: Any) -> Any:
+    return applied.get("opened") if isinstance(applied, Mapping) else None

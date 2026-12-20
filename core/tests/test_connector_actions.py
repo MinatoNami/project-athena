@@ -17,6 +17,7 @@ FINDING = "finding:0b6f8c1e-3c1d-4a8e-9d6e-2f1a7b9c0d11"
 CODE_FINDING = "code_finding:7a1e2c3d-4b5f-4a6e-8d7c-9b0a1f2e3d4c"
 NODE = "node:5d1f0b8e-1c2a-4e3b-9f4d-6a7b8c9d0e1f"
 REPO = "https://github.com/example/service"
+FORGE_REPO = "github.com/example/service"
 PAT = "personal_access_token"  # noqa: S105
 UNUSABLE = "!"
 
@@ -105,13 +106,16 @@ class _Helper:
 
 
 class _Forge:
-    def open(self, repository: str, branch: str, diff_sha256: str) -> Mapping[str, Any]:
+    def check(self, request: Any) -> None:
+        return None
+
+    def open(self, request: Any) -> Mapping[str, Any]:
         return {"number": 1}
 
-    def state(self, repository: str, branch: str) -> str | None:
-        return "open"
+    def is_open(self, request: Any, opened: Any) -> bool:
+        return True
 
-    def close(self, repository: str, branch: str) -> None:
+    def close(self, request: Any, opened: Any) -> None:
         return None
 
 
@@ -478,14 +482,14 @@ def test_a_pin_workspace_becomes_a_package_pin_proposal(session):
     pin = Upgrade("pypi", "agent-framework", "1.26.1", "1.26.0", exact=True)
     branch = ws.branch_name(pin)
     plan = ws.pin_dry_run_plan(
-        repository=REPO, branch=branch, diff_sha256=ws.diff_digest(diff), upgrade=pin
+        repository=FORGE_REPO, branch=branch, diff_sha256=ws.diff_digest(diff), upgrade=pin
     )
     row = PatchWorkspace(
         finding_id=finding.id,
         asset_id=finding.asset_id,
         requested_by="user:x",
         status=ws.PROPOSED,
-        repository=REPO,
+        repository=FORGE_REPO,
         branch=branch,
         ecosystem="pypi",
         package="agent-framework",
@@ -494,6 +498,7 @@ def test_a_pin_workspace_becomes_a_package_pin_proposal(session):
         advisory_revision=1,
         diff=diff,
         diff_sha256=ws.diff_digest(diff),
+        base_commit="c" * 40,
         test_outcome="passed",
         scope_ok=True,
         dry_run=plan,
@@ -511,3 +516,8 @@ def test_a_pin_workspace_becomes_a_package_pin_proposal(session):
     assert proposal.dry_run_output["refused_versions"] == ["1.26.1"]
     assert proposal.dry_run_output["rollback"]["reinstall_previous"] is False
     assert proposal.summary.startswith("Pin agent-framework from 1.26.1 to 1.26.0")
+    assert proposal.parameters["base_commit"] == "c" * 40
+    assert proposal.parameters["diff"] == diff
+    assert proposal.parameters["credentials"] == ["forge.github.com"]
+    assert proposal.parameters["egress"] == ["api.github.com"]
+    assert proposal.parameters["ecosystem"] == "pypi"

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -814,3 +814,30 @@ class OpenPullRequest(Action):
             if merge.get("sha") == head and isinstance(merge.get("iid"), int):
                 forge.close_merge_request(merge["iid"])
         forge.delete_branch(branch)
+
+
+class ForgePullRequests:
+    def __init__(self, forge: OpenPullRequest) -> None:
+        self._forge = forge
+
+    @staticmethod
+    def _request(request: ActionRequest) -> ActionRequest:
+        missing = PARAMETERS - set(request.parameters)
+        if missing:
+            raise ValueError(f"opening the pull request needs {', '.join(sorted(missing))}")
+        return replace(request, parameters={k: request.parameters[k] for k in PARAMETERS})
+
+    def check(self, request: ActionRequest) -> None:
+        self._forge.plan(self._request(request))
+
+    def open(self, request: ActionRequest) -> Mapping[str, Any]:
+        forged = self._request(request)
+        return self._forge.apply(forged, self._forge.plan(forged))
+
+    def is_open(self, request: ActionRequest, opened: Any) -> bool:
+        forged = self._request(request)
+        return self._forge.verify(forged, self._forge.plan(forged), opened)
+
+    def close(self, request: ActionRequest, opened: Any) -> None:
+        forged = self._request(request)
+        self._forge.rollback(forged, self._forge.plan(forged), opened)

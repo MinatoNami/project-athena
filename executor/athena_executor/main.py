@@ -12,7 +12,7 @@ from athena_executor.credentials import SealedCredentialStore, context_factory
 from athena_executor.actions.host import NodeHostActions
 from athena_executor.grants import GrantVerifier
 from athena_executor.nodes import NodeChannel
-from athena_executor.registry import default_registry
+from athena_executor.registry import ActionRegistry, default_registry
 from athena_executor.service import Executor, FinalizationLost
 
 log = structlog.get_logger(__name__)
@@ -48,16 +48,20 @@ def serve(executor: Executor, *, poll_interval: float, stop: threading.Event) ->
             )
 
 
-def main() -> int:
-    settings = ExecutorSettings()
-    verifier = GrantVerifier(settings.grant_public_key, max_lifetime=settings.grant_max_lifetime)
-    registry = default_registry(
+def build_registry(settings: ExecutorSettings) -> ActionRegistry:
+    return default_registry(
         host=NodeHostActions(),
         noop_health_window=settings.noop_health_window,
         noop_healthy=settings.noop_healthy,
         forge_hosts=settings.forge_hosts,
         forge_timeout=settings.forge_timeout_seconds,
     )
+
+
+def main() -> int:
+    settings = ExecutorSettings()
+    verifier = GrantVerifier(settings.grant_public_key, max_lifetime=settings.grant_max_lifetime)
+    registry = build_registry(settings)
 
     def handle(signum, _frame):
         log.info("executor.shutdown", signal=signum)

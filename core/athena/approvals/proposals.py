@@ -276,8 +276,7 @@ def propose_from_workspace(
         raise ProposalConflict("the finding no longer exists")
     if finding.advisory_revision != workspace.advisory_revision:
         raise ProposalConflict(STALE_REVISION)
-    if action == OPEN_PULL_REQUEST:
-        parameters = _pull_request_parameters(workspace)
+    parameters = {**parameters, **_pull_request_parameters(workspace)}
     created = create_change_record(
         session,
         action=action,

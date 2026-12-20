@@ -6,7 +6,7 @@ import uuid
 from sqlalchemy.exc import OperationalError
 
 from athena_executor.config import ExecutorSettings
-from athena_executor.main import serve
+from athena_executor.main import build_registry, serve
 from athena_executor.service import Outcome
 
 
@@ -70,3 +70,18 @@ def test_the_database_url_uses_the_executor_role_and_password_file(tmp_path, mon
     assert url.password == "s3cret"  # noqa: S105
     assert url.host == "db.internal"
     assert url.drivername == "postgresql+psycopg"
+
+
+def test_the_executor_wires_every_action_including_the_node_and_forge_paths():
+    names = build_registry(ExecutorSettings()).names()
+    assert {
+        "noop",
+        "forge.open_pull_request",
+        "package.pin",
+        "indicator.block",
+        "secret.validate",
+        "credential.revoke",
+        "secret.rotate",
+        "host.firewall_block",
+        "host.container_isolate",
+    } <= names

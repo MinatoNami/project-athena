@@ -11,7 +11,7 @@ from athena_executor.actions.delegated import (
     PackagePinAction,
     PullRequests,
 )
-from athena_executor.actions.forge import OpenPullRequest
+from athena_executor.actions.forge import ForgePullRequests, OpenPullRequest
 from athena_executor.actions.host import host_actions
 from athena_executor.actions.noop import NoopAction, fixed_health
 from athena_executor.actions.secrets import CredentialRevokeAction, SecretValidateAction
@@ -56,9 +56,10 @@ def default_registry(
     forge_hosts: str = "github.com=github",
     forge_timeout: float = 20.0,
 ) -> ActionRegistry:
+    forge = OpenPullRequest(forge_hosts=forge_hosts, timeout=forge_timeout)
     actions: list[Action] = [
         NoopAction(health_window=noop_health_window, health_check=fixed_health(noop_healthy)),
-        OpenPullRequest(forge_hosts=forge_hosts, timeout=forge_timeout),
+        forge,
         SecretValidateAction(transports),
         CredentialRevokeAction(REVOKE, transports),
         CredentialRevokeAction(ROTATE, transports),
@@ -66,6 +67,5 @@ def default_registry(
     ]
     if host is not None:
         actions.append(IndicatorBlockAction(host))
-    if pulls is not None:
-        actions.append(PackagePinAction(pulls))
+    actions.append(PackagePinAction(pulls if pulls is not None else ForgePullRequests(forge)))
     return ActionRegistry(actions)
