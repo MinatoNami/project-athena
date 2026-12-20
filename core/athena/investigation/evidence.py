@@ -36,6 +36,8 @@ MAX_COLUMNS = 32
 MAX_RESULTS_FOR_MODEL = 5
 MAX_RECORDED_CHARS = 200
 OUTSTANDING = ("queued", "dispatched")
+COMPROMISE_REQUESTER = "system:compromise"
+COMPROMISE_JOB = "compromise.assess"
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,7 @@ def evidence_scope(
             .where(
                 EvidenceRequestRecord.finding_id == uuid.UUID(str(finding_id)),
                 EvidenceRequestRecord.status != "denied",
+                EvidenceRequestRecord.requested_by != COMPROMISE_REQUESTER,
             )
         ).scalar_one()
     return evidence_allowance(node_for_asset(session, asset_id), already_filed=filed)
@@ -117,6 +120,7 @@ def _outstanding_ledger(session: Session, finding_id: uuid.UUID) -> CallLedger:
         .where(
             EvidenceRequestRecord.finding_id == finding_id,
             EvidenceRequestRecord.status.in_(OUTSTANDING),
+            EvidenceRequestRecord.requested_by != COMPROMISE_REQUESTER,
         )
     ).scalar_one()
     return CallLedger(evidence_requests=count)
@@ -371,11 +375,19 @@ def complete(
     )
     enqueue(
         session,
-        kind="investigate.finding",
+        kind=COMPROMISE_JOB,
         key=f"{row.finding_id}:evidence:{row.id}",
         payload={"finding_id": str(row.finding_id), "evidence_request_id": str(row.id)},
-        priority=5,
+        priority=4,
     )
+    if row.requested_by != COMPROMISE_REQUESTER:
+        enqueue(
+            session,
+            kind="investigate.finding",
+            key=f"{row.finding_id}:evidence:{row.id}",
+            payload={"finding_id": str(row.finding_id), "evidence_request_id": str(row.id)},
+            priority=5,
+        )
     log.info("evidence.request_completed", request=str(row.id), outcome=row.outcome)
     return evidence
 
