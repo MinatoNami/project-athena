@@ -67,7 +67,27 @@ STATE_STATUS = {
     "mitigated": STATUS_RESOLVED,
 }
 
+INCIDENT_STATUS_NEW = 1
+INCIDENT_STATUS_IN_PROGRESS = 2
+INCIDENT_STATUS_RESOLVED = 4
+INCIDENT_STATUS_CLOSED = 5
+INCIDENT_STATUS_NAMES = {
+    INCIDENT_STATUS_NEW: "New",
+    INCIDENT_STATUS_IN_PROGRESS: "In Progress",
+    3: "On Hold",
+    INCIDENT_STATUS_RESOLVED: "Resolved",
+    INCIDENT_STATUS_CLOSED: "Closed",
+}
+INCIDENT_STATUS = {
+    STATUS_NEW: INCIDENT_STATUS_NEW,
+    STATUS_IN_PROGRESS: INCIDENT_STATUS_IN_PROGRESS,
+    STATUS_SUPPRESSED: INCIDENT_STATUS_CLOSED,
+    STATUS_RESOLVED: INCIDENT_STATUS_RESOLVED,
+}
+
 COMPLIANCE_FAIL = 3
+DETECTION_SYSTEM_DEVELOPER_SECURITY = 11
+DETECTION_SYSTEM_ENDPOINT = 1
 
 BASE_FIELDS: dict[str, type | tuple[type, ...]] = {
     "activity_id": int,
@@ -84,7 +104,6 @@ BASE_FIELDS: dict[str, type | tuple[type, ...]] = {
     "status": str,
     "time": int,
     "metadata": dict,
-    "finding_info": dict,
 }
 METADATA_FIELDS: dict[str, type | tuple[type, ...]] = {"version": str, "product": dict}
 FINDING_INFO_FIELDS: dict[str, type | tuple[type, ...]] = {
@@ -94,12 +113,16 @@ FINDING_INFO_FIELDS: dict[str, type | tuple[type, ...]] = {
     "last_seen_time": int,
 }
 CLASS_FIELDS: dict[int, dict[str, type | tuple[type, ...]]] = {
-    VULNERABILITY_FINDING: {"vulnerabilities": list, "resources": list},
-    COMPLIANCE_FINDING: {"compliance": dict, "resources": list},
-    DETECTION_FINDING: {"evidences": list, "resources": list},
+    VULNERABILITY_FINDING: {"finding_info": dict, "vulnerabilities": list, "resources": list},
+    COMPLIANCE_FINDING: {"finding_info": dict, "compliance": dict, "resources": list},
+    DETECTION_FINDING: {"finding_info": dict, "evidences": list, "resources": list},
     INCIDENT_FINDING: {"finding_info_list": list},
-    DATA_SECURITY_FINDING: {"data_security": dict, "resources": list},
-    APPLICATION_SECURITY_POSTURE_FINDING: {"resources": list},
+    DATA_SECURITY_FINDING: {"finding_info": dict, "data_security": dict, "resources": list},
+    APPLICATION_SECURITY_POSTURE_FINDING: {
+        "finding_info": dict,
+        "compliance": dict,
+        "resources": list,
+    },
 }
 VULNERABILITY_FIELDS: dict[str, type | tuple[type, ...]] = {
     "title": str,
@@ -115,6 +138,17 @@ def _ms(moment: datetime | None) -> int:
 
 def _severity_id(name: str | None) -> int:
     return SEVERITY_IDS.get((name or "").lower(), 0)
+
+
+def cvss_version(vector: str | None) -> str | None:
+    if not vector:
+        return None
+    if vector.startswith("CVSS:"):
+        version = vector.split("/", 1)[0].removeprefix("CVSS:")
+        return version or None
+    if vector.startswith("AV:"):
+        return "2.0"
+    return None
 
 
 def _activity_id(status_id: int, state: str) -> int:
@@ -193,15 +227,13 @@ def vulnerability_event(
     if finding.fixed_version:
         package["fixed_in_version"] = finding.fixed_version
     cve: dict[str, Any] = {"uid": vulnerability.id}
-    if vulnerability.cvss_score is not None:
+    version = cvss_version(vulnerability.cvss_vector)
+    if vulnerability.cvss_score is not None and version is not None:
         cve["cvss"] = [
             {
-                "base_score": vulnerability.cvss_score,
-                **(
-                    {"vector_string": vulnerability.cvss_vector}
-                    if vulnerability.cvss_vector
-                    else {}
-                ),
+                "base_score": float(vulnerability.cvss_score),
+                "version": version,
+                "vector_string": vulnerability.cvss_vector,
             }
         ]
     if vulnerability.epss_score is not None:
@@ -223,7 +255,7 @@ def vulnerability_event(
         "is_exploit_available": bool(vulnerability.exploit_public or vulnerability.kev),
     }
     if vulnerability.cwe:
-        item["cwe"] = {"uid": vulnerability.cwe[0]}
+        cve["related_cwes"] = [{"uid": uid} for uid in vulnerability.cwe]
     event["vulnerabilities"] = [item]
     event["resources"] = [_asset_resource(asset)]
     event["unmapped"].update(
@@ -233,6 +265,7 @@ def vulnerability_event(
             "match_method": finding.match_method,
             "match_confidence": finding.match_confidence,
             "risk_score": finding.risk_score,
+            "cvss_score": vulnerability.cvss_score,
         }
     )
     return event
@@ -248,25 +281,34 @@ def generic_event(finding: Finding, asset: Asset | None, node: Node | None) -> d
     detail = finding.detail or {}
     resources = _resources(finding, asset, node)
     event["finding_info"]["uid"] = finding.fingerprint or str(finding.id)
-    if finding.class_uid == COMPLIANCE_FINDING:
+    code = detail.get("code") if isinstance(detail.get("code"), dict) else {}
+    rule = detail.get("rule") or code.get("rule_id") or finding.group_key
+    if finding.class_uid in (COMPLIANCE_FINDING, APPLICATION_SECURITY_POSTURE_FINDING):
         event["compliance"] = {
             "standards": list(detail.get("standards") or ["Athena"]),
-            "control": str(detail.get("control") or finding.group_key),
+            "control": str(detail.get("control") or rule),
             "status_id": COMPLIANCE_FAIL,
             "status": "Fail",
         }
     elif finding.class_uid == DATA_SECURITY_FINDING:
         event["data_security"] = {
-            "category": str(detail.get("category") or "Credential"),
-            "pattern_match": str(detail.get("rule") or finding.group_key),
+            "detection_pattern": str(rule),
+            "detection_system_id": (
+                DETECTION_SYSTEM_DEVELOPER_SECURITY if code else DETECTION_SYSTEM_ENDPOINT
+            ),
+            "detection_system": "Developer Security" if code else "Endpoint",
         }
     elif finding.class_uid == DETECTION_FINDING:
         event["evidences"] = [{"data": detail}]
-    elif finding.class_uid == INCIDENT_FINDING:
-        event["finding_info_list"] = [
-            {"uid": event["finding_info"]["uid"], "title": event["finding_info"]["title"]}
-        ]
-    event["resources"] = resources
+        event["is_alert"] = True
+    if finding.class_uid == INCIDENT_FINDING:
+        info = event.pop("finding_info")
+        event["finding_info_list"] = [info]
+        incident_status = INCIDENT_STATUS.get(event["status_id"], 99)
+        event["status_id"] = incident_status
+        event["status"] = INCIDENT_STATUS_NAMES.get(incident_status, "Other")
+    else:
+        event["resources"] = resources
     event["unmapped"]["detail"] = detail
     return event
 
@@ -291,8 +333,17 @@ def validate(event: dict[str, Any]) -> list[str]:
     if class_uid not in CLASS_FIELDS:
         return [f"event.class_uid {class_uid} is not a finding class"]
     errors += _check("event.metadata", event["metadata"], METADATA_FIELDS)
-    errors += _check("event.finding_info", event["finding_info"], FINDING_INFO_FIELDS)
     errors += _check("event", event, CLASS_FIELDS[class_uid])
+    for index, info in enumerate(
+        [event.get("finding_info")]
+        if class_uid != INCIDENT_FINDING
+        else list(event.get("finding_info_list") or [])
+    ):
+        where = "event.finding_info" if class_uid != INCIDENT_FINDING else (
+            f"event.finding_info_list[{index}]"
+        )
+        if info is not None:
+            errors += _check(where, info, FINDING_INFO_FIELDS)
     if event["category_uid"] != FINDINGS_CATEGORY_UID:
         errors.append("event.category_uid is not Findings")
     if event["type_uid"] != class_uid * 100 + event["activity_id"]:
