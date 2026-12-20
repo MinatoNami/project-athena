@@ -43,6 +43,18 @@ def csaf_schedule() -> list[tuple[str, int, str, dict]]:
     ]
 
 
+def indicator_schedule() -> list[tuple[str, int, str, dict]]:
+    from athena.config import get_settings
+
+    settings = get_settings()
+    out: list[tuple[str, int, str, dict]] = []
+    if settings.misp_url and settings.misp_api_key:
+        out.append(("intel-misp", HOUR, "intel.poll.misp", {}))
+    if settings.opencti_url and settings.opencti_token:
+        out.append(("intel-opencti", HOUR, "intel.poll.opencti", {}))
+    return out
+
+
 NODE_SWEEP_INTERVAL = 60
 NONCE_SWEEP_INTERVAL = 300
 CORRELATION_SWEEP_INTERVAL = 300
@@ -281,7 +293,9 @@ def run() -> None:
                 _sweep_images(session, last_run, now)
                 _sweep_triage(session, last_run, now)
                 _sweep_compromise_assessments(session, last_run, now)
-                for name, interval, kind, payload in (*SCHEDULE, *csaf_schedule()):
+                for name, interval, kind, payload in (
+                    *SCHEDULE, *csaf_schedule(), *indicator_schedule()
+                ):
                     if now - last_run.get(name, 0) < interval:
                         continue
                     last_run[name] = now

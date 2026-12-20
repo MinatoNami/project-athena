@@ -126,6 +126,22 @@ class Settings(BaseSettings):
     def csaf_provider_list(self) -> list[str]:
         return [p.strip() for p in self.csaf_providers.split(",") if p.strip()]
 
+    misp_url: str = ""
+    misp_api_key_file: str | None = None
+    misp_api_key: str | None = None
+    misp_attributes_per_poll: int = Field(default=20000, ge=1)
+    opencti_url: str = ""
+    opencti_token_file: str | None = None
+    opencti_token: str | None = None
+    opencti_indicators_per_poll: int = Field(default=20000, ge=1)
+    stix_import_dir: str = ""
+
+    @model_validator(mode="after")
+    def _resolve_indicator_secrets(self) -> Settings:
+        self.misp_api_key = self.misp_api_key or _read_secret_file(self.misp_api_key_file)
+        self.opencti_token = self.opencti_token or _read_secret_file(self.opencti_token_file)
+        return self
+
     notify_max_per_window: int = 10
     notify_window_minutes: int = 60
     notify_quiet_hours: str = ""

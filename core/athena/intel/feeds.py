@@ -266,3 +266,163 @@ def csaf_document_index(
 
 def fetch_csaf_document(client: httpx.Client, url: str) -> dict[str, Any]:
     return _csaf_json(client, url)
+
+
+MISP_MIN_VERSION = (2, 5, 52)
+INDICATOR_MAX_RESPONSE_BYTES = 64 << 20
+
+
+def _instance_url(base_url: str, path: str) -> str:
+    parts = base_url.strip()
+    if not parts.lower().startswith("https://"):
+        raise FeedError("refusing a non-https indicator source URL")
+    return parts.rstrip("/") + path
+
+
+def _indicator_json(response: httpx.Response, label: str) -> Any:
+    if response.status_code in (401, 403):
+        raise FeedError(f"{label}: HTTP {response.status_code}, check the API key")
+    if response.status_code != 200:
+        raise FeedError(f"{label}: HTTP {response.status_code}")
+    if len(response.content) > INDICATOR_MAX_RESPONSE_BYTES:
+        raise FeedError(f"{label}: larger than {INDICATOR_MAX_RESPONSE_BYTES} bytes")
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise FeedError(f"{label}: not JSON") from exc
+
+
+def _misp_headers(api_key: str) -> dict[str, str]:
+    return {
+        "Authorization": api_key,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+
+def misp_version_tuple(version: str) -> tuple[int, ...]:
+    numbers = re.findall(r"\d+", version or "")
+    return tuple(int(n) for n in numbers[:3])
+
+
+def misp_version(client: httpx.Client, base_url: str, api_key: str) -> str:
+    try:
+        response = client.get(
+            _instance_url(base_url, "/servers/getVersion"), headers=_misp_headers(api_key)
+        )
+    except httpx.HTTPError as exc:
+        raise FeedError(f"MISP version: {exc}") from exc
+    body = _indicator_json(response, "MISP version")
+    version = str((body or {}).get("version") or "") if isinstance(body, dict) else ""
+    if not version:
+        raise FeedError("MISP version: no version in the response")
+    if misp_version_tuple(version) < MISP_MIN_VERSION:
+        minimum = ".".join(str(n) for n in MISP_MIN_VERSION)
+        raise FeedError(f"MISP {version} is older than the supported {minimum}")
+    return version
+
+
+def fetch_misp_attributes(
+    client: httpx.Client,
+    base_url: str,
+    api_key: str,
+    *,
+    since: int,
+    page: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    query = {
+        "returnFormat": "json",
+        "timestamp": since,
+        "deleted": [0, 1],
+        "includeWarninglistHits": True,
+        "includeEventTags": True,
+        "page": page,
+        "limit": limit,
+    }
+    try:
+        response = client.post(
+            _instance_url(base_url, "/attributes/restSearch"),
+            headers=_misp_headers(api_key),
+            json=query,
+        )
+    except httpx.HTTPError as exc:
+        raise FeedError(f"MISP restSearch: {exc}") from exc
+    body = _indicator_json(response, "MISP restSearch")
+    attributes = (
+        ((body or {}).get("response") or {}).get("Attribute") if isinstance(body, dict) else None
+    )
+    if attributes is None:
+        raise FeedError("MISP restSearch: no Attribute list in the response")
+    return [a for a in attributes if isinstance(a, dict)]
+
+
+OPENCTI_INDICATORS_QUERY = """
+query AthenaIndicators($first: Int!, $after: ID, $filters: FilterGroup) {
+  indicators(first: $first, after: $after, orderBy: updated_at, orderMode: asc,
+             filters: $filters) {
+    edges {
+      node {
+        id
+        standard_id
+        pattern_type
+        pattern
+        valid_from
+        valid_until
+        confidence
+        revoked
+        updated_at
+        objectLabel { value }
+      }
+    }
+    pageInfo { endCursor hasNextPage }
+  }
+}
+"""
+
+
+def fetch_opencti_indicators(
+    client: httpx.Client,
+    base_url: str,
+    token: str,
+    *,
+    since: str | None,
+    after: str | None,
+    first: int,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    filters = None
+    if since:
+        filters = {
+            "mode": "and",
+            "filters": [{"key": "updated_at", "values": [since], "operator": "gte"}],
+            "filterGroups": [],
+        }
+    payload = {
+        "query": OPENCTI_INDICATORS_QUERY,
+        "variables": {"first": first, "after": after, "filters": filters},
+    }
+    try:
+        response = client.post(
+            _instance_url(base_url, "/graphql"),
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            json=payload,
+        )
+    except httpx.HTTPError as exc:
+        raise FeedError(f"OpenCTI: {exc}") from exc
+    body = _indicator_json(response, "OpenCTI")
+    if not isinstance(body, dict):
+        raise FeedError("OpenCTI: not a JSON object")
+    if body.get("errors"):
+        first_error = body["errors"][0]
+        message = first_error.get("message") if isinstance(first_error, dict) else first_error
+        raise FeedError(f"OpenCTI: {str(message)[:200]}")
+    connection = ((body.get("data") or {}).get("indicators")) or {}
+    if not isinstance(connection, dict) or "edges" not in connection:
+        raise FeedError("OpenCTI: no indicators in the response")
+    nodes = [
+        edge["node"]
+        for edge in connection.get("edges") or []
+        if isinstance(edge, dict) and isinstance(edge.get("node"), dict)
+    ]
+    info = connection.get("pageInfo") or {}
+    return nodes, info.get("endCursor"), bool(info.get("hasNextPage"))
