@@ -34,6 +34,10 @@ defineProps<{ name: string }>()
       <rect x="5" y="10.5" width="14" height="9.5" rx="1.8" />
       <path d="M8.2 10.5V7.8a3.8 3.8 0 017.6 0v2.7" />
     </template>
+    <template v-else-if="name === 'ai'">
+      <rect x="6" y="6" width="12" height="12" rx="2" /><path d="M10 10h4v4h-4z" />
+      <path d="M9.5 3.5V6M14.5 3.5V6M9.5 18v2.5M14.5 18v2.5M3.5 9.5H6M3.5 14.5H6M18 9.5h2.5M18 14.5h2.5" />
+    </template>
     <template v-else-if="name === 'intel'">
       <path d="M4 18.5a8.5 8.5 0 0116 0" /><path d="M7.5 18.5a4.5 4.5 0 019 0" />
       <circle cx="12" cy="18.5" r="1" />

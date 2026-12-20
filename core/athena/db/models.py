@@ -414,6 +414,31 @@ class HostAuthEvent(Base):
     observed_at: Mapped[datetime] = _observed_at()
 
 
+class AiAsset(Base):
+    __tablename__ = "ai_asset"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    source: Mapped[str] = mapped_column(String(16), primary_key=True)
+    config_path: Mapped[str] = mapped_column(Text, primary_key=True)
+    asset_type: Mapped[str] = mapped_column(String(24), primary_key=True)
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    client: Mapped[str] = mapped_column(String(32), nullable=False)
+    transport: Mapped[str | None] = mapped_column(String(16))
+    command: Mapped[str | None] = mapped_column(Text)
+    args: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    url: Mapped[str | None] = mapped_column(Text)
+    package: Mapped[str | None] = mapped_column(Text)
+    package_ecosystem: Mapped[str | None] = mapped_column(String(16))
+    package_version: Mapped[str | None] = mapped_column(Text)
+    package_pinned: Mapped[bool | None] = mapped_column(Boolean)
+    env_keys: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    config_sha256: Mapped[str | None] = mapped_column(Text)
+    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    first_seen: Mapped[datetime] = _observed_at()
+    observed_at: Mapped[datetime] = _observed_at()
+
+
 class Vulnerability(Base):
     __tablename__ = "vulnerability"
 

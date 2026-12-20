@@ -5,6 +5,7 @@ from typing import Any
 
 import structlog
 
+from athena.aiassets import scan as ai_assets
 from athena.audit import record
 from athena.codefindings import record_code_scan
 from athena.config import get_settings
@@ -196,6 +197,16 @@ def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -
                  **counts)
     _scan_startup_hooks(asset_id, checkout, commit=commit)
     content_scans.scan_yara(asset_id, checkout, stats={"commit": commit[:12]})
+    _scan_ai_assets(asset_id, checkout, commit=commit)
+
+
+def _scan_ai_assets(asset_id: str, checkout: str, *, commit: str) -> None:
+    try:
+        ai_assets.scan_checkout(
+            asset_id, pathlib.Path(get_settings().work_dir) / checkout, commit=commit
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("repository.ai_assets_failed", asset=asset_id, error=type(exc).__name__)
 
 
 def _scan_startup_hooks(asset_id: str, checkout: str, *, commit: str) -> None:

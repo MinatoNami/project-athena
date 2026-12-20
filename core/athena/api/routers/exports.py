@@ -46,7 +46,7 @@ def asset_sbom(
         actor=principal.actor,
         action="SBOM_EXPORTED",
         subject=f"asset:{asset.id}",
-        detail={"components": len(document["components"]), "format": "cyclonedx-1.6"},
+        detail={"components": len(document["components"]), "format": "cyclonedx-1.7"},
     )
     safe = "".join(
         c if (c.isascii() and c.isalnum()) or c in "-_." else "-" for c in asset.display_name

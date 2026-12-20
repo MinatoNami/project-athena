@@ -205,6 +205,7 @@ READ_ROUTES = [
     "/api/v1/notifications",
     "/api/v1/metrics",
     "/api/v1/code-findings",
+    "/api/v1/ai-assets",
     "/api/v1/export/openvex",
     "/api/v1/control",
 ]

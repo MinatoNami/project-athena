@@ -23,6 +23,7 @@ const items = computed(() => [
   { to: '/assets', label: 'Assets', glyph: 'assets', count: nav.value?.coverage?.assets_total },
   { to: '/nodes', label: 'Nodes', glyph: 'nodes' },
   { to: '/code', label: 'Secrets & config', glyph: 'code' },
+  { to: '/ai', label: 'AI assets', glyph: 'ai' },
   { to: '/intel', label: 'Intelligence', glyph: 'intel' },
   { to: '/metrics', label: 'Metrics', glyph: 'metrics' },
   { to: '/activity', label: 'Activity', glyph: 'activity' },
