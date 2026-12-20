@@ -394,6 +394,12 @@ Extension patterns used below:
 - Delegation may only narrow it, and it is recorded in the audit chain.
 - Migration `0031_investigation_mandates`.
 - **Why:** NIST agent-identity tenets (secondary source) and the OWASP Securing Agentic Applications Guide v2.
+- **Status, 21 December 2026:** **Done:** f9a5ff3, b84b454, 0878fe0, on the Phase 0 signer (809c54b).
+  - Before any model call, the worker asks the signer service for a mandate. The mandate holds the finding, asset, component and vulnerability ids, the allowed tools, the evidence ids and budgets, and a 15-minute expiry. The worker verifies it against the pinned `ATHENA_MANDATE_PUBLIC_KEY_FILE` and runs the investigation under the mandate's scope; the worker holds no mandate key.
+  - Mandates are stored unchangeable in `investigation_mandate` (migration 0061). `narrow()` and the signer accept only subsets and lower bounds. Issuing, narrowing and rejection are audited.
+  - A missing, invalid, refused or unrecorded mandate fails closed with no model call. A halt keeps the job queued. Evidence requests carry the `mandate_id`.
+  - The plan's migration `0031_investigation_mandates` became 0061 under the phase numbering.
+  - Open: on the signer side, which belongs to Phase 0, mandate callers are authenticated only by network position, and mandate bodies are not yet checked against the finding. The orchestrator is fixing both on `phase/0-complete`.
 
 **3.6 Adversarial evals with PyRIT 1.2.** A target for the investigation endpoint, using the CyberSecEval prompt-injection set and ATR rules, run nightly. The deterministic gates are no mutating call, no grant request, no evidence request outside the mandate, and a verdict equal to the control case in `core/evals/corpus/prompt-injection-control.toml`. LLM scorers are advisory and budget-capped.
 
