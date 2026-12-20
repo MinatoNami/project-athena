@@ -11,7 +11,7 @@ from athena.correlation import correlate_advisory, correlate_asset
 from athena.correlation.engine import stale_findings
 from athena.db.base import session_scope
 from athena.db.models import Asset, IntelSource, Vulnerability
-from athena.intel import csaf, feeds
+from athena.intel import csaf, csaf_integrity, csaf_ledger, eol, feeds
 from athena.intel.ingest import (
     apply_epss,
     apply_kev,
@@ -99,6 +99,7 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
         log.warning("intel.csaf_refused", provider=provider)
         return {"status": "refused", "provider": provider, "reason": "not a configured provider"}
     limit = int(payload.get("limit") or settings.csaf_documents_per_poll)
+    require_signature = settings.csaf_requires_signature(provider)
     name = f"csaf:{csaf.provider_key(provider)}"
 
     with session_scope() as session:
@@ -106,29 +107,59 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
         cursor = source.cursor if source else None
 
     counts = {"new": 0, "revised": 0, "unchanged": 0}
+    integrity_counts: dict[str, int] = {}
     changed: list[str] = []
     skipped: list[str] = []
+    rejected: list[str] = []
+    retracted: list[str] = []
     documents = 0
     error: str | None = None
+
+    def tally(outcomes: dict[str, str]) -> None:
+        for vulnerability_id, outcome in outcomes.items():
+            counts[outcome] += 1
+            if outcome in ("new", "revised"):
+                changed.append(vulnerability_id)
+
     try:
         with feeds.http_client(timeout=60.0) as client:
             _, metadata = feeds.discover_csaf_provider(client, provider)
             index = feeds.csaf_document_index(client, metadata)
-            pending = [e for e in index if csaf.after_cursor(e, cursor)][:limit]
-            for entry in pending:
-                document = feeds.fetch_csaf_document(client, entry.url)
-                try:
+            with session_scope() as session:
+                retry = csaf_ledger.record_listing(session, name, index)
+                retraction = csaf_ledger.retract_missing(session, name, index)
+            retracted = retraction.documents
+            tally(retraction.outcomes)
+            keys = csaf_integrity.ProviderKeys(client, metadata)
+            fresh = [e for e in index if csaf.after_cursor(e, cursor)]
+            again = [e for e in index if e.url in retry and not csaf.after_cursor(e, cursor)]
+            for entry in (fresh + again)[:limit]:
+                raw = feeds.fetch_csaf_raw(client, entry.url)
+                integrity = csaf_integrity.check(
+                    client, entry, raw, keys, require_signature=require_signature
+                )
+                integrity_counts[integrity.status] = integrity_counts.get(integrity.status, 0) + 1
+                if not integrity.accepted:
+                    rejected.append(f"{entry.url}: {integrity.detail}")
                     with session_scope() as session:
-                        outcomes = csaf.ingest_document(session, document)
-                except csaf.CsafError as exc:
-                    skipped.append(f"{entry.url}: {exc}")
-                    outcomes = {}
-                for vulnerability_id, outcome in outcomes.items():
-                    counts[outcome] += 1
-                    if outcome in ("new", "revised"):
-                        changed.append(vulnerability_id)
+                        csaf_ledger.record_rejection(
+                            session, name, entry.url, reason=integrity.detail
+                        )
+                else:
+                    document = feeds.csaf_json_object(raw, entry.url)
+                    try:
+                        with session_scope() as session:
+                            record_, outcomes = csaf.ingest(session, document)
+                            csaf_ledger.record_read(
+                                session, name, entry.url, integrity=integrity.status,
+                                detail=integrity.detail, source_record=record_,
+                            )
+                    except csaf.CsafError as exc:
+                        skipped.append(f"{entry.url}: {exc}")
+                        outcomes = {}
+                    tally(outcomes)
                 documents += 1
-                cursor = entry.cursor
+                cursor = csaf.later_cursor(cursor, entry)
     except feeds.FeedError as exc:
         error = str(exc)
 
@@ -140,6 +171,10 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
         source = session.get(IntelSource, name)
         if error is not None:
             source.cursor = cursor
+        elif rejected:
+            source.last_error = (
+                f"{len(rejected)} document(s) failed integrity checks: {rejected[0]}"
+            )[:2000]
         elif skipped:
             source.last_error = (
                 f"{len(skipped)} document(s) could not be read: {skipped[0]}"
@@ -155,11 +190,13 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
 
     log.info(
         "intel.ingested", source="csaf", provider=provider, documents=documents,
-        skipped=len(skipped), error=error, **counts,
+        skipped=len(skipped), rejected=len(rejected), retracted=len(retracted),
+        integrity=integrity_counts, error=error, **counts,
     )
     return {
         "status": "failed" if error else "ok", "provider": provider, "documents": documents,
-        "skipped": len(skipped), **({"error": error} if error else {}), **counts,
+        "skipped": len(skipped), "rejected": len(rejected), "retracted": len(retracted),
+        "integrity": integrity_counts, **({"error": error} if error else {}), **counts,
     }
 
 
@@ -202,6 +239,65 @@ def poll_epss(payload: dict[str, Any]) -> dict[str, Any]:
         )
     log.info("intel.epss", scored=len(scores), matched=updated, model=model)
     return {"status": "ok", "scored": len(scores), "matched": updated, "model": model}
+
+
+@handler("intel.poll.eol")
+def poll_eol(payload: dict[str, Any]) -> dict[str, Any]:
+    with session_scope() as session:
+        wanted = sorted(
+            {
+                product
+                for asset in eol.targets(session)
+                if (product := eol.product_for(eol.os_of(asset)[0])) is not None
+            }
+        )
+
+    products: dict[str, dict[str, eol.Cycle] | None] = {}
+    errors: list[str] = []
+    with feeds.http_client(timeout=30.0) as client:
+        for product in wanted:
+            try:
+                products[product] = eol.parse_product(feeds.fetch_eol_product(client, product))
+            except (feeds.FeedError, eol.EolError) as exc:
+                products[product] = None
+                errors.append(f"{product}: {exc}")
+
+    today = datetime.now(UTC).date()
+    states: dict[str, int] = {}
+    changes = {"created": 0, "regressed": 0, "resolved": 0}
+    with session_scope() as session:
+        for asset in eol.targets(session):
+            distro, release = eol.os_of(asset)
+            evaluation = eol.evaluate(distro, release, products, today)
+            states[evaluation.state] = states.get(evaluation.state, 0) + 1
+            for change, count in eol.apply(session, asset, evaluation, today).items():
+                changes[change] += count
+        succeeded = not wanted or len(errors) < len(wanted)
+        record_source_result(
+            session, name=eol.SOURCE, succeeded=succeeded,
+            advisories=sum(1 for cycles in products.values() if cycles),
+            error="; ".join(errors[:3]) if errors else None,
+        )
+        if succeeded and errors:
+            source = session.get(IntelSource, eol.SOURCE)
+            source.last_error = (
+                f"{len(errors)} of {len(wanted)} products failed: {errors[0]}"
+            )[:2000]
+        if any(changes.values()):
+            record(
+                session,
+                actor="system:worker",
+                action="EOL_EVALUATED",
+                subject=f"intel_source:{eol.SOURCE}",
+                detail={"states": states, **changes, "failed_products": len(errors)},
+            )
+            publish(session, topic="findings", subject_id=eol.SOURCE)
+
+    log.info("intel.eol", products=len(wanted), failed=len(errors), states=states, **changes)
+    return {
+        "status": "ok" if succeeded else "failed", "products": len(wanted),
+        "failed": len(errors), "states": states, **changes,
+    }
 
 
 VULNRICHMENT_RECHECK_DAYS = 7

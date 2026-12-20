@@ -26,6 +26,7 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("intel-kev", HOUR, "intel.poll.kev", {}),
     ("intel-epss", DAY, "intel.poll.epss", {}),
     ("intel-vulnrichment", HOUR, "intel.enrich.vulnrichment", {}),
+    ("intel-eol", DAY, "intel.poll.eol", {}),
     ("correlate-stale", HOUR, "correlate.stale", {}),
     ("suppression-review", HOUR, "suppression.review", {}),
     ("notify-dispatch", 5 * 60, "notify.dispatch", {}),

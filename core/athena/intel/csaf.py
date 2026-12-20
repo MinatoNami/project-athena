@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -78,10 +81,17 @@ class CsafError(ValueError):
     pass
 
 
+HASH_ALGORITHMS = {"sha256": 64, "sha512": 128}
+FINGERPRINT = re.compile(r"^[0-9A-F]{40,}$")
+FILENAME_SEPARATORS = re.compile(r"[^+\-a-z0-9]+")
+
+
 @dataclass(frozen=True)
 class IndexEntry:
     updated: datetime
     url: str
+    hashes: tuple[str, ...] = field(default=(), compare=False)
+    signature: str | None = field(default=None, compare=False)
 
     @property
     def cursor(self) -> str:
@@ -192,8 +202,84 @@ def rolie_entries(feed: dict[str, Any], feed_url: str) -> list[IndexEntry]:
             continue
         url = urljoin(feed_url, href)
         if same_host(url, feed_url):
-            entries.append(IndexEntry(updated=updated, url=url))
+            entries.append(
+                IndexEntry(
+                    updated=updated,
+                    url=url,
+                    hashes=tuple(_links(entry, "hash", feed_url)),
+                    signature=next(iter(_links(entry, "signature", feed_url)), None),
+                )
+            )
     return entries
+
+
+def _links(entry: dict[str, Any], rel: str, feed_url: str) -> list[str]:
+    found = []
+    for link in entry.get("link") or []:
+        if not isinstance(link, dict) or link.get("rel") != rel:
+            continue
+        href = link.get("href")
+        if isinstance(href, str):
+            url = urljoin(feed_url, href)
+            if same_host(url, feed_url):
+                found.append(url)
+    return found
+
+
+def hash_urls(entry: IndexEntry) -> list[tuple[str, str]]:
+    urls = entry.hashes or tuple(f"{entry.url}.{algorithm}" for algorithm in HASH_ALGORITHMS)
+    found = []
+    for url in urls:
+        algorithm = urlsplit(url).path.rpartition(".")[2].lower()
+        if algorithm in HASH_ALGORITHMS:
+            found.append((algorithm, url))
+    return found
+
+
+def signature_url(entry: IndexEntry) -> str:
+    return entry.signature or f"{entry.url}.asc"
+
+
+def published_digest(body: bytes, algorithm: str) -> str | None:
+    words = body.decode("ascii", errors="replace").split()
+    if not words:
+        return None
+    value = words[0].lower()
+    if len(value) != HASH_ALGORITHMS[algorithm] or any(c not in "0123456789abcdef" for c in value):
+        return None
+    return value
+
+
+def digest_matches(document: bytes, algorithm: str, published: str) -> bool:
+    actual = hashlib.new(algorithm, document).hexdigest()
+    return hmac.compare_digest(actual, published)
+
+
+def normalise_fingerprint(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(value.split()).upper()
+    return cleaned if FINGERPRINT.match(cleaned) else None
+
+
+def pinned_keys(metadata: dict[str, Any]) -> list[tuple[str, str]]:
+    keys = []
+    for key in metadata.get("public_openpgp_keys") or []:
+        if not isinstance(key, dict):
+            continue
+        url, fingerprint = key.get("url"), normalise_fingerprint(key.get("fingerprint"))
+        if isinstance(url, str) and is_https(url) and fingerprint:
+            keys.append((url, fingerprint))
+    return keys
+
+
+def filename_stem(tracking_id: str) -> str:
+    return FILENAME_SEPARATORS.sub("_", tracking_id.strip().lower())
+
+
+def url_stem(url: str) -> str:
+    name = urlsplit(url).path.rpartition("/")[2]
+    return name[: -len(".json")] if name.endswith(".json") else name
 
 
 def changes_entries(body: str, directory_url: str) -> list[IndexEntry]:
@@ -219,6 +305,21 @@ def merge_index(entries: list[IndexEntry]) -> list[IndexEntry]:
         if known is None or entry.updated > known.updated:
             latest[entry.url] = entry
     return sorted(latest.values(), key=lambda e: (e.updated, e.url))
+
+
+def _cursor_key(cursor: str | None) -> tuple[datetime, str] | None:
+    if not cursor:
+        return None
+    stamp, _, url = cursor.partition("|")
+    since = parse_time(stamp)
+    return None if since is None else (since, url)
+
+
+def later_cursor(cursor: str | None, entry: IndexEntry) -> str:
+    current = _cursor_key(cursor)
+    if current is None or (entry.updated, entry.url) > current:
+        return entry.cursor
+    return cursor or entry.cursor
 
 
 def after_cursor(entry: IndexEntry, cursor: str | None) -> bool:
@@ -639,7 +740,7 @@ def _retraction(vulnerability_id: str, parsed: ParsedDocument) -> NormalisedAdvi
     )
 
 
-def ingest_document(session: Session, document: dict[str, Any]) -> dict[str, str]:
+def ingest(session: Session, document: dict[str, Any]) -> tuple[str, dict[str, str]]:
     parsed = parse(document)
     previous = recorded_vulnerabilities(session, parsed.source_record)
     outcomes: dict[str, str] = {}
@@ -647,4 +748,16 @@ def ingest_document(session: Session, document: dict[str, Any]) -> dict[str, str
         outcomes[advisory.id] = upsert_advisory(session, advisory)
     for vulnerability_id in sorted(previous - set(outcomes)):
         outcomes[vulnerability_id] = upsert_advisory(session, _retraction(vulnerability_id, parsed))
-    return outcomes
+    return parsed.source_record, outcomes
+
+
+def ingest_document(session: Session, document: dict[str, Any]) -> dict[str, str]:
+    return ingest(session, document)[1]
+
+
+def retract_record(session: Session, source_record: str, *, at: datetime) -> dict[str, str]:
+    retraction = ParsedDocument(source_record=source_record, modified_at=at, withdrawn_at=at)
+    return {
+        vulnerability_id: upsert_advisory(session, _retraction(vulnerability_id, retraction))
+        for vulnerability_id in sorted(recorded_vulnerabilities(session, source_record))
+    }
