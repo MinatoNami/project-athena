@@ -20,7 +20,7 @@ ADR 0020 left two pieces of item 1.2 open: dedupe against open pull requests was
 
 ### Grant parameters
 
-`forge.open_pull_request` now takes exactly `branch`, `base` (or null for the default branch), `base_commit`, `diff`, `diff_sha256`, `title`, `body`, `egress` and `credentials`. Core builds them in `propose_from_workspace`: the title and body are deterministic functions of the upgrade and finding, `egress` is the forge API host, and `credentials` is `forge.<host>`. A workspace without a base commit, or on a host that is not a configured GitHub forge, is refused.
+`forge.open_pull_request` now takes exactly `branch`, `base` (or null for the default branch), `base_commit`, `diff`, `diff_sha256`, `title`, `body`, `egress` and `credentials`. Core builds them in `propose_from_workspace`: the title and body are deterministic functions of the upgrade and finding, `egress` is the forge API host (`api.github.com` for github.com, the host itself for GitHub Enterprise and GitLab), and `credentials` is `forge.<host>`. A workspace without a base commit, or on a host that is not a configured forge, is refused.
 
 The dry-run digest stays ADR 0020's `{action, target, branch, diff_sha256}`. Both planners check that `diff_sha256` is the SHA-256 of `diff`, so the digest binds the diff bytes. Base, base commit, title, body, egress and credentials are bound by the grant signature and by the executor's comparison of the signed parameters with the change record (0012). A core test runs the executor's planner and core's planner on the same parameters and requires equal plans and digests.
 
@@ -31,10 +31,10 @@ The dry-run digest stays ADR 0020's `{action, target, branch, diff_sha256}`. Bot
 - A branch is ours only when its head commit has that tree, that single parent and that message. Because the tree id is content-addressed, a retry or recovery recomputes it and reuses a branch and pull request it already created, and refuses (`BranchTaken`) a branch or open pull request that holds anything else.
 - Verify requires our branch and an open pull request whose head is our commit and whose base is the planned base. Rollback closes open pull requests whose head is our commit and deletes the branch, only if the branch is ours; both tolerate being run again. The action is reversible.
 - The token is `forge.<host>` from the sealed store, read through `ApplyContext` during apply, verify and rollback only (0014). All calls tunnel through the executor-egress proxy with the grant id as the proxy user; the action's own client also refuses any host outside the grant's `egress` list, and the plan refuses a grant whose forge API host is not in that list or that names another credential.
-- Only GitHub is written to. GitLab targets are read for dedupe, but the executor refuses to plan a GitLab pull request.
+- On a GitLab host (`ATHENA_FORGE_HOSTS` says `gitlab`; nested groups allowed) the same plan, digest, egress and credential rules apply. Each file is read at `base_commit` through the files API and must have the diff's old blob id; one `POST /repository/commits` with `start_sha = base_commit` creates the branch and a commit holding `create`, `update` and `delete` actions with the patched contents. GitLab exposes no tree id, so a branch is ours when its head has `base_commit` as its only parent, carries the `Athena-Plan` message, changes exactly the diffed paths (compare API) and holds each file at the diff's new blob id. The merge request is opened from that branch into the base. Verify requires an open merge request whose head is our commit and whose target is the base; rollback closes it and deletes the branch, only when the branch is ours. The token is sent as `PRIVATE-TOKEN`.
 
 ## Consequences
 
-- An operator seals a read-only token for the worker in `deploy/secrets/forge_read_token` and a write token as the executor credential `forge.github.com` (contents and pull requests write).
+- An operator seals a read-only token for the worker in `deploy/secrets/forge_read_token` and a write token as the executor credential `forge.<host>` (GitHub: contents and pull requests write; GitLab: `api` scope with Developer access).
 - Grants for pull requests carry the whole diff (at most 1 MB), so the change record, grant and signature include it.
-- Opening merge requests on GitLab, and OSV-Scanner fix guidance in the workspace, are still open.
+- OSV-Scanner fix guidance in the workspace is still open.
