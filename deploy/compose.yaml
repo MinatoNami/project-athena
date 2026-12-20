@@ -65,6 +65,7 @@ services:
       - scheduler_db_password
       - signer_db_password
       - executor_db_password
+      - egress_proxy_db_password
 
   api:
     <<: *core
@@ -139,6 +140,11 @@ services:
   egress-proxy:
     <<: *core
     command: ["egress-proxy"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena_egress_proxy
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/egress_proxy_db_password
+    secrets: [egress_proxy_db_password]
     networks: [private, sandbox, egress, nodechannel]
     healthcheck:
       test: ["CMD", "python", "-c",
@@ -244,6 +250,7 @@ secrets:
   scheduler_db_password: { file: ./secrets/scheduler_db_password }
   signer_db_password:    { file: ./secrets/signer_db_password }
   executor_db_password:  { file: ./secrets/executor_db_password }
+  egress_proxy_db_password: { file: ./secrets/egress_proxy_db_password }
   master_key:            { file: ./secrets/master_key }
   session_secret:        { file: ./secrets/session_secret }
   grant_public_key:      { file: ./secrets/grant_public_key }

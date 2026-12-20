@@ -11,6 +11,7 @@ from sqlalchemy.exc import ProgrammingError
 
 from athena.db.roles import (
     API,
+    EGRESS_PROXY,
     EXECUTOR,
     SCHEDULER,
     SERVICE_ROLES,
@@ -25,6 +26,7 @@ from athena.db.roles import (
 
 INSUFFICIENT_PRIVILEGE = "42501"
 UNGRANTED_TABLES = {"secret"}
+AUDIT_WRITERS = {API, WORKER, SCHEDULER, SIGNER, EXECUTOR}
 
 
 def _dsn_for(dsn: str, user: str, password: str) -> str:
@@ -132,7 +134,7 @@ def test_audit_privileges_are_select_and_insert_for_every_role(engine):
     granted: dict[str, set[str]] = {}
     for grantee, privilege in rows:
         granted.setdefault(grantee, set()).add(privilege)
-    assert granted == {role: {"SELECT", "INSERT"} for role in SERVICE_ROLES.values()}
+    assert granted == {role: {"SELECT", "INSERT"} for role in AUDIT_WRITERS}
 
 
 @pytest.mark.parametrize(
@@ -382,3 +384,74 @@ def test_provisioning_skips_services_without_a_password_file(engine, tmp_path):
         transaction.rollback()
     assert outcome["enabled"] == []
     assert outcome["skipped"] == sorted(SERVICE_ROLES.values())
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT 1 FROM secret LIMIT 1",
+        "SELECT 1 FROM finding LIMIT 1",
+        "UPDATE finding SET state = state",
+        "INSERT INTO finding (asset_id, component_id, vulnerability_id) "
+        "SELECT gen_random_uuid(), gen_random_uuid(), 'X'",
+        "SELECT 1 FROM notification_channel LIMIT 1",
+        "SELECT 1 FROM audit_event LIMIT 1",
+        "INSERT INTO sandbox_run (id, image, purpose, expires_at) "
+        "VALUES (gen_random_uuid(), 'x', 'x', now())",
+        "UPDATE sandbox_run SET finished_at = now()",
+        "DELETE FROM sandbox_connection",
+        "SELECT 1 FROM job LIMIT 1",
+    ],
+)
+def test_egress_proxy_touches_only_the_sandbox_ledger(role_engines, statement):
+    _denied(role_engines[EGRESS_PROXY], statement)
+
+
+def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+
+    import athena.db.base as base
+    from athena.scanners.egress import Destination, EgressAllowlist
+    from athena.scanners.egress_ledger import DatabaseLedger
+
+    ledger = DatabaseLedger()
+    allowlist = EgressAllowlist(
+        purpose="role-probe",
+        subject="role:egress-proxy",
+        destinations=(Destination(host="github.com", port=443),),
+    )
+
+    def use(made) -> None:
+        monkeypatch.setattr(base, "_engine", made)
+        monkeypatch.setattr(
+            base, "_factory", sessionmaker(bind=made, expire_on_commit=False, future=True)
+        )
+
+    use(role_engines[WORKER])
+    run_id = ledger.open_run(allowlist, image="probe", timeout=60)
+
+    use(role_engines[EGRESS_PROXY])
+    grant = ledger.active_grant(run_id)
+    assert grant is not None and grant.permits("github.com", 443)
+    connection_id = ledger.connection_opened(
+        run_id=run_id,
+        method="CONNECT",
+        host="github.com",
+        port=443,
+        address=None,
+        allowed=True,
+        reason=None,
+    )
+    assert connection_id is not None
+    ledger.connection_closed(connection_id, bytes_up=10, bytes_down=20)
+
+    use(role_engines[WORKER])
+    ledger.close_run(run_id, exit_code=0, outcome="ok")
+
+    with engine.begin() as connection:
+        row = connection.execute(
+            text("SELECT bytes_down, closed_at FROM sandbox_connection WHERE id = :id"),
+            {"id": connection_id},
+        ).one()
+        assert row.bytes_down == 20 and row.closed_at is not None
+        connection.execute(text("DELETE FROM sandbox_run WHERE id = :id"), {"id": run_id})

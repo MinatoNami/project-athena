@@ -2,10 +2,23 @@ from __future__ import annotations
 
 from alembic import op
 
+from athena.db.roles import API, WORKER, grant_privileges, revoke_privileges
+
 revision = "0026"
 down_revision = "0025"
 branch_labels = None
 depends_on = None
+
+GRANTS = {
+    API: {
+        "notification_channel": ("SELECT", "INSERT", "UPDATE"),
+        "notification_delivery": ("SELECT", "INSERT", "UPDATE"),
+    },
+    WORKER: {
+        "notification_channel": ("SELECT",),
+        "notification_delivery": ("SELECT", "INSERT", "UPDATE"),
+    },
+}
 
 
 def upgrade() -> None:
@@ -67,8 +80,10 @@ def upgrade() -> None:
         "CREATE INDEX notification_delivery_channel_recent "
         "ON notification_delivery (channel_id, created_at DESC)"
     )
+    grant_privileges(op.get_bind(), GRANTS)
 
 
 def downgrade() -> None:
+    revoke_privileges(op.get_bind(), GRANTS)
     op.execute("DROP TABLE IF EXISTS notification_delivery")
     op.execute("DROP TABLE IF EXISTS notification_channel")

@@ -16,6 +16,7 @@ WORKER = "athena_worker"
 SCHEDULER = "athena_scheduler"
 SIGNER = "athena_signer"
 EXECUTOR = "athena_executor"
+EGRESS_PROXY = "athena_egress_proxy"
 
 SERVICE_ROLES: dict[str, str] = {
     "api": API,
@@ -23,6 +24,7 @@ SERVICE_ROLES: dict[str, str] = {
     "scheduler": SCHEDULER,
     "signer": SIGNER,
     "executor": EXECUTOR,
+    "egress_proxy": EGRESS_PROXY,
 }
 
 AUDIT_TABLE = "audit_event"
