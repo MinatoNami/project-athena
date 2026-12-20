@@ -472,6 +472,11 @@ def oci_package(spec: str) -> Package | None:
     return Package("oci", spec, name, spec.split("@", 1)[1] if pinned else version, pinned)
 
 
+def parse_package(ecosystem: str, spec: str) -> Package | None:
+    parser = {"npm": npm_package, "pypi": pypi_package, "oci": oci_package}.get(ecosystem)
+    return parser(spec) if parser else None
+
+
 def runner_package(command: str | None, args: list[str]) -> Package | None:
     if not command:
         return None
