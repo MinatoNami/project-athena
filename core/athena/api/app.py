@@ -24,6 +24,7 @@ from athena.api.routers import (
     exports,
     findings,
     health,
+    indicators,
     jobs,
     metrics,
     nodes,
@@ -90,6 +91,7 @@ def create_app() -> FastAPI:
         users.router, control.router, notify_channels.router,
         runtime_policies.router,
         closeout.router,
+        indicators.router,
     ):
         app.include_router(r, prefix="/api/v1")
 

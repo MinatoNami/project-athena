@@ -455,3 +455,31 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
         ).one()
         assert row.bytes_down == 20 and row.closed_at is not None
         connection.execute(text("DELETE FROM sandbox_run WHERE id = :id"), {"id": run_id})
+
+
+INDICATOR_INSERT = (
+    "INSERT INTO indicator (source, source_ref, type, value, confidence, valid_from,"
+    " valid_until, asserted_at, content_hash) VALUES ('misp', 'role-probe', 'ipv4',"
+    " '192.0.2.1', 50, now(), now() + interval '1 day', now(), 'x')"
+)
+
+
+def test_the_worker_writes_indicators_and_matches_but_never_deletes_them(role_engines):
+    with role_engines[WORKER].connect() as connection:
+        connection.execute(text(INDICATOR_INSERT))
+        connection.execute(text("UPDATE indicator SET confidence = confidence"))
+        connection.execute(text("UPDATE indicator_match SET confidence = confidence"))
+        connection.rollback()
+    _denied(role_engines[WORKER], "DELETE FROM indicator")
+    _denied(role_engines[WORKER], "DELETE FROM indicator_match")
+
+
+@pytest.mark.parametrize("role", [API, SCHEDULER, SIGNER, EXECUTOR, EGRESS_PROXY])
+def test_only_the_worker_writes_indicators(role_engines, role):
+    _denied(role_engines[role], INDICATOR_INSERT)
+    _denied(role_engines[role], "UPDATE indicator_match SET retracted_at = now()")
+
+
+def test_the_api_reads_indicators_and_matches(role_engines):
+    _allowed(role_engines[API], "SELECT 1 FROM indicator LIMIT 1")
+    _allowed(role_engines[API], "SELECT 1 FROM indicator_match LIMIT 1")

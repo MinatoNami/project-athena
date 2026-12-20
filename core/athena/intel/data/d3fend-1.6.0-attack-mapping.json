@@ -1,0 +1,527 @@
+{
+ "name": "MITRE D3FEND ATT&CK mapping",
+ "version": "1.6.0",
+ "attack_version": "20",
+ "source_url": "https://d3fend.mitre.org/api/ontology/inference/d3fend-full-mappings.json",
+ "curated": true,
+ "note": "Curated subset of the D3FEND 1.6.0 countermeasure to ATT&CK mapping for the techniques in attack-enterprise-v20.json. A full refresh from the upstream mapping replaces this file.",
+ "countermeasures": [
+  {
+   "id": "D3-AL",
+   "name": "Account Locking",
+   "tactic": "Evict",
+   "counters": [
+    "T1078",
+    "T1098",
+    "T1110"
+   ]
+  },
+  {
+   "id": "D3-ANCI",
+   "name": "Authentication Cache Invalidation",
+   "tactic": "Evict",
+   "counters": [
+    "T1078",
+    "T1528",
+    "T1539",
+    "T1558"
+   ]
+  },
+  {
+   "id": "D3-CAA",
+   "name": "Connection Attempt Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1021",
+    "T1046",
+    "T1110",
+    "T1595"
+   ]
+  },
+  {
+   "id": "D3-CBAN",
+   "name": "Certificate-based Authentication",
+   "tactic": "Harden",
+   "counters": [
+    "T1078",
+    "T1110",
+    "T1557"
+   ]
+  },
+  {
+   "id": "D3-CRO",
+   "name": "Credential Rotation",
+   "tactic": "Harden",
+   "counters": [
+    "T1078",
+    "T1528",
+    "T1552",
+    "T1552.001",
+    "T1552.004"
+   ]
+  },
+  {
+   "id": "D3-DA",
+   "name": "Dynamic Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1027",
+    "T1204.002",
+    "T1497",
+    "T1566.001"
+   ]
+  },
+  {
+   "id": "D3-DAM",
+   "name": "Domain Account Monitoring",
+   "tactic": "Detect",
+   "counters": [
+    "T1003.006",
+    "T1078.002",
+    "T1136.002"
+   ]
+  },
+  {
+   "id": "D3-DLIC",
+   "name": "Driver Load Integrity Checking",
+   "tactic": "Harden",
+   "counters": [
+    "T1014",
+    "T1562.001"
+   ]
+  },
+  {
+   "id": "D3-DNSDL",
+   "name": "DNS Denylisting",
+   "tactic": "Isolate",
+   "counters": [
+    "T1071.004",
+    "T1105",
+    "T1189",
+    "T1566.002",
+    "T1568"
+   ]
+  },
+  {
+   "id": "D3-DNSTA",
+   "name": "DNS Traffic Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1048",
+    "T1071.004",
+    "T1568"
+   ]
+  },
+  {
+   "id": "D3-EAL",
+   "name": "Executable Allowlisting",
+   "tactic": "Harden",
+   "counters": [
+    "T1059",
+    "T1105",
+    "T1204.002",
+    "T1218",
+    "T1219",
+    "T1219.002"
+   ]
+  },
+  {
+   "id": "D3-EDL",
+   "name": "Executable Denylisting",
+   "tactic": "Harden",
+   "counters": [
+    "T1105",
+    "T1204.002",
+    "T1219"
+   ]
+  },
+  {
+   "id": "D3-FA",
+   "name": "File Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1027",
+    "T1027.002",
+    "T1027.009",
+    "T1105",
+    "T1204.002"
+   ]
+  },
+  {
+   "id": "D3-FAPA",
+   "name": "File Access Pattern Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1003.008",
+    "T1005",
+    "T1485",
+    "T1486",
+    "T1552.001",
+    "T1552.004",
+    "T1560"
+   ]
+  },
+  {
+   "id": "D3-FCR",
+   "name": "File Content Rules",
+   "tactic": "Detect",
+   "counters": [
+    "T1027",
+    "T1105",
+    "T1505.003",
+    "T1552.001"
+   ]
+  },
+  {
+   "id": "D3-FH",
+   "name": "File Hashing",
+   "tactic": "Detect",
+   "counters": [
+    "T1027",
+    "T1105",
+    "T1195.002",
+    "T1204.002",
+    "T1505.003"
+   ]
+  },
+  {
+   "id": "D3-HBPI",
+   "name": "Hardware-based Process Isolation",
+   "tactic": "Isolate",
+   "counters": [
+    "T1055",
+    "T1611"
+   ]
+  },
+  {
+   "id": "D3-ITF",
+   "name": "Inbound Traffic Filtering",
+   "tactic": "Isolate",
+   "counters": [
+    "T1021",
+    "T1133",
+    "T1190"
+   ]
+  },
+  {
+   "id": "D3-LAM",
+   "name": "Local Account Monitoring",
+   "tactic": "Detect",
+   "counters": [
+    "T1078.003",
+    "T1098.007",
+    "T1136.001"
+   ]
+  },
+  {
+   "id": "D3-MFA",
+   "name": "Multi-factor Authentication",
+   "tactic": "Harden",
+   "counters": [
+    "T1021.004",
+    "T1078",
+    "T1078.004",
+    "T1110",
+    "T1110.003",
+    "T1110.004",
+    "T1133"
+   ]
+  },
+  {
+   "id": "D3-NI",
+   "name": "Network Isolation",
+   "tactic": "Isolate",
+   "counters": [
+    "T1021",
+    "T1021.002",
+    "T1486"
+   ]
+  },
+  {
+   "id": "D3-NTA",
+   "name": "Network Traffic Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1041",
+    "T1048",
+    "T1071",
+    "T1071.001",
+    "T1071.004",
+    "T1090",
+    "T1095",
+    "T1105",
+    "T1219",
+    "T1567",
+    "T1572",
+    "T1573"
+   ]
+  },
+  {
+   "id": "D3-OTF",
+   "name": "Outbound Traffic Filtering",
+   "tactic": "Isolate",
+   "counters": [
+    "T1041",
+    "T1048",
+    "T1071",
+    "T1105",
+    "T1219",
+    "T1567",
+    "T1572"
+   ]
+  },
+  {
+   "id": "D3-PA",
+   "name": "Process Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1003",
+    "T1003.001",
+    "T1003.007",
+    "T1055",
+    "T1496"
+   ]
+  },
+  {
+   "id": "D3-PCSV",
+   "name": "Process Code Segment Verification",
+   "tactic": "Detect",
+   "counters": [
+    "T1055",
+    "T1574"
+   ]
+  },
+  {
+   "id": "D3-PHDURA",
+   "name": "Per Host Download-Upload Ratio Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1020",
+    "T1041",
+    "T1048",
+    "T1537",
+    "T1567",
+    "T1567.002"
+   ]
+  },
+  {
+   "id": "D3-PLA",
+   "name": "Process Lineage Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1055",
+    "T1059",
+    "T1072",
+    "T1204",
+    "T1218",
+    "T1574"
+   ]
+  },
+  {
+   "id": "D3-PMAD",
+   "name": "Protocol Metadata Anomaly Detection",
+   "tactic": "Detect",
+   "counters": [
+    "T1048.003",
+    "T1071",
+    "T1071.004",
+    "T1095",
+    "T1572"
+   ]
+  },
+  {
+   "id": "D3-PSA",
+   "name": "Process Spawn Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1053",
+    "T1059",
+    "T1059.001",
+    "T1059.003",
+    "T1059.004",
+    "T1059.006",
+    "T1203",
+    "T1543",
+    "T1609"
+   ]
+  },
+  {
+   "id": "D3-PT",
+   "name": "Process Termination",
+   "tactic": "Evict",
+   "counters": [
+    "T1059",
+    "T1219",
+    "T1486",
+    "T1496"
+   ]
+  },
+  {
+   "id": "D3-RTSD",
+   "name": "Remote Terminal Session Detection",
+   "tactic": "Detect",
+   "counters": [
+    "T1021",
+    "T1021.001",
+    "T1021.004",
+    "T1133",
+    "T1219",
+    "T1219.002"
+   ]
+  },
+  {
+   "id": "D3-SBV",
+   "name": "Service Binary Verification",
+   "tactic": "Detect",
+   "counters": [
+    "T1195.002",
+    "T1543.002",
+    "T1543.003"
+   ]
+  },
+  {
+   "id": "D3-SCP",
+   "name": "System Configuration Permissions",
+   "tactic": "Harden",
+   "counters": [
+    "T1490",
+    "T1543",
+    "T1562",
+    "T1562.001",
+    "T1574.006"
+   ]
+  },
+  {
+   "id": "D3-SDM",
+   "name": "System Daemon Monitoring",
+   "tactic": "Detect",
+   "counters": [
+    "T1489",
+    "T1543",
+    "T1543.002",
+    "T1543.003",
+    "T1562.001"
+   ]
+  },
+  {
+   "id": "D3-SEA",
+   "name": "Script Execution Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1027.010",
+    "T1059",
+    "T1059.001",
+    "T1059.004",
+    "T1059.005",
+    "T1059.006",
+    "T1059.007"
+   ]
+  },
+  {
+   "id": "D3-SFA",
+   "name": "System File Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1014",
+    "T1098.004",
+    "T1543.002",
+    "T1546.004",
+    "T1562.012",
+    "T1574.006"
+   ]
+  },
+  {
+   "id": "D3-SICA",
+   "name": "System Init Config Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1053.006",
+    "T1543",
+    "T1547"
+   ]
+  },
+  {
+   "id": "D3-SJA",
+   "name": "Scheduled Job Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1053",
+    "T1053.003",
+    "T1053.005",
+    "T1053.006",
+    "T1053.007"
+   ]
+  },
+  {
+   "id": "D3-SPP",
+   "name": "Strong Password Policy",
+   "tactic": "Harden",
+   "counters": [
+    "T1078.001",
+    "T1110",
+    "T1110.001",
+    "T1110.002"
+   ]
+  },
+  {
+   "id": "D3-SU",
+   "name": "Software Update",
+   "tactic": "Harden",
+   "counters": [
+    "T1068",
+    "T1190",
+    "T1203",
+    "T1212"
+   ]
+  },
+  {
+   "id": "D3-SWI",
+   "name": "Software Inventory",
+   "tactic": "Model",
+   "counters": [
+    "T1072",
+    "T1195",
+    "T1195.001",
+    "T1195.002"
+   ]
+  },
+  {
+   "id": "D3-UAP",
+   "name": "User Account Permissions",
+   "tactic": "Harden",
+   "counters": [
+    "T1068",
+    "T1078",
+    "T1098",
+    "T1136",
+    "T1548"
+   ]
+  },
+  {
+   "id": "D3-UBA",
+   "name": "User Behavior Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1078",
+    "T1078.004",
+    "T1098",
+    "T1098.001",
+    "T1098.003",
+    "T1136",
+    "T1530",
+    "T1538"
+   ]
+  },
+  {
+   "id": "D3-UDTA",
+   "name": "User Data Transfer Analysis",
+   "tactic": "Detect",
+   "counters": [
+    "T1041",
+    "T1048",
+    "T1530",
+    "T1567"
+   ]
+  }
+ ]
+}
