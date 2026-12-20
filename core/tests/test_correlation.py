@@ -278,3 +278,27 @@ def test_the_matched_range_facts_are_copied_onto_the_candidate():
     assert candidate.matched_release == "24.04"
     assert candidate.fix_channel == "esm"
     assert candidate.fixed_version == "1.2.3~esm1"
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "stream", "host_release", "applies"),
+    [
+        ("rpm", "9", "9.4", True),
+        ("rpm", "9", "9", True),
+        ("rpm", "9.2", "9.2", True),
+        ("rpm", "9.2", "9.4", False),
+        ("rpm", "9", "90.1", False),
+        ("rpm", "8", "9.4", False),
+        ("deb", "12", "12.5", False),
+    ],
+)
+def test_an_rpm_major_release_stream_covers_its_minor_releases(
+    ecosystem, stream, host_release, applies
+):
+    unfixed = FakeRange(source="redhat", authority=Authority.DISTRO_TRACKER, introduced="0")
+    unfixed.distro_release = stream
+    affected, *_ = evaluate(
+        ecosystem=ecosystem, package="openssl", version="1.0-1",
+        ranges=[unfixed], distro_release=host_release,
+    )
+    assert affected is applies
