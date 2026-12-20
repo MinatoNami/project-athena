@@ -111,6 +111,15 @@ allowlisted name that resolves to a loopback, link-local or private address, so
 an internal Git server must be listed by a name that resolves to a routable
 address.
 
+Reachability scans are off by default. With `ATHENA_REACHABILITY_SCANS_ENABLED=true`,
+each repository scan also runs OSV-Scanner's Go call analysis over the checkout, and
+the result becomes `reachability` evidence on matching findings. This scan sends the
+repository's dependency names and versions to `api.osv.dev`, and its Go module paths
+to `proxy.golang.org`, so add `api.osv.dev,proxy.golang.org,sum.golang.org` to
+`ATHENA_SANDBOX_EGRESS_ALLOW` when you turn it on. A failed or partial run records
+nothing, and reachability stays unknown. See
+[ADR 0045](docs/decisions/0045-osv-scanner-reachability-scan.md).
+
 ## Deploy to a remote host
 
 ```bash
