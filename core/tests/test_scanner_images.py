@@ -13,7 +13,9 @@ PINNED_IMAGE = re.compile(r"^[a-z0-9][a-z0-9./_-]*:(?P<tag>[A-Za-z0-9._-]+)@sha2
 
 
 def test_every_scanner_image_is_a_setting():
-    assert {"gitleaks_image", "trivy_image", "syft_image", "git_image"} <= set(IMAGE_SETTINGS)
+    assert {
+        "gitleaks_image", "trivy_image", "syft_image", "git_image", "layer_image", "yarax_image",
+    } <= set(IMAGE_SETTINGS)
 
 
 @pytest.mark.parametrize("name", IMAGE_SETTINGS)

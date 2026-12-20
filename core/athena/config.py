@@ -107,9 +107,23 @@ class Settings(BaseSettings):
         "alpine/git:v2.54.1"
         "@sha256:29cff25811f790b9f72fc266bf8009a5a911714c0e03c31c47339c50909d9aef"
     )
+    layer_image: str = (
+        "python:3.12.16-alpine"
+        "@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc"
+    )
+    yarax_image: str = (
+        "zgrep/yara-x:1.25.0"
+        "@sha256:b4f1f2d4dfff06bcd7288aab6a06c2223cafea389a1575f370a532d027114304"
+    )
+    image_layer_scans_enabled: bool = True
+    image_layer_max_archive_bytes: int = Field(default=4 * 1024**3, ge=1)
+    image_layer_max_bytes: int = Field(default=4 * 1024**3, ge=1)
+    image_layer_max_files: int = Field(default=500_000, ge=1)
+    yarax_max_file_bytes: int = Field(default=64 * 1024**2, ge=1)
 
     @field_validator(
-        "gitleaks_image", "trivy_image", "syft_image", "git_image", mode="before"
+        "gitleaks_image", "trivy_image", "syft_image", "git_image", "layer_image",
+        "yarax_image", mode="before"
     )
     @classmethod
     def _blank_image_means_default(cls, value: Any, info: Any) -> Any:

@@ -198,6 +198,9 @@ def checkout(tmp_path, session, monkeypatch):
 
     monkeypatch.setattr(repository, "session_scope", scope)
     monkeypatch.setattr(repository, "publish", lambda *_a, **_k: None)
+    monkeypatch.setattr(repository.content_scans, "session_scope", scope)
+    monkeypatch.setattr(repository.content_scans, "publish", lambda *_a, **_k: None)
+    monkeypatch.setattr(repository.content_scans.yarax, "compiled_rules", no_sandbox)
     monkeypatch.setattr(repository.secrets, "scan", no_sandbox)
     monkeypatch.setattr(repository.misconfig, "scan", no_sandbox)
     monkeypatch.setattr(

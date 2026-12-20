@@ -13,7 +13,7 @@ from athena.db.models import Asset, CodeFinding, ScanRun
 
 router = APIRouter(tags=["code"])
 
-KINDS = ("secret", "misconfiguration", "startup-hook")
+KINDS = ("secret", "misconfiguration", "startup-hook", "malicious_package")
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
@@ -115,7 +115,7 @@ def list_code_findings(
     rows.sort(
         key=lambda r: (
             r[0].resolved_at is not None,
-            r[0].kind != "secret",
+            r[0].kind not in ("secret", "malicious_package"),
             _SEVERITY_RANK.get(r[0].severity, 5),
             r[1].display_name,
             r[0].path,
