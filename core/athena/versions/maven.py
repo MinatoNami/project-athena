@@ -74,11 +74,17 @@ def _parse(version: str) -> _List:
         stack.append(child)
         return child
 
+    def dotted(end: int) -> _Item:
+        if end == start:
+            return _Int(0)
+        item = _item(is_digit, text[start:end], False)
+        if isinstance(item, _Str) and start > 0 and text[start - 1] == ".":
+            return _List([item])
+        return item
+
     for index, char in enumerate(text):
         if char == ".":
-            current.items.append(
-                _Int(0) if index == start else _item(is_digit, text[start:index], False)
-            )
+            current.items.append(dotted(index))
             start = index + 1
         elif char in "-_":
             current.items.append(
@@ -99,7 +105,7 @@ def _parse(version: str) -> _List:
                 current = descend()
             is_digit = False
     if len(text) > start:
-        current.items.append(_item(is_digit, text[start:], False))
+        current.items.append(dotted(len(text)))
     for node in reversed(stack):
         _normalize(node.items)
     return root
@@ -131,7 +137,11 @@ def _compare_items(left: _Item | None, right: _Item | None) -> int:
             return _sign(_qualifier_rank(left.value), _qualifier_rank(right.value))
         return -1
     if right is None:
-        return 0 if not left.items else _compare_items(left.items[0], None)
+        for item in left.items:
+            result = _compare_items(item, None)
+            if result:
+                return result
+        return 0
     if isinstance(right, _Int):
         return -1
     if isinstance(right, _Str):

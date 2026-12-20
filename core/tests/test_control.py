@@ -472,6 +472,29 @@ def test_cancel_removes_a_pending_triage_too(session, finding):
     assert session.get(Job, triage_job) is None
 
 
+def test_cancel_closes_a_follow_up_job_a_worker_already_claimed(session, finding):
+    from athena.db.models import Job
+
+    triage_job = _triage_job(session, finding.id)
+    session.commit()
+    claimed = claim(session, kinds=["triage.finding"])
+    assert claimed is not None and claimed.id == triage_job
+    session.commit()
+
+    assert cancel_investigation(session, finding.id) == [triage_job]
+    pause_investigation(session, finding.id, actor="test")
+    session.commit()
+
+    session.expire_all()
+    job = session.get(Job, triage_job)
+    assert job.finished_at is not None and job.succeeded is False
+    assert job.lease_until is None
+
+    resume_investigation(session, finding.id)
+    session.commit()
+    assert claim(session, kinds=["triage.finding"]) is None
+
+
 def test_cancel_removes_a_triage_job_that_is_still_uncommitted_when_cancel_starts(
     session, finding
 ):

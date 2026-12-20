@@ -127,4 +127,24 @@ def cancel_investigation(session: Session, finding_id: uuid.UUID) -> list[uuid.U
             "fid": str(finding_id),
         },
     ).all()
-    return [row.id for row in rows]
+    leased = session.execute(
+        text(
+            """
+            UPDATE job
+               SET finished_at = now(),
+                   succeeded = false,
+                   lease_until = NULL,
+                   last_error = 'cancelled'
+             WHERE (kind LIKE :prefix OR kind = :triage_kind)
+               AND payload->>'finding_id' = :fid
+               AND finished_at IS NULL
+            RETURNING id
+            """
+        ),
+        {
+            "prefix": f"{INVESTIGATION_KIND_PREFIX}%",
+            "triage_kind": TRIAGE_KIND,
+            "fid": str(finding_id),
+        },
+    ).all()
+    return [row.id for row in rows] + [row.id for row in leased]

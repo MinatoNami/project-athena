@@ -433,9 +433,31 @@ def test_maven_keeps_a_zero_inside_a_sublist_before_its_qualifier() -> None:
     assert compare("maven", "1-0.alpha", "1-0.beta") == -1
 
 
-def test_maven_a_dotted_qualifier_ranks_below_the_same_qualifier_after_a_hyphen() -> None:
-    assert compare("maven", "1.foo", "1-foo") == -1
-    assert compare("maven", "1.sp", "1-sp") == -1
+def test_maven_a_dotted_qualifier_nests_like_the_same_qualifier_after_a_hyphen() -> None:
+    assert compare("maven", "1.foo", "1-foo") == 0
+    assert compare("maven", "1.sp", "1-sp") == 0
+    assert compare("maven", "1.0.alpha", "1-alpha") == 0
+
+
+def test_maven_dotted_and_hyphenated_qualifiers_do_not_form_a_cycle() -> None:
+    assert compare("maven", "1-alpha", "1") == -1
+    assert compare("maven", "1", "1.sp") == -1
+    assert compare("maven", "1-alpha", "1.sp") == -1
+    assert compare("maven", "1.sp", "1-alpha") == 1
+
+
+def test_maven_range_with_a_dotted_qualifier_as_the_fixed_boundary() -> None:
+    assert in_affected_range("maven", "1-alpha", introduced="0", fixed="1.sp")
+    assert in_affected_range("maven", "1", introduced="0", fixed="1.sp")
+    assert not in_affected_range("maven", "1.sp", introduced="0", fixed="1.sp")
+
+
+def test_maven_compares_every_item_of_a_sublist_against_a_missing_side() -> None:
+    assert compare("maven", "1", "1-0.1") == -1
+    assert compare("maven", "1-0.1", "1") == 1
+    assert compare("maven", "1", "1-0.0") == 0
+    assert in_affected_range("maven", "1", introduced="0", fixed="1-0.1")
+    assert not in_affected_range("maven", "1-0.1", introduced="0", fixed="1-0.1")
 
 
 def test_maven_range_with_a_zero_qualified_sublist_as_the_fixed_boundary() -> None:
