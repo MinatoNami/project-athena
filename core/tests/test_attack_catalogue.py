@@ -136,3 +136,12 @@ def test_every_mapped_technique_is_in_the_attack_catalogue():
 @pytest.mark.parametrize("technique_id", PHASE5_TECHNIQUES)
 def test_every_phase5_technique_has_a_countermeasure(technique_id):
     assert d3fend.countermeasures(technique_id)
+
+
+def test_the_closeout_adapter_lookups():
+    found = attack.technique("T1486")
+    assert (found.name, found.tactics) == ("Data Encrypted for Impact", ("impact",))
+    pairs = attack.countermeasures_for("T1486")
+    assert {"id": "D3-FAPA", "name": "File Access Pattern Analysis"} in pairs
+    assert all(set(p) == {"id", "name"} for p in pairs)
+    assert attack.countermeasures_for("T9999") == []

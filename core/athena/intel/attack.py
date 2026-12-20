@@ -110,3 +110,9 @@ def ids_in(values: Iterable[str]) -> list[str]:
     for value in values:
         found.extend(TECHNIQUE_IN_TEXT.findall(str(value or "").upper()))
     return list(dict.fromkeys(found))
+
+
+def countermeasures_for(technique_id: str) -> list[dict[str, str]]:
+    from athena.intel import d3fend
+
+    return [{"id": c.id, "name": c.name} for c in d3fend.countermeasures(technique_id)]
