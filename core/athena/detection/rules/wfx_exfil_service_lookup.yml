@@ -1,0 +1,29 @@
+title: Lookup of a webhook or tunnel service used for exfiltration
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a10
+status: test
+description: Secret stealers such as wfx-loot post to request-capture and tunnel services. Build hosts and servers rarely need them.
+references:
+  - https://www.aikido.dev/blog/compromised-github-accounts-push-ci-secret-stealer-to-tens-of-thousands-of-repositories
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.exfiltration
+  - attack.t1567.004
+logsource:
+  category: dns_query
+detection:
+  service:
+    QueryName|endswith:
+      - webhook.site
+      - pipedream.net
+      - requestbin.net
+      - ngrok-free.app
+      - ngrok.io
+      - interact.sh
+      - oast.fun
+      - oast.pro
+      - burpcollaborator.net
+  condition: service
+falsepositives:
+  - Developers testing webhooks from a workstation
+level: medium
