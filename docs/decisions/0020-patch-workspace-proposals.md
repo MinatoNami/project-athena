@@ -1,4 +1,4 @@
-# 0002 — Patch workspace proposals are deterministic and digest-bound
+# 0020 — Patch workspace proposals are deterministic and digest-bound
 
 **Status:** Accepted · **Date:** 21 December 2026
 **Related:** [Security Agent Implementation Plan](../SECURITY_AGENT_PLAN.md), item 1.2 · PRD open question 3
