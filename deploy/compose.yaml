@@ -111,6 +111,8 @@ services:
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
       ATHENA_SYFT_IMAGE: ${ATHENA_SYFT_IMAGE:-}
       ATHENA_GIT_IMAGE: ${ATHENA_GIT_IMAGE:-}
+      ATHENA_LAYER_IMAGE: ${ATHENA_LAYER_IMAGE:-}
+      ATHENA_YARAX_IMAGE: ${ATHENA_YARAX_IMAGE:-}
     secrets: [worker_db_password, master_key, node_signing_key]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"
