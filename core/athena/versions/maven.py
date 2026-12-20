@@ -94,6 +94,8 @@ def _sign(a: object, b: object) -> int:
 
 
 def _compare_tokens(a: _Token, b: _Token) -> int:
+    if a.null and b.null:
+        return 0
     if not a.numeric and not b.numeric:
         return _sign(_qualifier_rank(a.value), _qualifier_rank(b.value))
     if a.numeric and b.numeric:

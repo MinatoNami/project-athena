@@ -21,7 +21,7 @@ MAX_KEY_LENGTH = 128
 KEY_LIFETIME = timedelta(hours=24)
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 API_PREFIX = "/api/v1/"
-SECRET_RESPONSE_HEADER = "X-Athena-Secret-Response"
+REPLAY_WITHHELD_HEADER = "X-Athena-Secret-Response"
 EXCLUDED_PREFIXES = ("/api/v1/auth/login", "/api/v1/auth/bootstrap")
 AGENT_PATHS = frozenset({"/api/v1/nodes/enrol", "/api/v1/nodes/tasks", "/api/v1/nodes/results"})
 
@@ -154,7 +154,7 @@ def _fingerprint(body: bytes, query: str) -> str:
 
 
 def withhold_from_replay(response: Response) -> None:
-    response.headers[SECRET_RESPONSE_HEADER] = "true"
+    response.headers[REPLAY_WITHHELD_HEADER] = "true"
 
 
 async def idempotent(request: Request, call_next):
@@ -195,7 +195,7 @@ async def idempotent(request: Request, call_next):
     except BaseException:
         await run_in_threadpool(_release, user_id, key)
         raise
-    withheld = response.headers.get(SECRET_RESPONSE_HEADER) is not None
+    withheld = response.headers.get(REPLAY_WITHHELD_HEADER) is not None
     if response.status_code >= 500 or response.headers.get(STEP_UP_HEADER) is not None:
         await run_in_threadpool(_release, user_id, key)
         return response
@@ -210,6 +210,6 @@ async def idempotent(request: Request, call_next):
     buffered.raw_headers = [
         (name, value)
         for name, value in response.raw_headers
-        if name.lower() != SECRET_RESPONSE_HEADER.lower().encode("latin-1")
+        if name.lower() != REPLAY_WITHHELD_HEADER.lower().encode("latin-1")
     ]
     return buffered
