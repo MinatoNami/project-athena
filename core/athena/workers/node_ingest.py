@@ -22,6 +22,7 @@ from athena.inventory.service import (
     start_scan,
 )
 from athena.nodes import host_state
+from athena.nodes.protocol import EVIDENCE_CAPABILITY
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
 from athena.remediation import link_image_source
@@ -37,6 +38,8 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
 
     with session_scope() as session:
         task = session.get(NodeTask, task_id)
+        if task is not None and task.capability == EVIDENCE_CAPABILITY:
+            return _evidence_result(session, task)
         if task is None or not task.succeeded or not task.result:
             return {"status": "skipped", "reason": "no usable result"}
 
@@ -97,6 +100,27 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
 
     log.info("node.ingested", capability=capability, asset=str(node.asset_id), **stats)
     return {"status": "succeeded", "capability": capability, **stats}
+
+
+def _evidence_result(session, task: NodeTask) -> dict[str, Any]:
+    from athena.investigation.evidence import complete_from_task
+
+    evidence = complete_from_task(session, task)
+    if evidence is None:
+        return {"status": "skipped", "reason": "no open evidence request for this task"}
+    return {
+        "status": "succeeded",
+        "capability": EVIDENCE_CAPABILITY,
+        "outcome": evidence.value.get("status"),
+    }
+
+
+@handler("evidence.sweep")
+def sweep_evidence_requests(payload: dict[str, Any]) -> dict[str, Any]:
+    from athena.investigation.evidence import sweep
+
+    with session_scope() as session:
+        return {"status": "succeeded", **sweep(session)}
 
 
 def _apply(

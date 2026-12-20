@@ -1218,6 +1218,15 @@
    "revoked": false
   },
   {
+   "id": "T1210",
+   "name": "Exploitation of Remote Services",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
    "id": "T1212",
    "name": "Exploitation for Credential Access",
    "tactics": [
@@ -1322,6 +1331,24 @@
    "tactics": [
     "defense-evasion",
     "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1499",
+   "name": "Endpoint Denial of Service",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1499.004",
+   "name": "Application or System Exploitation",
+   "tactics": [
+    "impact"
    ],
    "deprecated": false,
    "revoked": false

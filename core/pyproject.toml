@@ -17,13 +17,16 @@ dependencies = [
     "httpx>=0.28",
     "pysigma==2.5.0",
     "google-re2==1.1.20261208",
+    "cel-expr-python==0.1.4",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest==9.2.0", "ruff==0.17.3", "mypy>=1.13"]
+adversarial = ["pyrit==1.2.1"]
 
 [project.scripts]
 athena = "athena.cli:main"
+athena-signer = "athena_signer.cli:main"
 
 [build-system]
 requires = ["setuptools>=75"]
@@ -33,9 +36,11 @@ build-backend = "setuptools.build_meta"
 include = ["athena*"]
 
 [tool.setuptools.package-data]
-"athena.llm" = ["rules/*.toml"]
-"athena.intel" = ["data/*.json"]
+"athena.llm" = ["rules/*.toml", "rules/NOTICE-atr.md", "policies/*.toml"]
+"athena.intel" = ["data/*.json", "data/*.toml", "data/*.md"]
 "athena.detection" = ["rules/*.yml"]
+"athena.playbooks" = ["d3fend.toml", "NOTICE-d3fend.md", "shipped/*.json"]
+"athena.export" = ["schemas/*.json", "schemas/*.md"]
 
 [tool.ruff]
 line-length = 100

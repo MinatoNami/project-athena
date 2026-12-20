@@ -21,9 +21,13 @@ const items = computed(() => [
   { to: '/', label: 'Today', glyph: 'today' },
   { to: '/findings', label: 'Findings', glyph: 'findings', count: nav.value?.findings?.group_count },
   { to: '/assets', label: 'Assets', glyph: 'assets', count: nav.value?.coverage?.assets_total },
+  { to: '/approvals', label: 'Approvals', glyph: 'approvals' },
+  { to: '/changes', label: 'Changes', glyph: 'changes' },
+  { to: '/playbooks', label: 'Playbooks', glyph: 'approvals' },
   { to: '/code', label: 'Secrets & config', glyph: 'code' },
   { to: '/intel', label: 'Intelligence', glyph: 'intel' },
   { to: '/metrics', label: 'Metrics', glyph: 'metrics' },
+  { to: '/reports', label: 'Reports', glyph: 'activity' },
   { to: '/activity', label: 'Activity', glyph: 'activity' },
   { to: '/coverage', label: 'Coverage', glyph: 'assets' },
   ...(showsAdminNav(me.value)

@@ -218,11 +218,26 @@ def ensure_image(image: str, *, timeout: int = 600) -> None:
 
 def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> SandboxResult:
     check_network_declaration(spec)
+    settings = get_settings()
+    if settings.sandbox_runner_url:
+        from athena.scanners.runner_client import RunnerClient
+
+        return RunnerClient.from_settings(settings).run(spec)
+    return run_locally(spec, ledger=ledger)
+
+
+def run_locally(
+    spec: SandboxSpec,
+    *,
+    ledger: EgressLedger | None = None,
+    settings: Settings | None = None,
+) -> SandboxResult:
+    check_network_declaration(spec)
     if spec.egress is None:
         ensure_image(spec.image)
         return _execute(spec, docker_arguments(spec, network=NO_NETWORK), network=NO_NETWORK)
 
-    settings = get_settings()
+    settings = settings or get_settings()
     allowlist = permit_egress(spec, settings)
     ledger = ledger or DatabaseLedger()
     ensure_image(spec.image)

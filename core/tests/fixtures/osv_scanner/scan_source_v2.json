@@ -1,0 +1,67 @@
+{
+  "results": [
+    {
+      "source": {"path": "/scan/checkout-0123456789ab/go.mod", "type": "lockfile"},
+      "packages": [
+        {
+          "package": {"name": "golang.org/x/net", "version": "0.7.0", "ecosystem": "Go"},
+          "vulnerabilities": [
+            {
+              "modified": "2024-05-20T16:03:47Z",
+              "published": "2023-02-17T19:01:47Z",
+              "schema_version": "1.6.0",
+              "id": "GO-2023-1571",
+              "aliases": ["CVE-2022-41723", "GHSA-vvpx-j8f3-3w6h"],
+              "summary": "Denial of service via crafted HTTP/2 stream in net/http and golang.org/x/net",
+              "affected": [
+                {
+                  "package": {"ecosystem": "Go", "name": "golang.org/x/net"},
+                  "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.7.0"}]}],
+                  "ecosystem_specific": {
+                    "imports": [{"path": "golang.org/x/net/http2/hpack", "symbols": ["Decoder.Write"]}]
+                  }
+                }
+              ]
+            },
+            {
+              "id": "GO-2023-1988",
+              "aliases": ["CVE-2023-3978", "GHSA-2wrh-6pvc-2jm9"],
+              "summary": "Improper rendering of text nodes in golang.org/x/net/html"
+            }
+          ],
+          "groups": [
+            {
+              "ids": ["GO-2023-1571", "GHSA-vvpx-j8f3-3w6h"],
+              "aliases": ["CVE-2022-41723", "GHSA-vvpx-j8f3-3w6h", "GO-2023-1571"],
+              "experimentalAnalysis": {"GO-2023-1571": {"called": true, "unimportant": false}},
+              "max_severity": "7.5"
+            },
+            {
+              "ids": ["GO-2023-1988", "GHSA-2wrh-6pvc-2jm9"],
+              "aliases": ["CVE-2023-3978", "GHSA-2wrh-6pvc-2jm9", "GO-2023-1988"],
+              "experimentalAnalysis": {"GO-2023-1988": {"called": false, "unimportant": false}},
+              "max_severity": "6.1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": {"path": "/scan/checkout-0123456789ab/web/package-lock.json", "type": "lockfile"},
+      "packages": [
+        {
+          "package": {"name": "lodash", "version": "4.17.20", "ecosystem": "npm"},
+          "vulnerabilities": [{"id": "GHSA-35jh-r3h4-6jhm", "aliases": ["CVE-2021-23337"]}],
+          "groups": [
+            {
+              "ids": ["GHSA-35jh-r3h4-6jhm"],
+              "aliases": ["CVE-2021-23337", "GHSA-35jh-r3h4-6jhm"],
+              "max_severity": "7.2"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "experimental_config": {"licenses": {"summary": false, "allowlist": null}}
+}

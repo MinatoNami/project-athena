@@ -3,17 +3,24 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, ClassVar
+
+if TYPE_CHECKING:
+    from athena_executor.credentials import ApplyContext
 
 
 @dataclass(frozen=True)
 class ActionRequest:
     target: str
     parameters: Mapping[str, Any] = field(default_factory=dict)
+    context: ApplyContext | None = field(default=None, compare=False, repr=False)
 
 
 class Action(ABC):
     name: ClassVar[str]
+    reversible: ClassVar[bool] = True
+    health_window: timedelta = timedelta(0)
 
     @abstractmethod
     def plan(self, request: ActionRequest) -> Any: ...
@@ -26,3 +33,9 @@ class Action(ABC):
 
     @abstractmethod
     def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None: ...
+
+    def health(self, request: ActionRequest, plan: Any) -> bool:
+        return True
+
+    def observation(self, request: ActionRequest, plan: Any, applied: Any) -> Any:
+        return None

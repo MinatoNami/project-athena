@@ -182,3 +182,41 @@ func (c *Client) SubmitResult(r Result) error {
 	}
 	return c.do(req, nil)
 }
+
+func CanonicalJSON(value any) ([]byte, error) { return canonicalJSON(value) }
+
+func (c *Client) SignPayload(payload []byte) string {
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(c.PrivateKey, payload))
+}
+
+func (c *Client) GrantRevocations() ([]string, error) {
+	req, err := c.signed(http.MethodGet, "/api/v1/nodes/grant-revocations", nil)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Revoked []string `json:"revoked"`
+	}
+	if err := c.do(req, &out); err != nil {
+		return nil, err
+	}
+	return out.Revoked, nil
+}
+
+type GrantResult struct {
+	TaskID    string `json:"task_id"`
+	Payload   string `json:"payload"`
+	Signature string `json:"signature"`
+}
+
+func (c *Client) SubmitGrantResult(r GrantResult) error {
+	body, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	req, err := c.signed(http.MethodPost, "/api/v1/nodes/grant-results", body)
+	if err != nil {
+		return err
+	}
+	return c.do(req, nil)
+}
