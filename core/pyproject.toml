@@ -32,7 +32,7 @@ build-backend = "setuptools.build_meta"
 include = ["athena*"]
 
 [tool.setuptools.package-data]
-"athena.llm" = ["rules/*.toml", "policies/*.toml"]
+"athena.llm" = ["rules/*.toml", "rules/NOTICE-atr.md", "policies/*.toml"]
 
 [tool.ruff]
 line-length = 100

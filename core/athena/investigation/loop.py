@@ -145,6 +145,7 @@ class _Guard:
                     "ruleset": screening.ruleset,
                     "ruleset_version": screening.ruleset_version,
                     "ruleset_sha256": screening.ruleset_sha256,
+                    "rulesets": screening.rulesets,
                     "complete": screening.complete,
                     "matches": matches,
                 },
