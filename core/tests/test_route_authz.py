@@ -51,6 +51,9 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/cloud/accounts"),
     ("PUT", "/api/v1/cloud/accounts/{account_id}/credential"),
     ("DELETE", "/api/v1/cloud/accounts/{account_id}"),
+    ("POST", "/api/v1/detection/rules/{rule_id}/status"),
+    ("POST", "/api/v1/detection/findings/{finding_id}/suppress"),
+    ("POST", "/api/v1/detection/suppressions/{suppression_id}/revoke"),
 }
 
 MUTATION_WORDS = {"apply", "rotate", "block", "isolate", "revoke", "execute", "delete"}

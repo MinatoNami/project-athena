@@ -21,6 +21,7 @@ from athena.api.routers import (
     cloud,
     code,
     control,
+    detection,
     events,
     exports,
     findings,
@@ -96,6 +97,7 @@ def create_app() -> FastAPI:
         indicators.router,
         cloud.router,
         telemetry.router,
+        detection.router,
     ):
         app.include_router(r, prefix="/api/v1")
 
