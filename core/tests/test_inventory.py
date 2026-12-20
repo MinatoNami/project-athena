@@ -316,9 +316,13 @@ def test_inherited_freshness_is_judged_against_the_image_window(session):
 _STEADY = ObservedComponent(ecosystem="pypi", name="steady-dependency", version="1.0")
 
 
-def _absence_scan(session, asset, components, *, status="succeeded", tool="syft"):
+def _absence_scan(
+    session, asset, components, *, status="succeeded", tool="syft", conclusive=True
+):
     run = start_scan(session, asset=asset, kind="repository", tool=tool)
-    record_components(session, asset=asset, run=run, components=components)
+    record_components(
+        session, asset=asset, run=run, components=components, conclusive=conclusive
+    )
     finish_scan(session, run, status=status)
     session.flush()
     return run
@@ -404,11 +408,25 @@ def test_an_inconclusive_scan_never_closes_a_finding(session):
         assert finding.state == "unmatched", f"a complete scan after a {status} one left it open"
 
 
-def test_a_complete_scan_that_observed_nothing_closes_nothing(session):
-    asset, _, finding = _vulnerable_repo(session, f"empty-{uuid.uuid4().hex[:6]}")
+def test_a_valid_empty_scan_closes_a_removed_last_dependency(session):
+    asset, vulnerable, finding = _vulnerable_repo(session, f"empty-{uuid.uuid4().hex[:6]}")
+    _absence_scan(session, asset, [vulnerable])
+    assert finding.state == "discovered"
 
-    _absence_scan(session, asset, [])
+    run = _absence_scan(session, asset, [])
 
+    assert finding.state == "unmatched"
+    assert run.stats["findings_closed"] == 1
+
+
+def test_an_empty_scan_that_is_not_conclusive_closes_nothing(session):
+    asset, vulnerable, finding = _vulnerable_repo(session, f"malformed-{uuid.uuid4().hex[:6]}")
+    _absence_scan(session, asset, [vulnerable])
+
+    _absence_scan(session, asset, [], conclusive=False)
+    assert finding.state == "discovered"
+
+    _absence_scan(session, asset, [], status="partial")
     assert finding.state == "discovered"
 
 

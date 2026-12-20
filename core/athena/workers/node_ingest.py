@@ -153,9 +153,11 @@ def _system_info(session, *, asset: Asset, data: dict) -> dict[str, Any]:
 
 def _packages(session, *, asset: Asset, run, data: list) -> dict[str, Any]:
     components: list[ObservedComponent] = []
+    malformed = 0
     for pkg in data or []:
         name, version = pkg.get("name"), pkg.get("version")
         if not name or not version:
+            malformed += 1
             continue
         ecosystem = PACKAGE_ECOSYSTEM.get(pkg.get("source", ""), "generic")
         qualifiers = {k: v for k, v in (("arch", pkg.get("arch")),) if v}
@@ -168,7 +170,9 @@ def _packages(session, *, asset: Asset, run, data: list) -> dict[str, Any]:
                 purl=build_purl(ecosystem, name, version, qualifiers=qualifiers),
             )
         )
-    count = record_components(session, asset=asset, run=run, components=components)
+    count = record_components(
+        session, asset=asset, run=run, components=components, conclusive=malformed == 0
+    )
     return {"packages": count}
 
 

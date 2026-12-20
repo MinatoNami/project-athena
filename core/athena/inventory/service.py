@@ -163,6 +163,7 @@ def finish_scan(
 
 
 REMOVED_WITH_FINDINGS = "removed_components_with_findings"
+SCOPE_INVENTORIED = "scope_inventoried"
 
 
 def close_absent_findings(session: Session, run: ScanRun) -> int:
@@ -172,10 +173,7 @@ def close_absent_findings(session: Session, run: ScanRun) -> int:
 
     if run.status not in CONCLUSIVE or run.asset_id is None:
         return 0
-    observed_anything = session.execute(
-        select(AssetComponent.component_id).where(AssetComponent.scan_run_id == run.id).limit(1)
-    ).first()
-    if observed_anything is None:
+    if not (run.stats or {}).get(SCOPE_INVENTORIED):
         return 0
 
     removing_run = aliased(ScanRun)
@@ -259,6 +257,7 @@ def record_components(
     run: ScanRun,
     components: list[ObservedComponent],
     replace: bool = True,
+    conclusive: bool = True,
 ) -> int:
     seen: set[tuple[uuid.UUID, str]] = set()
     for observed in components:
@@ -288,6 +287,8 @@ def record_components(
         )
         seen.add((component.id, observed.scope))
 
+    if replace and conclusive:
+        run.stats = {**(run.stats or {}), SCOPE_INVENTORIED: True}
     if replace:
         removed = session.execute(
             text(
