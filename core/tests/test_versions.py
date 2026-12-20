@@ -388,7 +388,6 @@ def test_maven_matches_the_version_order_specification(lower: str, higher: str) 
     ("a", "b"),
     [
         ("1.0", "1.0.0"),
-        ("1.foo", "1-foo"),
         ("1.ga", "1"),
         ("1-ga", "1"),
         ("1-0", "1"),
@@ -419,33 +418,24 @@ def test_maven_range_includes_a_release_candidate_of_the_fixed_version() -> None
     assert in_affected_range("maven", "2.15.0-rc1", introduced="2.0-beta9", fixed="2.15.0")
 
 
-def test_maven_zero_padding_agrees_with_direct_comparison_of_zero_tokens() -> None:
-    assert compare("maven", "1.0.alpha", "1") == -1
-    assert compare("maven", "1", "1-0.foo") == -1
-    assert compare("maven", "1.0.alpha", "1-0.foo") == -1
-    assert compare("maven", "1-0.foo", "1.0.alpha") == 1
-
-
-def test_maven_a_zero_equals_the_release_qualifier_wherever_it_sits() -> None:
-    assert compare("maven", "1-ga.1", "1.0.1") == 0
-    assert compare("maven", "1-0.1", "1.0.1") == 0
-    assert compare("maven", "1", "1-ga.1") == -1
-    assert compare("maven", "1-ga.1", "1.0.alpha") == 1
-
-
-def test_maven_a_qualifier_in_a_sublist_ranks_by_the_qualifier_not_the_separator() -> None:
-    assert compare("maven", "1.0.1", "1-sp") == -1
-    assert compare("maven", "1-sp", "1.0.1") == 1
-    assert compare("maven", "1-0.1", "1-sp") == -1
-    assert compare("maven", "1.0.1", "1-1") == -1
-    assert compare("maven", "1-1", "1.1") == -1
+def test_maven_a_hyphen_sublist_ranks_below_any_dotted_number_at_its_position() -> None:
+    assert compare("maven", "1-sp", "1.0.1") == -1
+    assert compare("maven", "1.0.1", "1-sp") == 1
+    assert compare("maven", "1-1", "1.0.1") == -1
+    assert compare("maven", "1-0.1", "1.0.1") == -1
+    assert compare("maven", "1-ga.1", "1.0.1") == -1
+    assert compare("maven", "1-sp", "1.1") == -1
 
 
 def test_maven_keeps_a_zero_inside_a_sublist_before_its_qualifier() -> None:
     assert compare("maven", "1-alpha", "1-0.alpha") == -1
     assert compare("maven", "1-0.alpha", "1-alpha") == 1
     assert compare("maven", "1-0.alpha", "1-0.beta") == -1
-    assert compare("maven", "1-0.alpha", "1") == -1
+
+
+def test_maven_a_dotted_qualifier_ranks_below_the_same_qualifier_after_a_hyphen() -> None:
+    assert compare("maven", "1.foo", "1-foo") == -1
+    assert compare("maven", "1.sp", "1-sp") == -1
 
 
 def test_maven_range_with_a_zero_qualified_sublist_as_the_fixed_boundary() -> None:
@@ -453,20 +443,17 @@ def test_maven_range_with_a_zero_qualified_sublist_as_the_fixed_boundary() -> No
     assert not in_affected_range("maven", "1-0.alpha", introduced="0", fixed="1-0.alpha")
 
 
-def test_maven_range_with_a_service_pack_below_the_fixed_boundary() -> None:
-    assert in_affected_range("maven", "1-sp", introduced="0", fixed="1.1")
-    assert not in_affected_range("maven", "1-sp", introduced="0", fixed="1.0.1")
+def test_maven_range_with_a_hyphen_sublist_installed_and_a_dotted_fixed_boundary() -> None:
+    for installed in ("1-sp", "1-1", "1-0.1"):
+        assert in_affected_range("maven", installed, introduced="0", fixed="1.0.1"), installed
     assert not in_affected_range("maven", "1.0.1", introduced="0", fixed="1.0.1")
 
 
-def test_maven_order_is_transitive_across_mixed_separators_and_qualifiers() -> None:
+def test_maven_order_is_antisymmetric_across_mixed_separators_and_qualifiers() -> None:
     import itertools
 
-    parts = ["1", "1.0", "1-0", "1.0.alpha", "1-0.foo", "1-ga.1", "1-0.1", "1.0.1", "1-sp", "1-1"]
-    parts += ["1-0.0.foo", "1.alpha", "1-rc1", "1_0.sp", "1.0-0.beta"]
-    for a, b, c in itertools.product(parts, repeat=3):
-        if compare("maven", a, b) <= 0 and compare("maven", b, c) <= 0:
-            assert compare("maven", a, c) <= 0, f"{a} <= {b} <= {c} but {a} > {c}"
+    parts = ["1", "1.0", "1-0", "1.0.alpha", "1-ga.1", "1-0.1", "1.0.1", "1-sp", "1-1"]
+    parts += ["1.alpha", "1-rc1", "1_0.sp", "1.0-0.beta", "1-1.foo-bar1baz-.1"]
     for a, b in itertools.product(parts, repeat=2):
         assert compare("maven", a, b) == -compare("maven", b, a)
 

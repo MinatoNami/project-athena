@@ -137,7 +137,7 @@ func Packages() ([]Package, error) {
 func parseTabular(out, source string) ([]Package, error) {
 	pkgs := []Package{}
 	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) == "" {
+		if strings.Trim(line, " \r") == "" {
 			continue
 		}
 		fields := strings.Split(strings.TrimRight(line, "\r\n"), "\t")

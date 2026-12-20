@@ -1,80 +1,108 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-DOT = "."
-HYPHEN = "-"
+from dataclasses import dataclass, field
 
 KNOWN_QUALIFIERS = ("alpha", "beta", "milestone", "rc", "snapshot", "", "sp")
 QUALIFIER_ALIASES = {"ga": "", "final": "", "release": "", "cr": "rc"}
 SHORT_QUALIFIERS = {"a": "alpha", "b": "beta", "m": "milestone"}
-SEPARATORS = {".": DOT, "-": HYPHEN, "_": HYPHEN}
+RELEASE_RANK = (KNOWN_QUALIFIERS.index(""), "")
 
 
 class InvalidVersion(ValueError):
     pass
 
 
-@dataclass(frozen=True)
-class _Token:
-    separator: str
-    value: int | str
+@dataclass
+class _Int:
+    value: int
 
-    @property
-    def numeric(self) -> bool:
-        return isinstance(self.value, int)
 
-    @property
-    def null(self) -> bool:
-        return self.value == 0 or self.value == ""
+@dataclass
+class _Str:
+    value: str
+
+
+@dataclass
+class _List:
+    items: list[_Item] = field(default_factory=list)
+
+
+_Item = _Int | _Str | _List
 
 
 def _is_ascii_digit(char: str) -> bool:
     return "0" <= char <= "9"
 
 
-def _token(separator: str, text: str, followed_by_digit: bool) -> _Token:
-    if not text:
-        return _Token(separator, 0)
-    if _is_ascii_digit(text[0]):
-        return _Token(separator, int(text))
+def _item(is_digit: bool, text: str, followed_by_digit: bool) -> _Item:
+    if is_digit:
+        return _Int(int(text))
     if followed_by_digit and text in SHORT_QUALIFIERS:
-        return _Token(separator, SHORT_QUALIFIERS[text])
-    return _Token(separator, QUALIFIER_ALIASES.get(text, text))
+        return _Str(SHORT_QUALIFIERS[text])
+    return _Str(QUALIFIER_ALIASES.get(text, text))
 
 
-def _split(version: str) -> list[_Token]:
+def _is_null(item: _Item) -> bool:
+    if isinstance(item, _Int):
+        return item.value == 0
+    if isinstance(item, _Str):
+        return item.value == ""
+    return not item.items
+
+
+def _normalize(items: list[_Item]) -> None:
+    for index in range(len(items) - 1, -1, -1):
+        if _is_null(items[index]):
+            del items[index]
+        elif not isinstance(items[index], _List):
+            break
+
+
+def _parse(version: str) -> _List:
     text = version.strip().lower()
     if not text:
         raise InvalidVersion("An empty string is not a Maven version")
-    tokens: list[_Token] = []
-    separator = DOT
+    root = _List()
+    current = root
+    stack = [root]
+    is_digit = False
     start = 0
+
+    def descend() -> _List:
+        child = _List()
+        current.items.append(child)
+        stack.append(child)
+        return child
+
     for index, char in enumerate(text):
-        if char in SEPARATORS:
-            tokens.append(_token(separator, text[start:index], False))
-            separator = SEPARATORS[char]
+        if char == ".":
+            current.items.append(
+                _Int(0) if index == start else _item(is_digit, text[start:index], False)
+            )
             start = index + 1
-        elif index > start and _is_ascii_digit(char) != _is_ascii_digit(text[index - 1]):
-            tokens.append(_token(separator, text[start:index], _is_ascii_digit(char)))
-            separator = HYPHEN
-            start = index
-    tokens.append(_token(separator, text[start:], False))
-    return tokens
-
-
-def _trim(tokens: list[_Token]) -> list[_Token]:
-    groups: list[list[_Token]] = []
-    for token in tokens:
-        if token.separator == HYPHEN or not groups:
-            groups.append([])
-        groups[-1].append(token)
-    trimmed: list[_Token] = []
-    for group in groups:
-        while group and group[-1].null:
-            group.pop()
-        trimmed.extend(group)
-    return trimmed
+        elif char in "-_":
+            current.items.append(
+                _Int(0) if index == start else _item(is_digit, text[start:index], False)
+            )
+            start = index + 1
+            current = descend()
+        elif _is_ascii_digit(char):
+            if not is_digit and index > start:
+                current.items.append(_item(False, text[start:index], True))
+                start = index
+                current = descend()
+            is_digit = True
+        else:
+            if is_digit and index > start:
+                current.items.append(_item(True, text[start:index], False))
+                start = index
+                current = descend()
+            is_digit = False
+    if len(text) > start:
+        current.items.append(_item(is_digit, text[start:], False))
+    for node in reversed(stack):
+        _normalize(node.items)
+    return root
 
 
 def _qualifier_rank(value: str) -> tuple[int, str]:
@@ -83,32 +111,39 @@ def _qualifier_rank(value: str) -> tuple[int, str]:
     return len(KNOWN_QUALIFIERS), value
 
 
-def _sort_key(token: _Token) -> tuple[int, int, str, int]:
-    if token.null:
-        return 0, KNOWN_QUALIFIERS.index(""), "", 0
-    if not token.numeric:
-        index, text = _qualifier_rank(str(token.value))
-        return 0, index, text, 0
-    return (2 if token.separator == DOT else 1), 0, "", int(token.value)
-
-
 def _sign(a: object, b: object) -> int:
     return (a > b) - (a < b)
 
 
-NULL_TOKEN = _Token(DOT, 0)
-
-
-def canonical_tokens(version: str) -> list[_Token]:
-    return _trim(_split(version))
-
-
-def compare(a: str, b: str) -> int:
-    left, right = canonical_tokens(a), canonical_tokens(b)
-    for index in range(max(len(left), len(right))):
-        x = left[index] if index < len(left) else NULL_TOKEN
-        y = right[index] if index < len(right) else NULL_TOKEN
-        result = _sign(_sort_key(x), _sort_key(y))
+def _compare_items(left: _Item | None, right: _Item | None) -> int:
+    if left is None:
+        return 0 if right is None else -_compare_items(right, None)
+    if isinstance(left, _Int):
+        if right is None:
+            return 0 if left.value == 0 else 1
+        if isinstance(right, _Int):
+            return _sign(left.value, right.value)
+        return 1
+    if isinstance(left, _Str):
+        if right is None:
+            return _sign(_qualifier_rank(left.value), RELEASE_RANK)
+        if isinstance(right, _Str):
+            return _sign(_qualifier_rank(left.value), _qualifier_rank(right.value))
+        return -1
+    if right is None:
+        return 0 if not left.items else _compare_items(left.items[0], None)
+    if isinstance(right, _Int):
+        return -1
+    if isinstance(right, _Str):
+        return 1
+    for index in range(max(len(left.items), len(right.items))):
+        x = left.items[index] if index < len(left.items) else None
+        y = right.items[index] if index < len(right.items) else None
+        result = _compare_items(x, y)
         if result:
             return result
     return 0
+
+
+def compare(a: str, b: str) -> int:
+    return _compare_items(_parse(a), _parse(b))

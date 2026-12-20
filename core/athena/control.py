@@ -109,6 +109,7 @@ def resume_investigation(session: Session, finding_id: uuid.UUID) -> bool:
 
 
 def cancel_investigation(session: Session, finding_id: uuid.UUID) -> list[uuid.UUID]:
+    lock_controls(session, exclusive=True)
     rows = session.execute(
         text(
             """

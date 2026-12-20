@@ -30,6 +30,21 @@ func TestParseTabularKeepsTabBoundariesSoAMissingNameIsRejected(t *testing.T) {
 	}
 }
 
+func TestParseTabularRejectsADelimiterOnlyRow(t *testing.T) {
+	for _, out := range []string{"\t\t\n", "\t\n", "\t\t", "openssl\t3.0\n\t\t\n"} {
+		if _, err := parseTabular(out, "deb"); err == nil {
+			t.Fatalf("row %q must fail the whole result", out)
+		}
+	}
+}
+
+func TestParseTabularSkipsBlankLinesWithoutDelimiters(t *testing.T) {
+	pkgs, err := parseTabular("\n  \r\nopenssl\t3.0\n\n", "deb")
+	if err != nil || len(pkgs) != 1 {
+		t.Fatalf("got %v %v", pkgs, err)
+	}
+}
+
 func TestParseTabularAcceptsAWindowsLineEndingAndAMissingArch(t *testing.T) {
 	pkgs, err := parseTabular("openssl\t3.0\tamd64\r\nzlib\t1.2\n", "deb")
 	if err != nil || len(pkgs) != 2 {

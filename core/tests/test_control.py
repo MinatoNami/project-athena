@@ -472,6 +472,44 @@ def test_cancel_removes_a_pending_triage_too(session, finding):
     assert session.get(Job, triage_job) is None
 
 
+def test_cancel_removes_a_triage_job_that_is_still_uncommitted_when_cancel_starts(
+    session, finding
+):
+    import threading
+    import time
+
+    from athena.control import lock_controls
+    from athena.db.base import session_scope
+    from athena.db.models import Job
+
+    result: dict = {}
+
+    def cancel() -> None:
+        with session_scope() as other:
+            result["removed"] = cancel_investigation(other, finding.id)
+
+    with session_scope() as triaging:
+        lock_controls(triaging, exclusive=False)
+        triage_job = _triage_job(triaging, finding.id)
+        worker = threading.Thread(target=cancel)
+        worker.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            waiting = session.execute(
+                text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+            ).scalar()
+            session.rollback()
+            if waiting:
+                break
+            time.sleep(0.02)
+        assert waiting
+        assert "removed" not in result
+    worker.join(timeout=10)
+    assert result["removed"] == [triage_job]
+    session.expire_all()
+    assert session.get(Job, triage_job) is None
+
+
 def test_triage_halted_after_claim_writes_no_verdict_and_keeps_the_job(
     session, sweep_ready, monkeypatch
 ):
