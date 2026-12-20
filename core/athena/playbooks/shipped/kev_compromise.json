@@ -4,11 +4,17 @@
   "id": "playbook--c3e2e659-0781-44ed-a05c-ff47189c4eb2",
   "name": "KEV compromise",
   "description": "A vulnerability on CISA's Known Exploited Vulnerabilities list affects an asset. Assess whether the asset was compromised, then contain it. Containment is a proposal that a human approves, never automatic.",
-  "playbook_types": ["mitigation", "investigation"],
+  "playbook_types": [
+    "mitigation",
+    "investigation"
+  ],
   "created_by": "identity--b5ed9555-f0e0-4769-949b-4fb17df0ddad",
   "created": "2026-12-21T00:00:00Z",
-  "modified": "2026-12-21T00:00:00Z",
-  "labels": ["athena", "kev"],
+  "modified": "2026-12-22T00:00:00Z",
+  "labels": [
+    "athena",
+    "kev"
+  ],
   "extension_definitions": {
     "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
       "type": "extension-definition",
@@ -50,7 +56,10 @@
       "step_extensions": {
         "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
           "d3fend": "D3-PA",
-          "outputs": ["compromised", "containerised"]
+          "outputs": [
+            "compromised",
+            "containerised"
+          ]
         }
       },
       "on_success": "if-condition--3d955ad8-a337-4af9-9be9-ed469f953b3a"
@@ -89,21 +98,25 @@
     },
     "action--b79a1fdf-9bc1-4853-a99d-d9a4587fb05d": {
       "type": "action",
-      "name": "Block inbound traffic to the host",
+      "name": "Block the attacker's address on the host",
       "agent": "organization--1a6cdb1c-cdcb-48df-85c3-3249b5ad6048",
       "commands": [
         {
           "type": "athena-executor",
-          "command": "host.firewall_block"
+          "command": "indicator.block"
         }
       ],
       "step_extensions": {
         "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
           "d3fend": "D3-ITF",
-          "target": "finding.node"
+          "target": "finding.node",
+          "parameters": {
+            "direction": "inbound"
+          }
         }
       },
-      "on_success": "end--6cafd198-7fbb-4996-a1cf-8815bde7ab9a"
+      "on_success": "end--6cafd198-7fbb-4996-a1cf-8815bde7ab9a",
+      "description": "The operator supplies the indicator seen in the assessment; the planner refuses Athena's own addresses and anything wider than a /16 or /48."
     },
     "action--a7b559c7-46ab-4840-af18-0edccf8ed709": {
       "type": "action",

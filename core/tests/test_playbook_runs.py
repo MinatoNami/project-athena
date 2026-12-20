@@ -23,10 +23,14 @@ MALICIOUS = "playbook--61fb045e-562f-4f9c-a69b-1f2477138a3a"
 KEV = "playbook--c3e2e659-0781-44ed-a05c-ff47189c4eb2"
 
 
-def _wipe(engine):
+def _wipe(engine, finding_id=None):
     with engine.begin() as connection:
         connection.execute(text("DELETE FROM playbook_run"))
         connection.execute(text("DELETE FROM playbook_version"))
+        connection.execute(text("DELETE FROM approval_proposal"))
+        connection.execute(
+            text("DELETE FROM patch_workspace WHERE finding_id = :id"), {"id": finding_id}
+        )
         connection.execute(
             text("DELETE FROM notification WHERE group_key LIKE 'change.pending_approval:%'")
         )
@@ -49,7 +53,7 @@ def finding(engine):
             text("UPDATE finding SET fixed_version = '1.0.1' WHERE id = :id"), {"id": made[0]}
         )
     yield made[0]
-    _wipe(engine)
+    _wipe(engine, made[0])
     drop_finding(engine, made)
 
 
@@ -242,61 +246,77 @@ def test_parallel_branches_join_before_continuing(engine, admin, operator, findi
 
 
 def test_a_shipped_playbook_blocks_on_an_action_core_cannot_plan_yet(engine, operator, finding):
+    run = _start(operator, finding, playbook_id=KEV)
+    assess = next(s for s in run["steps"] if s["name"] == "Assess")
+    run = _complete(operator, run, assess["step_id"], compromised=True, containerised=True).json()
+    isolate = next(s for s in run["steps"] if s["action"] == "host.container_isolate")
+    assert isolate["state"] == "blocked"
+    assert "no deterministic dry run" in isolate["reason"]
+    assert run["state"] == "active"
+    assert _count(engine, "SELECT count(*) FROM change_record") == 0
+
+
+def test_a_step_without_its_target_blocks_rather_than_guessing(engine, operator, finding):
+    run = _start(operator, finding, playbook_id=KEV)
+    assess = next(s for s in run["steps"] if s["name"] == "Assess")
+    run = _complete(operator, run, assess["step_id"], compromised=True, containerised=False).json()
+    block = next(s for s in run["steps"] if s["action"] == "indicator.block")
+    assert block["state"] == "blocked"
+    assert block["reason"] == "the finding has no node to act on"
+
+
+SLACK_ROTATION = {
+    "provider": "slack",
+    "credential": "slack-bot",
+    "credentials": ["slack-bot"],
+    "egress": ["slack.com:443"],
+    "owner_confirmed_by": "Dana, service owner",
+    "replacement_confirmed": True,
+}
+
+
+def _parameters(client, run, step_id, parameters):
+    return client.post(
+        f"/api/v1/playbooks/runs/{run['id']}/steps/{step_id}/parameters",
+        json={"parameters": parameters},
+    )
+
+
+def test_rotation_is_proposed_once_the_operator_supplies_its_parameters(engine, operator, finding):
     run = _start(operator, finding, playbook_id=MALICIOUS)
     assess = next(s for s in run["steps"] if s["name"] == "Assess")
     run = _complete(operator, run, assess["step_id"], exposed_secrets=True).json()
     rotate = next(s for s in run["steps"] if s["action"] == "secret.rotate")
     assert rotate["state"] == "blocked"
-    assert "no deterministic dry run" in rotate["reason"]
-    hunt = next(s for s in run["steps"] if ".pth" in s["name"])
-    assert hunt["state"] == "awaiting_operator"
-    assert run["state"] == "active"
-    assert _count(engine, "SELECT count(*) FROM change_record") == 0
-
-
-def test_a_shipped_playbook_proposes_once_a_planner_exists(engine, monkeypatch, operator, finding):
-    from athena.approvals import plans
-
-    def planner(target, parameters):
-        return {"action": "fake", "target": target, "parameters": dict(parameters)}
-
-    run = _start(operator, finding, playbook_id=MALICIOUS)
-    assess = next(s for s in run["steps"] if s["name"] == "Assess")
-    run = _complete(operator, run, assess["step_id"], exposed_secrets=True).json()
-    monkeypatch.setitem(plans.PLANNERS, "secret.rotate", planner)
-    monkeypatch.setitem(plans.PLANNERS, "package.pin", planner)
-    run = operator.post(f"/api/v1/playbooks/runs/{run['id']}/advance").json()
-    rotate = next(s for s in run["steps"] if s["action"] == "secret.rotate")
+    assert "the proposal was refused" in rotate["reason"]
+    incomplete = _parameters(operator, run, rotate["step_id"], {"provider": "slack"}).json()
+    assert _step(incomplete, rotate["step_id"])["state"] == "blocked"
+    run = _parameters(operator, run, rotate["step_id"], SLACK_ROTATION).json()
+    rotate = _step(run, rotate["step_id"])
     assert rotate["state"] == "proposed"
-    hunt = next(s for s in run["steps"] if ".pth" in s["name"])
-    run = _complete(operator, run, hunt["step_id"], found_pth_hooks=False).json()
-    _settle_record(engine, rotate["proposal_id"], "verified")
-    run = operator.post(f"/api/v1/playbooks/runs/{run['id']}/advance").json()
-    pin = next(s for s in run["steps"] if s["action"] == "package.pin")
-    assert pin["state"] == "proposed"
-    with engine.connect() as connection:
-        parameters = connection.execute(
-            text(
-                "SELECT c.parameters FROM change_record c JOIN approval_proposal p "
-                "ON p.change_record_id = c.id WHERE p.id = :p"
-            ),
-            {"p": uuid.UUID(pin["proposal_id"])},
-        ).scalar_one()
-    assert parameters["version"] == "1.0.1"
-    assert parameters["ecosystem"] == "pypi"
+    proposal = operator.get(f"/api/v1/approvals/proposals/{rotate['proposal_id']}").json()
+    assert proposal["change_record"]["action"] == "secret.rotate"
+    assert proposal["change_record"]["target"] == f"finding:{finding}"
+    assert proposal["change_record"]["state"] == "proposed"
+    assert proposal["change_record"]["dry_run_output"]["reversible"] is False
+    assert _count(engine, "SELECT count(*) FROM approval_grant") == 0
+    again = _parameters(operator, run, rotate["step_id"], SLACK_ROTATION)
+    assert again.status_code == 409
 
 
-def test_a_missing_placeholder_value_blocks_rather_than_guessing(
-    engine, monkeypatch, operator, finding
-):
-    from athena.approvals import plans
+def test_supplied_parameters_cannot_override_the_playbook(operator, finding):
+    run = _start(operator, finding, playbook_id=KEV)
+    assess = next(s for s in run["steps"] if s["name"] == "Assess")
+    run = _complete(operator, run, assess["step_id"], compromised=True, containerised=False).json()
+    block = next(s for s in run["steps"] if s["action"] == "indicator.block")
+    answer = _parameters(
+        operator, run, block["step_id"], {"indicator": "1.2.3.4/32", "direction": "outbound"}
+    )
+    assert answer.status_code == 422
+    assert "fixes" in answer.json()["detail"]
 
-    with engine.begin() as connection:
-        connection.execute(
-            text("UPDATE finding SET fixed_version = NULL WHERE id = :id"), {"id": finding}
-        )
-    monkeypatch.setitem(plans.PLANNERS, "package.pin", lambda t, p: {"t": t, "p": dict(p)})
-    monkeypatch.setitem(plans.PLANNERS, "secret.rotate", lambda t, p: {"t": t})
+
+def test_the_pin_waits_for_a_patch_workspace(engine, operator, finding):
     run = _start(operator, finding, playbook_id=MALICIOUS)
     assess = next(s for s in run["steps"] if s["name"] == "Assess")
     run = _complete(operator, run, assess["step_id"], exposed_secrets=False).json()
@@ -304,7 +324,28 @@ def test_a_missing_placeholder_value_blocks_rather_than_guessing(
     run = _complete(operator, run, hunt["step_id"], found_pth_hooks=False).json()
     pin = next(s for s in run["steps"] if s["action"] == "package.pin")
     assert pin["state"] == "blocked"
-    assert "fixed_version" in pin["reason"]
+    assert "patch workspace" in pin["reason"]
+    answer = _parameters(operator, run, pin["step_id"], {"package": "x"})
+    assert answer.status_code == 409
+
+
+def test_a_missing_placeholder_value_blocks_rather_than_guessing(engine, admin, operator, finding):
+    from athena.playbooks.model import ATHENA_EXTENSION
+    from tests.playbook_support import executor_step, linear, sid
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE finding SET fixed_version = NULL WHERE id = :id"), {"id": finding}
+        )
+    step = executor_step("secret.validate", target="finding")
+    step["step_extensions"][ATHENA_EXTENSION]["parameters"] = {
+        "credential": "${finding.fixed_version}"
+    }
+    key = sid("action")
+    doc, _ = linear((key, step))
+    run = _start(operator, finding, playbook_version_id=_import(admin, doc)["id"])
+    assert _step(run, key)["state"] == "blocked"
+    assert "${finding.fixed_version}" in _step(run, key)["reason"]
 
 
 def test_the_kev_playbook_contains_through_a_proposal(engine, monkeypatch, operator, finding):
@@ -443,3 +484,196 @@ def test_tracecat_export_posts_the_run_when_configured(engine, monkeypatch, oper
         )
         == 1
     )
+
+
+def _sweep(role_engines):
+    from sqlalchemy.orm import Session
+
+    from athena.db.roles import SCHEDULER
+    from athena.playbooks.engine import sweep
+
+    with Session(role_engines[SCHEDULER]) as session:
+        counts = sweep(session)
+        session.commit()
+    return counts
+
+
+def _audits(engine, action, run_id):
+    return _count(
+        engine,
+        "SELECT count(*) FROM audit_event WHERE action = :a AND subject = :s",
+        a=action,
+        s=f"playbook_run:{run_id}",
+    )
+
+
+def _run(operator, run_id):
+    return operator.get(f"/api/v1/playbooks/runs/{run_id}").json()
+
+
+def test_a_verified_change_advances_the_run_without_a_request(
+    engine, role_engines, admin, operator, finding
+):
+    doc, ids = gated()
+    run = _start(operator, finding, playbook_version_id=_import(admin, doc)["id"])
+    run = _complete(operator, run, ids["assess"], compromised=True).json()
+    assert _sweep(role_engines) == {"advanced": 0, "errors": 0}
+    _settle_record(engine, _step(run, ids["act"])["proposal_id"], "verified")
+    assert _sweep(role_engines) == {"advanced": 1, "errors": 0}
+    run = _run(operator, run["id"])
+    assert _step(run, ids["act"])["state"] == "completed"
+    assert run["state"] == "completed"
+    assert _audits(engine, "PLAYBOOK_STEP_SETTLED", run["id"]) == 1
+    with engine.connect() as connection:
+        actor = connection.execute(
+            text(
+                "SELECT actor FROM audit_event WHERE action = 'PLAYBOOK_STEP_SETTLED' "
+                "AND subject = :s"
+            ),
+            {"s": f"playbook_run:{run['id']}"},
+        ).scalar_one()
+    assert actor == "system:playbooks"
+    assert _sweep(role_engines) == {"advanced": 0, "errors": 0}
+    assert _audits(engine, "PLAYBOOK_STEP_SETTLED", run["id"]) == 1
+
+
+@pytest.mark.parametrize("state", ["failed", "rolled_back", "cancelled", "needs_human"])
+def test_a_settled_failure_fails_the_run_without_a_request(
+    engine, role_engines, admin, operator, finding, state
+):
+    doc, ids = gated()
+    run = _start(operator, finding, playbook_version_id=_import(admin, doc)["id"])
+    run = _complete(operator, run, ids["assess"], compromised=True).json()
+    _settle_record(engine, _step(run, ids["act"])["proposal_id"], state)
+    assert _sweep(role_engines)["advanced"] == 1
+    run = _run(operator, run["id"])
+    assert run["state"] == "failed"
+    assert _step(run, ids["act"])["reason"] == f"the change record is {state}"
+
+
+def test_a_change_still_in_flight_is_left_alone(engine, role_engines, admin, operator, finding):
+    doc, ids = gated()
+    run = _start(operator, finding, playbook_version_id=_import(admin, doc)["id"])
+    run = _complete(operator, run, ids["assess"], compromised=True).json()
+    _settle_record(engine, _step(run, ids["act"])["proposal_id"], "approved")
+    assert _sweep(role_engines)["advanced"] == 0
+    assert _step(_run(operator, run["id"]), ids["act"])["state"] == "proposed"
+
+
+def test_a_withdrawn_proposal_fails_the_run_without_a_request(
+    engine, role_engines, admin, operator, finding
+):
+    doc, ids = gated()
+    run = _start(operator, finding, playbook_version_id=_import(admin, doc)["id"])
+    run = _complete(operator, run, ids["assess"], compromised=True).json()
+    proposal_id = _step(run, ids["act"])["proposal_id"]
+    assert operator.post(f"/api/v1/approvals/proposals/{proposal_id}/withdraw").status_code == 200
+    _sweep(role_engines)
+    assert _run(operator, run["id"])["state"] == "failed"
+
+
+def test_the_scheduler_readies_the_next_change_but_never_proposes_it(
+    engine, role_engines, admin, operator, finding
+):
+    from tests.playbook_support import executor_step, linear, sid
+
+    first, second = sid("action"), sid("action")
+    doc, _ = linear((first, executor_step("noop")), (second, executor_step("noop")))
+    run = _start(operator, finding, playbook_version_id=_import(admin, doc)["id"])
+    _settle_record(engine, _step(run, first)["proposal_id"], "verified")
+    records = _count(engine, "SELECT count(*) FROM change_record")
+    _sweep(role_engines)
+    run = _run(operator, run["id"])
+    assert _step(run, second)["state"] == "ready"
+    assert _count(engine, "SELECT count(*) FROM change_record") == records
+    assert _audits(engine, "PLAYBOOK_STEP_READY", run["id"]) == 1
+    run = operator.post(f"/api/v1/playbooks/runs/{run['id']}/advance").json()
+    assert _step(run, second)["state"] == "proposed"
+    assert _count(engine, "SELECT count(*) FROM change_record") == records + 1
+
+
+def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
+    engine, role_engines, operator, finding
+):
+    from athena.remediation import workspace as ws
+    from athena.remediation.upgrade import Upgrade
+
+    run = _start(operator, finding, playbook_id=MALICIOUS)
+    assess = next(s for s in run["steps"] if s["name"] == "Assess")
+    run = _complete(operator, run, assess["step_id"], exposed_secrets=False).json()
+    hunt = next(s for s in run["steps"] if ".pth" in s["name"])
+    run = _complete(operator, run, hunt["step_id"], found_pth_hooks=False).json()
+    pin = next(s for s in run["steps"] if s["action"] == "package.pin")
+    assert pin["state"] == "blocked"
+
+    with engine.connect() as connection:
+        found = connection.execute(
+            text(
+                "SELECT f.asset_id, c.name, c.version FROM finding f "
+                "JOIN component c ON c.id = f.component_id WHERE f.id = :id"
+            ),
+            {"id": finding},
+        ).one()
+    repository = "https://github.com/example/service"
+    diff = f"--- a/r.txt\n+++ b/r.txt\n-{found.name}==1.0\n+{found.name}==1.0.1\n"
+    upgrade = Upgrade("pypi", found.name, "1.0", "1.0.1", exact=True)
+    branch = ws.branch_name(upgrade)
+    plan = ws.pin_dry_run_plan(
+        repository=repository, branch=branch, diff_sha256=ws.diff_digest(diff), upgrade=upgrade
+    )
+    workspace_id = uuid.uuid4()
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO patch_workspace (id, finding_id, asset_id, requested_by, status, "
+                "repository, branch, ecosystem, package, from_version, to_version, "
+                "advisory_revision, diff, diff_sha256, test_outcome, scope_ok, dry_run, digest) "
+                "VALUES (:id, :finding, :asset, 'user:x', :status, :repo, :branch, 'pypi', "
+                ":package, '1.0', '1.0.1', 1, :diff, :sha, 'passed', true, "
+                "CAST(:plan AS jsonb), :digest)"
+            ),
+            {
+                "id": workspace_id,
+                "finding": finding,
+                "asset": found.asset_id,
+                "status": ws.PROPOSED,
+                "repo": repository,
+                "branch": branch,
+                "package": found.name,
+                "diff": diff,
+                "sha": ws.diff_digest(diff),
+                "plan": json.dumps(plan),
+                "digest": ws.plan_digest(plan),
+            },
+        )
+    made = operator.post(f"/api/v1/approvals/proposals/from-workspace/{workspace_id}")
+    assert made.status_code == 201, made.text
+    assert made.json()["change_record"]["action"] == "package.pin"
+    assert _sweep(role_engines)["advanced"] == 1
+    pin = _step(_run(operator, run["id"]), pin["step_id"])
+    assert pin["state"] == "proposed"
+    assert pin["proposal_id"] == made.json()["id"]
+    assert _audits(engine, "PLAYBOOK_STEP_LINKED", run["id"]) == 1
+    assert _sweep(role_engines)["advanced"] == 0
+
+
+def test_the_scheduler_runs_the_playbook_sweep():
+    from athena.workers import scheduler
+
+    calls = []
+
+    def fake(session, *, limit):
+        calls.append(limit)
+        return {"advanced": 0, "errors": 0}
+
+    import athena.playbooks.engine as engine_module
+
+    original = engine_module.sweep
+    engine_module.sweep = fake
+    try:
+        last: dict[str, float] = {}
+        scheduler._sweep_playbooks(None, last, 10**9)
+        scheduler._sweep_playbooks(None, last, 10**9 + 1)
+    finally:
+        engine_module.sweep = original
+    assert calls == [scheduler.PLAYBOOK_SWEEP_BATCH]

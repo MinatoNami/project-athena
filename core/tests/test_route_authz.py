@@ -64,6 +64,7 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/playbooks/runs"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/advance"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/steps/{step_id}/complete"),
+    ("POST", "/api/v1/playbooks/runs/{run_id}/steps/{step_id}/parameters"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/export/tracecat"),
     ("POST", "/api/v1/reports/{event_id}/stages/{stage}/submitted"),
 }

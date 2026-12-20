@@ -54,6 +54,8 @@ IMAGE_SWEEP_INTERVAL = 600
 TRIAGE_SWEEP_INTERVAL = 120
 COMPROMISE_SWEEP_INTERVAL = 600
 IDEMPOTENCY_SWEEP_INTERVAL = 3600
+PLAYBOOK_SWEEP_INTERVAL = 60
+PLAYBOOK_SWEEP_BATCH = 50
 COMPROMISE_SWEEP_BATCH = 50
 
 
@@ -262,6 +264,18 @@ def _sweep_idempotency_keys(session, last_run: dict[str, float], now: float) -> 
         log.info("scheduler.idempotency_keys_swept", removed=removed)
 
 
+def _sweep_playbooks(session, last_run: dict[str, float], now: float) -> None:
+    if now - last_run.get("playbook-sweep", 0) < PLAYBOOK_SWEEP_INTERVAL:
+        return
+    last_run["playbook-sweep"] = now
+
+    from athena.playbooks.engine import sweep
+
+    counts = sweep(session, limit=PLAYBOOK_SWEEP_BATCH)
+    if counts["advanced"] or counts["errors"]:
+        log.info("scheduler.playbooks_advanced", **counts)
+
+
 def run() -> None:
     def handle(signum, _frame):
         log.info("shutdown.signal", signal=signum)
@@ -291,6 +305,7 @@ def run() -> None:
                 _sweep_images(session, last_run, now)
                 _sweep_triage(session, last_run, now)
                 _sweep_compromise_assessments(session, last_run, now)
+                _sweep_playbooks(session, last_run, now)
                 for name, interval, kind, payload in (*SCHEDULE, *csaf_schedule()):
                     if now - last_run.get(name, 0) < interval:
                         continue
