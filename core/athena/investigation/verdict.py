@@ -12,7 +12,12 @@ SIGNAL_NAMES = [
     "authentication_required",
     "compensating_controls",
     "reachable_in_code",
+    "untrusted_instructions",
 ]
+
+SYSTEM_SIGNALS = frozenset({"untrusted_instructions"})
+
+MODEL_SIGNAL_NAMES = [name for name in SIGNAL_NAMES if name not in SYSTEM_SIGNALS]
 
 _SIGNAL_SCHEMA = {
     "type": "object",
@@ -37,8 +42,8 @@ VERDICT_SCHEMA: dict[str, Any] = {
     "properties": {
         "signals": {
             "type": "object",
-            "properties": {name: _SIGNAL_SCHEMA for name in SIGNAL_NAMES},
-            "required": SIGNAL_NAMES,
+            "properties": {name: _SIGNAL_SCHEMA for name in MODEL_SIGNAL_NAMES},
+            "required": MODEL_SIGNAL_NAMES,
             "additionalProperties": False,
         },
         "verdict": {"type": "string", "enum": ["applicable", "not_applicable", "uncertain"]},
@@ -112,6 +117,9 @@ def parse_verdict(
     signals: dict[str, Signal] = {}
 
     for name in SIGNAL_NAMES:
+        if name in SYSTEM_SIGNALS:
+            signals[name] = _system_signal(established, name)
+            continue
         raw = (payload.get("signals") or {}).get(name) or {}
         try:
             confidence = float(raw.get("confidence", 0.0))
@@ -169,9 +177,9 @@ def parse_verdict(
 
     uncertainties = [str(u)[:500] for u in (payload.get("uncertainties") or [])][:10]
 
-    if len(corrections) >= len(SIGNAL_NAMES) / 2 and verdict != "uncertain":
+    if len(corrections) >= len(MODEL_SIGNAL_NAMES) / 2 and verdict != "uncertain":
         corrections.append(
-            f"{len(corrections)} of {len(SIGNAL_NAMES)} signals were unfounded — "
+            f"{len(corrections)} of {len(MODEL_SIGNAL_NAMES)} signals were unfounded — "
             "verdict forced to uncertain"
         )
         verdict, verdict_confidence = "uncertain", min(verdict_confidence, 0.3)
@@ -195,6 +203,12 @@ def parse_verdict(
         uncertainties=uncertainties[:10],
         corrections=corrections,
     )
+
+
+def _system_signal(established: dict[str, Any], name: str) -> Signal:
+    if established.get(name, "unknown") == "unknown":
+        return Signal(value="unknown", confidence=0.0, evidence=[])
+    return Signal(value=established[name], confidence=1.0, evidence=["system of record"])
 
 
 def _supports_dismissal(signals: dict[str, Signal]) -> bool:
