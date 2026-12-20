@@ -27,3 +27,13 @@ Athena must not add a third-party OpenPGP library without a reason, and it must 
 - Pinning trusts the provider's own metadata. An attacker who controls the provider's site can change the pin as well as the document. The check proves that a mirror or cache did not alter the document, not that the provider stayed uncompromised.
 - Until gpg is installed, every signed document stays `unverified`, and a provider that requires signatures yields nothing. Its source records the error.
 - Each document needs up to three extra requests, for `.sha256`, `.sha512` and `.asc`. ROLIE `hash` and `signature` links are used instead when a feed gives them.
+
+## Addendum: EUS, AUS, E4S and TUS hosts
+
+Red Hat publishes mainline fixes against a major release (`enterprise_linux:9`) and the extended streams against a minor release (`rhel_eus:9.2`), with channel `eus`, `aus`, `e4s` or `tus`. A host reports its minor release (`VERSION_ID` 9.2) but not which stream it is subscribed to, so it is matched against both.
+
+- **Both streams apply.** For an rpm host on minor release X.Y, the ranges for major release X and the ranges for exactly X.Y both apply. If either says affected, the host is affected. A range for a different minor release never applies.
+- **The minor stream is preferred.** When both say affected, the finding points at the X.Y range and its fix. The fix-availability evidence says the fix needs the stream's subscription, and that the alternative is upgrading to the latest minor release, which brings the mainline fix.
+- **The installed package shows the stream.** The mainline range is overruled only when the installed package is at or past the X.Y fix and carries the same minor dist tag (for example `el9_2`). A package with that tag can only have come from the extended stream. The mainline range then becomes a recorded conflict, not a match.
+- **When the stream is unclear, the mainline range decides.** A package without a minor dist tag, or with a different one, cannot clear the host through the stream range. Examples are a mainline build installed on an older minor release, or a stream fix that carries no dist tag.
+- Rocky Linux and AlmaLinux publish no extended streams, so for them only the major-release ranges apply, as before.
