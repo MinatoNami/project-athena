@@ -96,6 +96,10 @@ class ApplyContext:
     def active(self) -> bool:
         return self._open
 
+    @property
+    def egress(self) -> tuple[str, ...]:
+        return self._egress
+
     def close(self) -> None:
         self._open = False
 

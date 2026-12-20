@@ -3,7 +3,16 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from athena_executor.actions.base import Action
+from athena_executor.actions.connector_plans import REVOKE, ROTATE
+from athena_executor.actions.delegated import (
+    HostActions,
+    IndicatorBlockAction,
+    PackagePinAction,
+    PullRequests,
+)
 from athena_executor.actions.noop import NoopAction
+from athena_executor.actions.secrets import CredentialRevokeAction, SecretValidateAction
+from athena_executor.http import TransportFactory, proxied
 
 
 class UnknownAction(LookupError):
@@ -34,5 +43,20 @@ class ActionRegistry:
         return frozenset(self._actions)
 
 
-def default_registry() -> ActionRegistry:
-    return ActionRegistry([NoopAction()])
+def default_registry(
+    *,
+    transports: TransportFactory = proxied,
+    host: HostActions | None = None,
+    pulls: PullRequests | None = None,
+) -> ActionRegistry:
+    actions: list[Action] = [
+        NoopAction(),
+        SecretValidateAction(transports),
+        CredentialRevokeAction(REVOKE, transports),
+        CredentialRevokeAction(ROTATE, transports),
+    ]
+    if host is not None:
+        actions.append(IndicatorBlockAction(host))
+    if pulls is not None:
+        actions.append(PackagePinAction(pulls))
+    return ActionRegistry(actions)
