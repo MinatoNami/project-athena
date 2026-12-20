@@ -558,3 +558,20 @@ def test_a_plain_http_provider_url_is_refused():
     with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200))) as client:
         with pytest.raises(feeds.FeedError):
             feeds.discover_csaf_provider(client, "http://csaf.example.test/p.json")
+
+
+@pytest.mark.parametrize(
+    ("status", "bounds"),
+    [
+        ("first_affected", ("1:2.4.62-1.el9", None, None)),
+        ("last_affected", ("0", None, "1:2.4.62-1.el9")),
+        ("first_fixed", ("0", "1:2.4.62-1.el9", None)),
+    ],
+)
+def test_first_and_last_statuses_bound_the_range_on_their_side(status, bounds):
+    document = _load("rhsa-2099_0001.json")
+    product_status = document["vulnerabilities"][1]["product_status"]
+    product_status[status] = product_status.pop("fixed")
+
+    [mod_ssl] = csaf.parse(document).advisories[1].ranges
+    assert (mod_ssl.introduced, mod_ssl.fixed, mod_ssl.last_affected) == bounds

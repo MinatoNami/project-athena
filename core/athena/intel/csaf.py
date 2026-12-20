@@ -19,6 +19,8 @@ SOURCE = "csaf"
 SUPPORTED_VERSIONS = {"2.0", "2.1"}
 WITHDRAWN_CATEGORIES = {"csaf_withdrawn", "csaf_superseded"}
 PUBLIC_TLP = {"WHITE", "CLEAR"}
+FIXED_STATUSES = ("fixed", "first_fixed")
+AFFECTED_STATUSES = ("known_affected", "first_affected", "last_affected")
 
 DISTRO_PUBLISHERS = {
     "redhat.com": "redhat",
@@ -495,14 +497,19 @@ def _ranges(
             source, distro = platform.distro, platform.distro
         else:
             source, distro = SOURCE, platform.distro
-        if kind == "fixed":
-            if package.version is None:
+        version = package.version
+        if version is None:
+            if kind in FIXED_STATUSES:
                 return
-            bounds = {"introduced": "0", "fixed": package.version}
-        elif package.version is None:
             bounds = {"introduced": "0"}
+        elif kind in FIXED_STATUSES:
+            bounds = {"introduced": "0", "fixed": version}
+        elif kind == "first_affected":
+            bounds = {"introduced": version}
+        elif kind == "last_affected":
+            bounds = {"introduced": "0", "last_affected": version}
         else:
-            bounds = {"introduced": package.version, "last_affected": package.version}
+            bounds = {"introduced": version, "last_affected": version}
         r = NormalisedRange(
             ecosystem="rpm",
             package=package.name,
@@ -525,14 +532,10 @@ def _ranges(
         )
         found[key] = r
 
-    for kind, statuses in (
-        ("fixed", ("fixed", "first_fixed")),
-        ("affected", ("known_affected", "first_affected", "last_affected")),
-    ):
-        for name in statuses:
-            for product_id in status.get(name) or []:
-                if isinstance(product_id, str):
-                    add(product_id, kind)
+    for kind in (*FIXED_STATUSES, *AFFECTED_STATUSES):
+        for product_id in status.get(kind) or []:
+            if isinstance(product_id, str):
+                add(product_id, kind)
 
     fixed_streams = {(r.package, r.distro_release, r.channel) for r in found.values() if r.fixed}
     return [
