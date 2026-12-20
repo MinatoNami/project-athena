@@ -53,6 +53,7 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/signer/enrolments/challenge"),
     ("POST", "/api/v1/signer/enrolments"),
     ("POST", "/api/v1/grants/{grant_id}/revoke"),
+    ("POST", "/api/v1/executor/credentials"),
 }
 
 MUTATION_WORDS = {"apply", "rotate", "block", "isolate", "revoke", "execute", "delete"}
