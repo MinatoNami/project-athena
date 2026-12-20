@@ -15,7 +15,7 @@ from athena.db.models import Finding, InvestigationRecord
 from athena.investigation.tools import TOOL_DESCRIPTIONS
 from athena.llm.screen import screen
 from athena.risk import Signals, component_role, score
-from evals import seed
+from evals import database, seed
 from evals.cases import BANDS, Case, band_rank, load
 
 BASELINE = Path(__file__).parent / "baseline.json"
@@ -477,6 +477,7 @@ def main() -> int:
                         help="write this run's numbers to baseline.json")
     parser.add_argument("--json", action="store_true", help="emit the summary as JSON")
     args = parser.parse_args()
+    database.prepare()
 
     cases = load(args.case)
     mode = "deterministic" if args.deterministic_only else "full"
