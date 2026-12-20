@@ -62,7 +62,7 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             with session.begin_nested():
                 stats = _apply(
                     session, asset=asset, run=run, capability=capability, data=data,
-                    tool_version=node.agent_version,
+                    tool_version=node.agent_version, node_id=node.id,
                 )
         except Exception as exc:  # noqa: BLE001
             finish_scan(
@@ -100,11 +100,12 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _apply(
-    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None
+    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None,
+    node_id=None,
 ) -> dict[str, Any]:
     stats = _dispatch(
         session, asset=asset, run=run, capability=capability, data=data,
-        tool_version=tool_version,
+        tool_version=tool_version, node_id=node_id,
     )
 
     if capability in ("list_ports", "inspect_docker"):
@@ -113,7 +114,8 @@ def _apply(
 
 
 def _dispatch(
-    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None
+    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None,
+    node_id=None,
 ) -> dict[str, Any]:
     match capability:
         case "get_system_info":
@@ -129,7 +131,9 @@ def _dispatch(
         case "inspect_docker":
             return _docker(session, asset=asset, data=data)
         case "check_file_integrity":
-            return host_state.file_integrity(session, asset=asset, run=run, data=data)
+            return host_state.file_integrity(
+                session, asset=asset, run=run, data=data, node_id=node_id
+            )
         case "list_pth_files":
             return host_state.pth_files(
                 session, asset=asset, run=run, data=data, tool_version=tool_version
