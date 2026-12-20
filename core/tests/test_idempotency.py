@@ -245,6 +245,205 @@ def test_server_error_is_not_stored(app, session):
     assert stored == 0
 
 
+def _stored(session, user_id):
+    session.expire_all()
+    return session.execute(
+        text(
+            "SELECT key, response_status, response_body::text AS body, response_withheld"
+            " FROM idempotency_key WHERE user_id = :u"
+        ),
+        {"u": user_id},
+    ).all()
+
+
+def test_overlapping_requests_with_one_key_run_the_handler_once(app, session):
+    import threading
+    import time
+
+    from fastapi import Depends
+    from fastapi.testclient import TestClient
+
+    from athena.api.deps import can_read
+
+    calls = []
+
+    @app.post("/api/v1/slow-mutation", dependencies=[Depends(can_read)])
+    def slow_mutation():
+        calls.append(1)
+        time.sleep(0.6)
+        return {"done": True}
+
+    admin = _make_user(session, "admin")
+    client = _signed_in(app, admin)
+    other = TestClient(app, base_url="https://testserver")
+    other.cookies.update(client.cookies)
+    key = str(uuid.uuid4())
+    statuses = []
+
+    def send(c):
+        statuses.append(
+            c.post("/api/v1/slow-mutation", headers={IDEMPOTENCY_HEADER: key}).status_code
+        )
+
+    threads = [threading.Thread(target=send, args=(c,)) for c in (client, other)]
+    threads[0].start()
+    time.sleep(0.2)
+    threads[1].start()
+    for t in threads:
+        t.join()
+
+    assert len(calls) == 1
+    assert sorted(statuses) == [200, 409]
+
+
+def test_a_failure_before_the_replay_record_is_written_never_reruns_the_mutation(
+    app, session, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from athena.api import idempotency
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("process stopped before the replay record was written")
+
+    admin = _make_user(session, "admin")
+    target = _make_user(session, "viewer")
+    client = _signed_in(app, admin)
+    crashing = TestClient(app, base_url="https://testserver", raise_server_exceptions=False)
+    crashing.cookies.update(client.cookies)
+    key = str(uuid.uuid4())
+    path = f"/api/v1/users/{target.id}/role"
+
+    monkeypatch.setattr(idempotency, "_complete", broken)
+    assert (
+        crashing.post(
+            path, json={"role": "operator"}, headers={IDEMPOTENCY_HEADER: key}
+        ).status_code
+        == 500
+    )
+    monkeypatch.undo()
+    retry = client.post(path, json={"role": "operator"}, headers={IDEMPOTENCY_HEADER: key})
+    assert retry.status_code == 409
+    assert _role_changes(session, target.id) == 1
+
+
+def test_credential_responses_are_never_stored_or_replayed(app, session):
+    admin = _make_user(session, "admin")
+    client = _signed_in(app, admin)
+    key = str(uuid.uuid4())
+    body = {"email": f"invitee-{uuid.uuid4().hex[:8]}@example.com", "role": "viewer"}
+
+    first = client.post("/api/v1/users/invite", json=body, headers={IDEMPOTENCY_HEADER: key})
+    assert first.status_code == 201
+    credential = first.json()["invite_credential"]
+    assert "x-athena-secret-response" not in first.headers
+
+    rows = _stored(session, admin.id)
+    assert [r.key for r in rows] == [key]
+    assert rows[0].body is None and rows[0].response_withheld is True
+    assert credential not in repr(rows)
+
+    again = client.post("/api/v1/users/invite", json=body, headers={IDEMPOTENCY_HEADER: key})
+    assert again.status_code == 409
+    assert credential not in again.text
+    assert (
+        session.execute(
+            text("SELECT count(*) FROM app_user WHERE email = :e"), {"e": body["email"]}
+        ).scalar_one()
+        == 1
+    )
+
+
+def test_mfa_enrolment_seed_is_not_stored(app, session):
+    admin = _make_user(session, "admin")
+    client = _signed_in(app, admin)
+    key = str(uuid.uuid4())
+    first = client.post("/api/v1/auth/mfa/enrol", headers={IDEMPOTENCY_HEADER: key})
+    assert first.status_code == 200
+    seed = first.json()["provisioning_uri"]
+    rows = _stored(session, admin.id)
+    assert rows[0].body is None and rows[0].response_withheld is True
+    assert seed not in repr(rows)
+
+
+def test_a_retried_enrol_token_request_mints_one_token(app, session):
+    from athena.db.models import NodeEnrolmentToken
+
+    admin = _make_user(session, "admin")
+    client = _signed_in(app, admin)
+    key = str(uuid.uuid4())
+    before = session.execute(select(func.count()).select_from(NodeEnrolmentToken)).scalar_one()
+
+    first = client.post(
+        "/api/v1/nodes/enrol-token", json={"tier": "production"}, headers={IDEMPOTENCY_HEADER: key}
+    )
+    assert first.status_code == 201
+    second = client.post(
+        "/api/v1/nodes/enrol-token", json={"tier": "production"}, headers={IDEMPOTENCY_HEADER: key}
+    )
+    assert second.status_code == 409
+    session.expire_all()
+    after = session.execute(select(func.count()).select_from(NodeEnrolmentToken)).scalar_one()
+    assert after == before + 1
+
+
+def test_agent_endpoints_stay_outside_replay_and_human_node_mutations_are_inside():
+    from starlette.requests import Request
+
+    from athena.api.idempotency import applies_to
+
+    def request(method, path):
+        return Request(
+            {
+                "type": "http",
+                "method": method,
+                "path": path,
+                "headers": [(b"idempotency-key", b"k")],
+                "query_string": b"",
+            }
+        )
+
+    for method, path in (
+        ("POST", "/api/v1/nodes/enrol"),
+        ("POST", "/api/v1/nodes/results"),
+        ("POST", "/api/v1/nodes/tasks"),
+        ("POST", "/api/v1/auth/login"),
+    ):
+        assert applies_to(request(method, path)) is False
+    for method, path in (
+        ("POST", "/api/v1/nodes/enrol-token"),
+        ("DELETE", f"/api/v1/nodes/{uuid.uuid4()}"),
+        ("POST", f"/api/v1/nodes/{uuid.uuid4()}/collect"),
+    ):
+        assert applies_to(request(method, path)) is True
+
+
+def test_the_query_string_is_part_of_the_request_fingerprint(app, session):
+    from fastapi import Depends
+
+    from athena.api.deps import can_read
+
+    seen = []
+
+    @app.delete("/api/v1/scoped-delete", dependencies=[Depends(can_read)])
+    def scoped_delete(asset_id: str):
+        seen.append(asset_id)
+        return {"asset_id": asset_id}
+
+    admin = _make_user(session, "admin")
+    client = _signed_in(app, admin)
+    key = str(uuid.uuid4())
+    headers = {IDEMPOTENCY_HEADER: key}
+
+    first = client.delete("/api/v1/scoped-delete?asset_id=a", headers=headers)
+    assert first.status_code == 200
+    same = client.delete("/api/v1/scoped-delete?asset_id=a", headers=headers)
+    assert same.headers[REPLAYED_HEADER] == "true"
+    other = client.delete("/api/v1/scoped-delete?asset_id=b", headers=headers)
+    assert other.status_code == 422
+    assert seen == ["a"]
+
+
 def test_migration_round_trips(engine):
     from alembic import command
     from alembic.config import Config

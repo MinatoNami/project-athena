@@ -5,13 +5,14 @@ import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from athena.api import auth as A
 from athena.api.deps import Principal, administer_with_step_up, can_administer, db
+from athena.api.idempotency import withhold_from_replay
 from athena.api.types import AccountEmail
 from athena.audit import record
 from athena.db.models import Session_, User
@@ -88,9 +89,11 @@ def list_users(
 @router.post("/invite", status_code=status.HTTP_201_CREATED)
 def invite_user(
     body: InviteRequest,
+    response: Response,
     principal: Principal = Depends(administer_with_step_up),
     session: Session = Depends(db),
 ) -> dict:
+    withhold_from_replay(response)
     if session.execute(select(User.id).where(User.email == body.email)).first() is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email exists")
 

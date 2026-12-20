@@ -17,8 +17,9 @@ def upgrade() -> None:
             method          text NOT NULL,
             path            text NOT NULL,
             body_sha256     text NOT NULL,
-            response_status integer NOT NULL,
+            response_status integer,
             response_body   jsonb,
+            response_withheld boolean NOT NULL DEFAULT false,
             created_at      timestamptz NOT NULL DEFAULT now(),
             PRIMARY KEY (user_id, key)
         )

@@ -6,12 +6,13 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, administer_with_step_up, can_operate, can_read, db
+from athena.api.idempotency import withhold_from_replay
 from athena.audit import record, record_isolated
 from athena.db.models import Node, NodeEnrolmentToken, NodeNonce, NodeTask
 from athena.nodes.keys import task_signing_key, task_signing_public_key
@@ -54,9 +55,11 @@ class EnrolRequest(BaseModel):
 @router.post("/enrol-token", status_code=status.HTTP_201_CREATED)
 def mint_enrol_token(
     body: EnrolTokenRequest,
+    response: Response,
     principal: Principal = Depends(administer_with_step_up),
     session: Session = Depends(db),
 ) -> dict[str, Any]:
+    withhold_from_replay(response)
     token = secrets.token_urlsafe(32)
     expires = datetime.now(UTC) + ENROLMENT_TTL
     session.add(
