@@ -1,0 +1,72 @@
+{
+  "document": {
+    "csaf_version": "2.0",
+    "category": "csaf_vex",
+    "title": "openssl: unfixed flaw",
+    "distribution": {"tlp": {"label": "WHITE"}},
+    "lang": "en",
+    "publisher": {"category": "vendor", "name": "Red Hat Product Security", "namespace": "https://www.redhat.com"},
+    "tracking": {
+      "id": "CVE-2099-30001",
+      "status": "final",
+      "version": "1",
+      "initial_release_date": "2099-03-01T00:00:00+00:00",
+      "current_release_date": "2099-03-01T00:00:00+00:00",
+      "revision_history": [{"date": "2099-03-01T00:00:00+00:00", "number": "1", "summary": "Initial"}]
+    }
+  },
+  "product_tree": {
+    "full_product_names": [
+      {
+        "name": "Red Hat Enterprise Linux 8",
+        "product_id": "red_hat_enterprise_linux_8",
+        "product_identification_helper": {"cpe": "cpe:/o:redhat:enterprise_linux:8"}
+      },
+      {
+        "name": "Red Hat Enterprise Linux 9",
+        "product_id": "red_hat_enterprise_linux_9",
+        "product_identification_helper": {"cpe": "cpe:/o:redhat:enterprise_linux:9"}
+      },
+      {
+        "name": "openssl",
+        "product_id": "openssl",
+        "product_identification_helper": {"purl": "pkg:rpm/redhat/openssl?arch=src"}
+      },
+      {
+        "name": "openssl-1:3.2.2-7.el9",
+        "product_id": "openssl-1:3.2.2-7.el9",
+        "product_identification_helper": {"purl": "pkg:rpm/redhat/openssl@3.2.2-7.el9?epoch=1"}
+      }
+    ],
+    "relationships": [
+      {
+        "category": "default_component_of",
+        "product_reference": "openssl",
+        "relates_to_product_reference": "red_hat_enterprise_linux_8",
+        "full_product_name": {"name": "openssl as a component of RHEL 8", "product_id": "red_hat_enterprise_linux_8:openssl"}
+      },
+      {
+        "category": "default_component_of",
+        "product_reference": "openssl",
+        "relates_to_product_reference": "red_hat_enterprise_linux_9",
+        "full_product_name": {"name": "openssl as a component of RHEL 9", "product_id": "red_hat_enterprise_linux_9:openssl"}
+      },
+      {
+        "category": "default_component_of",
+        "product_reference": "openssl-1:3.2.2-7.el9",
+        "relates_to_product_reference": "red_hat_enterprise_linux_9",
+        "full_product_name": {"name": "openssl-1:3.2.2-7.el9 as a component of RHEL 9", "product_id": "red_hat_enterprise_linux_9:openssl-1:3.2.2-7.el9"}
+      }
+    ]
+  },
+  "vulnerabilities": [
+    {
+      "cve": "CVE-2099-30001",
+      "product_status": {
+        "known_affected": ["red_hat_enterprise_linux_8:openssl", "red_hat_enterprise_linux_9:openssl"],
+        "fixed": ["red_hat_enterprise_linux_9:openssl-1:3.2.2-7.el9"]
+      },
+      "threats": [{"category": "impact", "details": "Low"}]
+    }
+  ]
+}

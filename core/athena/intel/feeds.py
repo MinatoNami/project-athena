@@ -14,6 +14,8 @@ from typing import Any
 import httpx
 import structlog
 
+from athena.intel import csaf
+
 log = structlog.get_logger(__name__)
 
 USER_AGENT = "athena/0.1 (self-hosted security agent)"
@@ -187,3 +189,80 @@ def feed_age(last_success: datetime | None) -> float | None:
     if last_success is None:
         return None
     return (datetime.now(UTC) - last_success).total_seconds()
+
+
+CSAF_WELL_KNOWN = "https://{domain}/.well-known/csaf/provider-metadata.json"
+CSAF_SECURITY_TXT = "https://{domain}/.well-known/security.txt"
+CSAF_DNS = "https://csaf.data.security.{domain}"
+CSAF_MAX_DOCUMENT_BYTES = 32 << 20
+
+
+def _csaf_get(client: httpx.Client, url: str) -> httpx.Response:
+    if not csaf.is_https(url):
+        raise FeedError(f"CSAF: refusing a non-https URL {url!r}")
+    try:
+        response = client.get(url)
+    except httpx.HTTPError as exc:
+        raise FeedError(f"CSAF {url}: {exc}") from exc
+    if response.status_code != 200:
+        raise FeedError(f"CSAF {url}: HTTP {response.status_code}")
+    if len(response.content) > CSAF_MAX_DOCUMENT_BYTES:
+        raise FeedError(f"CSAF {url}: larger than {CSAF_MAX_DOCUMENT_BYTES} bytes")
+    return response
+
+
+def _csaf_json(client: httpx.Client, url: str) -> dict[str, Any]:
+    response = _csaf_get(client, url)
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise FeedError(f"CSAF {url}: not JSON") from exc
+    if not isinstance(body, dict):
+        raise FeedError(f"CSAF {url}: not a JSON object")
+    return body
+
+
+def csaf_metadata_candidates(client: httpx.Client, provider: str) -> Iterator[str]:
+    value = provider.strip()
+    if "://" in value:
+        yield value
+        return
+    domain = value.strip("/").lower()
+    try:
+        yield from csaf.security_txt_urls(
+            _csaf_get(client, CSAF_SECURITY_TXT.format(domain=domain)).text
+        )
+    except FeedError:
+        pass
+    yield CSAF_WELL_KNOWN.format(domain=domain)
+    yield CSAF_DNS.format(domain=domain)
+
+
+def discover_csaf_provider(client: httpx.Client, provider: str) -> tuple[str, dict[str, Any]]:
+    errors = []
+    for url in csaf_metadata_candidates(client, provider):
+        try:
+            metadata = _csaf_json(client, url)
+        except FeedError as exc:
+            errors.append(str(exc))
+            continue
+        if isinstance(metadata.get("distributions"), list):
+            return url, metadata
+        errors.append(f"CSAF {url}: no distributions")
+    raise FeedError(f"CSAF provider {provider}: " + "; ".join(errors[:3]))
+
+
+def csaf_document_index(
+    client: httpx.Client, metadata: dict[str, Any]
+) -> list[csaf.IndexEntry]:
+    entries: list[csaf.IndexEntry] = []
+    for directory in csaf.directory_urls(metadata):
+        base = directory if directory.endswith("/") else directory + "/"
+        entries += csaf.changes_entries(_csaf_get(client, base + "changes.csv").text, base)
+    for feed_url in csaf.public_rolie_feeds(metadata):
+        entries += csaf.rolie_entries(_csaf_json(client, feed_url), feed_url)
+    return csaf.merge_index(entries)
+
+
+def fetch_csaf_document(client: httpx.Client, url: str) -> dict[str, Any]:
+    return _csaf_json(client, url)

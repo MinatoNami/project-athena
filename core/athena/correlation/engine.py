@@ -67,12 +67,21 @@ def _method_for(ecosystem: str, authority: Authority) -> str:
     return "purl_exact_range"
 
 
-def _applies_to_release(r: AffectedRange, distro_release: str | None) -> bool:
+def _applies_to_release(
+    r: AffectedRange, distro_release: str | None, ecosystem: str
+) -> bool:
     if r.distro_release is None:
         return True
     if distro_release is None:
         return False
-    return r.distro_release.split(":")[0] == distro_release
+    stream = r.distro_release.split(":")[0]
+    if stream == distro_release:
+        return True
+    return (
+        ecosystem.lower() == "rpm"
+        and stream.isdigit()
+        and distro_release.startswith(f"{stream}.")
+    )
 
 
 def evaluate(
@@ -87,7 +96,9 @@ def evaluate(
     conflicts: list[dict[str, Any]] = []
 
     if is_distro_ecosystem(ecosystem):
-        wrong_release = [r for r in ranges if not _applies_to_release(r, distro_release)]
+        wrong_release = [
+            r for r in ranges if not _applies_to_release(r, distro_release, ecosystem)
+        ]
         if wrong_release and distro_release is None:
             conflicts.append(
                 {
@@ -100,7 +111,7 @@ def evaluate(
                     ),
                 }
             )
-        ranges = [r for r in ranges if _applies_to_release(r, distro_release)]
+        ranges = [r for r in ranges if _applies_to_release(r, distro_release, ecosystem)]
 
     authoritative = [r for r in ranges if is_authoritative(ecosystem, Authority(r.authority))]
     advisory_only = [r for r in ranges if r not in authoritative]

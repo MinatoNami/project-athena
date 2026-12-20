@@ -6,11 +6,12 @@ from typing import Any
 import structlog
 
 from athena.audit import record
+from athena.config import get_settings
 from athena.correlation import correlate_advisory, correlate_asset
 from athena.correlation.engine import stale_findings
 from athena.db.base import session_scope
 from athena.db.models import Asset, IntelSource, Vulnerability
-from athena.intel import feeds
+from athena.intel import csaf, feeds
 from athena.intel.ingest import (
     apply_epss,
     apply_kev,
@@ -88,6 +89,78 @@ def poll_osv(payload: dict[str, Any]) -> dict[str, Any]:
         records=records, skipped=skipped, **counts,
     )
     return {"status": "ok", "ecosystem": ecosystem, "skipped": skipped, **counts}
+
+
+@handler("intel.poll.csaf")
+def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
+    settings = get_settings()
+    provider = str(payload.get("provider") or "").strip()
+    if provider not in settings.csaf_provider_list:
+        log.warning("intel.csaf_refused", provider=provider)
+        return {"status": "refused", "provider": provider, "reason": "not a configured provider"}
+    limit = int(payload.get("limit") or settings.csaf_documents_per_poll)
+    name = f"csaf:{csaf.provider_key(provider)}"
+
+    with session_scope() as session:
+        source = session.get(IntelSource, name)
+        cursor = source.cursor if source else None
+
+    counts = {"new": 0, "revised": 0, "unchanged": 0}
+    changed: list[str] = []
+    skipped: list[str] = []
+    documents = 0
+    error: str | None = None
+    try:
+        with feeds.http_client(timeout=60.0) as client:
+            _, metadata = feeds.discover_csaf_provider(client, provider)
+            index = feeds.csaf_document_index(client, metadata)
+            pending = [e for e in index if csaf.after_cursor(e, cursor)][:limit]
+            for entry in pending:
+                document = feeds.fetch_csaf_document(client, entry.url)
+                try:
+                    with session_scope() as session:
+                        outcomes = csaf.ingest_document(session, document)
+                except csaf.CsafError as exc:
+                    skipped.append(f"{entry.url}: {exc}")
+                    outcomes = {}
+                for vulnerability_id, outcome in outcomes.items():
+                    counts[outcome] += 1
+                    if outcome in ("new", "revised"):
+                        changed.append(vulnerability_id)
+                documents += 1
+                cursor = entry.cursor
+    except feeds.FeedError as exc:
+        error = str(exc)
+
+    with session_scope() as session:
+        record_source_result(
+            session, name=name, succeeded=error is None, advisories=counts["new"],
+            cursor=cursor, error=error,
+        )
+        source = session.get(IntelSource, name)
+        if error is not None:
+            source.cursor = cursor
+        elif skipped:
+            source.last_error = (
+                f"{len(skipped)} document(s) could not be read: {skipped[0]}"
+            )[:2000]
+        for advisory_id in dict.fromkeys(changed[:5000]):
+            enqueue(
+                session,
+                kind="correlate.advisory",
+                key=advisory_id,
+                payload={"vulnerability_id": advisory_id},
+                priority=4,
+            )
+
+    log.info(
+        "intel.ingested", source="csaf", provider=provider, documents=documents,
+        skipped=len(skipped), error=error, **counts,
+    )
+    return {
+        "status": "failed" if error else "ok", "provider": provider, "documents": documents,
+        "skipped": len(skipped), **({"error": error} if error else {}), **counts,
+    }
 
 
 @handler("intel.poll.kev")
