@@ -23,6 +23,7 @@ from athena.playbooks.engine import (
     advance,
     complete_task,
     start_run,
+    supply_parameters,
 )
 from athena.playbooks.model import (
     PlaybookError,
@@ -65,6 +66,10 @@ class TaskCompletion(BaseModel):
     outcome: Literal["success", "failure"]
     output: dict[str, bool] = Field(default_factory=dict, max_length=8)
     note: str | None = Field(default=None, max_length=500)
+
+
+class StepParameters(BaseModel):
+    parameters: dict[str, Any] = Field(max_length=16)
 
 
 def _version_for(session: Session, body: RunStart, principal: Principal) -> uuid.UUID:
@@ -223,6 +228,32 @@ def complete(
             outcome=body.outcome,
             output=body.output,
             note=body.note,
+            actor=principal.actor,
+            requester_id=principal.user.id,
+        )
+    except (RunNotFound, FindingMissing) as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+    except RunConflict as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
+    return _run_out(session, run_id)
+
+
+@router.post("/runs/{run_id}/steps/{step_id}/parameters")
+def parameters(
+    run_id: uuid.UUID,
+    body: StepParameters,
+    step_id: str = Path(pattern=STEP_ID),
+    principal: Principal = Depends(operate_with_step_up),
+    session: Session = Depends(db),
+) -> dict[str, Any]:
+    try:
+        supply_parameters(
+            session,
+            run_id,
+            step_id,
+            parameters=body.parameters,
             actor=principal.actor,
             requester_id=principal.user.id,
         )

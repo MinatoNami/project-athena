@@ -10,7 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from athena.approvals.announce import announce_proposal
-from athena.approvals.plans import UnplannableAction
+from athena.approvals.plans import WORKSPACE_ACTIONS, UnplannableAction
 from athena.approvals.proposals import (
     ProposalNotFound,
     effective_state,
@@ -24,10 +24,15 @@ from athena.playbooks.conditions import ConditionError, evaluate
 from athena.playbooks.model import Playbook, Step
 from athena.playbooks.store import get_run, get_version, playbook_of
 
-WAITING = ("proposed", "awaiting_operator", "blocked", "joining")
+WAITING = ("proposed", "awaiting_operator", "blocked", "ready", "joining")
 RECORD_SUCCESS = frozenset({"verified"})
-RECORD_FAILURE = frozenset({"failed", "rolled_back", "cancelled"})
+RECORD_FAILURE = frozenset({"failed", "rolled_back", "cancelled", "needs_human"})
+SETTLED_RECORD_STATES = RECORD_SUCCESS | RECORD_FAILURE
+SYSTEM_ACTOR = "system:playbooks"
 MAX_OUTPUT_TEXT = 500
+MAX_SUPPLIED = 16
+MAX_SUPPLIED_LIST = 8
+READY_REASON = "waiting for an operator to advance the run, which proposes this step"
 
 
 class RunNotFound(LookupError):
@@ -51,6 +56,7 @@ class _Context:
     finding: dict[str, Any]
     actor: str
     requester_id: uuid.UUID
+    proposing: bool = True
     failed: bool = False
 
 
@@ -102,11 +108,11 @@ class _Unresolved(ValueError):
 
 
 def resolve_target(step: Step, finding: Mapping[str, Any]) -> str:
-    kind = TARGETS[step.target or ""]
-    value = finding.get(f"{kind}_id")
+    prefix, key = TARGETS[step.target or ""]
+    value = finding.get(key)
     if not value:
-        raise _Unresolved(f"the finding has no {kind} to act on")
-    return f"{kind}:{value}"
+        raise _Unresolved(f"the finding has no {prefix} to act on")
+    return f"{prefix}:{value}"
 
 
 def resolve_parameters(step: Step, finding: Mapping[str, Any]) -> dict[str, Any]:
@@ -238,10 +244,51 @@ def _fail(ctx: _Context, reason: str) -> None:
     _audit(ctx, "PLAYBOOK_RUN_FAILED", {"reason": reason[:MAX_OUTPUT_TEXT], "withdrawn": withdrawn})
 
 
+def _supplied(ctx: _Context, step_id: str) -> dict[str, Any]:
+    output = ctx.session.execute(
+        text("SELECT output FROM playbook_step_state WHERE run_id = :run AND step_id = :step"),
+        {"run": ctx.run_id, "step": step_id},
+    ).scalar_one_or_none()
+    supplied = (output or {}).get("parameters")
+    return dict(supplied) if isinstance(supplied, dict) else {}
+
+
+def _link_workspace(ctx: _Context, step: Step) -> tuple[str, uuid.UUID | None, str | None]:
+    found = ctx.session.execute(
+        text(
+            "SELECT p.id FROM approval_proposal p JOIN change_record c "
+            "ON c.id = p.change_record_id JOIN playbook_run r ON r.id = :run "
+            "WHERE c.finding_id = r.finding_id AND c.action = :action "
+            "AND p.source = 'patch_workspace' AND p.state = 'ready' "
+            "AND p.created_at >= r.created_at AND NOT EXISTS ("
+            "SELECT 1 FROM playbook_step_state x WHERE x.proposal_id = p.id) "
+            "ORDER BY p.created_at LIMIT 1"
+        ),
+        {"run": ctx.run_id, "action": step.action},
+    ).scalar_one_or_none()
+    if found is None:
+        return (
+            "blocked",
+            None,
+            f"{step.action} is proposed from a patch workspace: prepare one for this "
+            "finding and propose it; the run links it",
+        )
+    _audit(
+        ctx,
+        "PLAYBOOK_STEP_LINKED",
+        {"step_id": step.id, "action": step.action, "proposal_id": str(found)},
+    )
+    return "proposed", found, None
+
+
 def _propose(ctx: _Context, step: Step) -> tuple[str, uuid.UUID | None, str | None]:
+    if step.action in WORKSPACE_ACTIONS:
+        return _link_workspace(ctx, step)
+    if not ctx.proposing:
+        return "ready", None, READY_REASON
     try:
         target = resolve_target(step, ctx.finding)
-        parameters = resolve_parameters(step, ctx.finding)
+        parameters = {**_supplied(ctx, step.id), **resolve_parameters(step, ctx.finding)}
     except _Unresolved as exc:
         return "blocked", None, str(exc)
     try:
@@ -270,6 +317,18 @@ def _propose(ctx: _Context, step: Step) -> tuple[str, uuid.UUID | None, str | No
         {"step_id": step.id, "action": step.action, "proposal_id": str(proposal_id)},
     )
     return "proposed", proposal_id, None
+
+
+def _attempt(ctx: _Context, step: Step, previous: str | None = None) -> str:
+    state, proposal_id, reason = _propose(ctx, step)
+    _update_step(ctx, step.id, state=state, proposal_id=proposal_id, reason=reason)
+    if state != previous and state in ("blocked", "ready"):
+        _audit(
+            ctx,
+            "PLAYBOOK_STEP_BLOCKED" if state == "blocked" else "PLAYBOOK_STEP_READY",
+            {"step_id": step.id, "action": step.action, "reason": reason},
+        )
+    return state
 
 
 def _visit(ctx: _Context, step: Step, branch_of: str | None) -> list[str] | None:
@@ -312,10 +371,7 @@ def _visit(ctx: _Context, step: Step, branch_of: str | None) -> list[str] | None
         return None
     if not _insert_step(ctx, step, branch_of, state="blocked", reason="proposing"):
         return None
-    state, proposal_id, reason = _propose(ctx, step)
-    _update_step(ctx, step.id, state=state, proposal_id=proposal_id, reason=reason)
-    if state == "blocked":
-        _audit(ctx, "PLAYBOOK_STEP_BLOCKED", {"step_id": step.id, "reason": reason})
+    _attempt(ctx, step)
     return None
 
 
@@ -392,7 +448,14 @@ def _settle(ctx: _Context) -> None:
         _audit(ctx, "PLAYBOOK_RUN_COMPLETED", {})
 
 
-def _context(session: Session, run: Any, *, actor: str, requester_id: uuid.UUID) -> _Context:
+def _context(
+    session: Session,
+    run: Any,
+    *,
+    actor: str,
+    requester_id: uuid.UUID,
+    proposing: bool = True,
+) -> _Context:
     version = get_version(session, run.playbook_version_id)
     return _Context(
         session=session,
@@ -402,6 +465,7 @@ def _context(session: Session, run: Any, *, actor: str, requester_id: uuid.UUID)
         finding=finding_facts(session, run.finding_id),
         actor=actor,
         requester_id=requester_id,
+        proposing=proposing,
     )
 
 
@@ -494,38 +558,47 @@ def complete_task(
     _settle(ctx)
 
 
-def advance(session: Session, run_id: uuid.UUID, *, actor: str, requester_id: uuid.UUID) -> None:
-    run = _active(session, run_id)
-    ctx = _context(session, run, actor=actor, requester_id=requester_id)
-    rows = session.execute(
+def _settled_outcome(session: Session, proposal: Any, *, dynamic: bool) -> tuple[str, str] | None:
+    if proposal.record_state in RECORD_SUCCESS:
+        return "success", f"the change record is {proposal.record_state}"
+    if proposal.record_state in RECORD_FAILURE:
+        return "failure", f"the change record is {proposal.record_state}"
+    if proposal.record_state != "proposed":
+        return None
+    if dynamic:
+        state, stale_reason = effective_state(session, proposal)
+    else:
+        state, stale_reason = proposal.state, proposal.stale_reason
+    if state in ("withdrawn", "stale"):
+        return "failure", f"the proposal is {state}" + (f": {stale_reason}" if stale_reason else "")
+    return None
+
+
+def _progress(ctx: _Context, *, dynamic: bool) -> int:
+    rows = ctx.session.execute(
         text(
             "SELECT step_id, state, proposal_id FROM playbook_step_state "
-            "WHERE run_id = :run AND state IN ('proposed', 'blocked') AND kind = 'executor' "
-            "ORDER BY created_at"
+            "WHERE run_id = :run AND state IN ('proposed', 'blocked', 'ready') "
+            "AND kind = 'executor' ORDER BY created_at"
         ),
-        {"run": run_id},
+        {"run": ctx.run_id},
     ).all()
+    moved = 0
     for row in rows:
         if ctx.failed:
             break
         step = ctx.playbook.steps[row.step_id]
-        if row.state == "blocked":
-            state, proposal_id, reason = _propose(ctx, step)
-            _update_step(ctx, step.id, state=state, proposal_id=proposal_id, reason=reason)
+        if row.state in ("blocked", "ready"):
+            if not ctx.proposing and step.action not in WORKSPACE_ACTIONS:
+                continue
+            if _attempt(ctx, step, row.state) == "proposed":
+                moved += 1
             continue
-        proposal = get_proposal(session, row.proposal_id)
-        proposal_state, stale_reason = effective_state(session, proposal)
-        if proposal.record_state in RECORD_SUCCESS:
-            outcome, reason = "success", None
-        elif proposal.record_state in RECORD_FAILURE:
-            outcome, reason = "failure", f"the change record is {proposal.record_state}"
-        elif proposal.record_state == "proposed" and proposal_state in ("withdrawn", "stale"):
-            outcome = "failure"
-            reason = f"the proposal is {proposal_state}" + (
-                f": {stale_reason}" if stale_reason else ""
-            )
-        else:
+        proposal = get_proposal(ctx.session, row.proposal_id)
+        settled = _settled_outcome(ctx.session, proposal, dynamic=dynamic)
+        if settled is None:
             continue
+        outcome, reason = settled
         _audit(
             ctx,
             "PLAYBOOK_STEP_SETTLED",
@@ -536,6 +609,112 @@ def advance(session: Session, run_id: uuid.UUID, *, actor: str, requester_id: uu
                 "outcome": outcome,
             },
         )
-        following = _after(ctx, step, outcome, reason)
+        moved += 1
+        following = _after(ctx, step, outcome, None if outcome == "success" else reason)
         _walk(ctx, following)
     _settle(ctx)
+    return moved
+
+
+def advance(session: Session, run_id: uuid.UUID, *, actor: str, requester_id: uuid.UUID) -> None:
+    run = _active(session, run_id)
+    ctx = _context(session, run, actor=actor, requester_id=requester_id)
+    _progress(ctx, dynamic=True)
+
+
+def _supplied_value(name: str, value: Any) -> Any:
+    if isinstance(value, bool | int):
+        return value
+    if isinstance(value, str) and len(value) <= MAX_OUTPUT_TEXT:
+        return value
+    if (
+        isinstance(value, list)
+        and len(value) <= MAX_SUPPLIED_LIST
+        and all(isinstance(item, str) and len(item) <= MAX_OUTPUT_TEXT for item in value)
+    ):
+        return list(value)
+    raise ValueError(f"parameter {name} must be a string, integer, boolean or list of strings")
+
+
+def supply_parameters(
+    session: Session,
+    run_id: uuid.UUID,
+    step_id: str,
+    *,
+    parameters: Mapping[str, Any],
+    actor: str,
+    requester_id: uuid.UUID,
+) -> None:
+    run = _active(session, run_id)
+    ctx = _context(session, run, actor=actor, requester_id=requester_id)
+    step = ctx.playbook.steps.get(step_id)
+    current = session.execute(
+        text("SELECT state FROM playbook_step_state WHERE run_id = :run AND step_id = :step"),
+        {"run": run_id, "step": step_id},
+    ).scalar_one_or_none()
+    if step is None or step.kind != "executor" or current is None:
+        raise RunNotFound("No such executor step in this run")
+    if step.action in WORKSPACE_ACTIONS:
+        raise RunConflict(f"{step.action} takes its parameters from its patch workspace")
+    if current not in ("blocked", "ready"):
+        raise RunConflict(f"the step is {current}")
+    if len(parameters) > MAX_SUPPLIED:
+        raise ValueError(f"at most {MAX_SUPPLIED} parameters")
+    fixed = set(step.parameters) & set(parameters)
+    if fixed:
+        raise ValueError(f"the playbook fixes {sorted(fixed)}")
+    supplied = {name: _supplied_value(name, value) for name, value in parameters.items()}
+    _update_step(ctx, step_id, state=current, output={"parameters": supplied}, reason=None)
+    _audit(
+        ctx,
+        "PLAYBOOK_STEP_PARAMETERS",
+        {"step_id": step_id, "action": step.action, "names": sorted(supplied)},
+    )
+    if _attempt(ctx, step, current) == "proposed":
+        _settle(ctx)
+
+
+def runs_to_advance(session: Session, *, limit: int) -> list[uuid.UUID]:
+    return list(
+        session.execute(
+            text(
+                "SELECT DISTINCT s.run_id FROM playbook_step_state s "
+                "JOIN playbook_run r ON r.id = s.run_id "
+                "JOIN approval_proposal p ON p.id = s.proposal_id "
+                "JOIN change_record c ON c.id = p.change_record_id "
+                "WHERE r.state = 'active' AND s.state = 'proposed' AND ("
+                "c.state = ANY(:settled) OR (c.state = 'proposed' "
+                "AND p.state IN ('withdrawn', 'stale'))) "
+                "UNION "
+                "SELECT DISTINCT s.run_id FROM playbook_step_state s "
+                "JOIN playbook_run r ON r.id = s.run_id "
+                "WHERE r.state = 'active' AND s.state = 'blocked' AND s.kind = 'executor' "
+                "AND EXISTS (SELECT 1 FROM approval_proposal p JOIN change_record c "
+                "ON c.id = p.change_record_id WHERE c.finding_id = r.finding_id "
+                "AND p.source = 'patch_workspace' AND p.state = 'ready' "
+                "AND p.created_at >= r.created_at AND NOT EXISTS ("
+                "SELECT 1 FROM playbook_step_state x WHERE x.proposal_id = p.id)) "
+                "LIMIT :n"
+            ),
+            {"settled": sorted(SETTLED_RECORD_STATES), "n": limit},
+        ).scalars()
+    )
+
+
+def auto_advance(session: Session, run_id: uuid.UUID) -> int:
+    run = get_run(session, run_id, lock=True)
+    if run is None or run.state != "active":
+        return 0
+    ctx = _context(session, run, actor=SYSTEM_ACTOR, requester_id=run.requester_id, proposing=False)
+    return _progress(ctx, dynamic=False)
+
+
+def sweep(session: Session, *, limit: int = 50) -> dict[str, int]:
+    advanced = errors = 0
+    for run_id in runs_to_advance(session, limit=limit):
+        try:
+            with session.begin_nested():
+                advanced += 1 if auto_advance(session, run_id) else 0
+        except Exception:  # noqa: BLE001
+            errors += 1
+    return {"advanced": advanced, "errors": errors}
