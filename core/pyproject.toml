@@ -15,6 +15,7 @@ dependencies = [
     "cryptography>=44.0",
     "structlog>=24.4",
     "httpx>=0.28",
+    "cel-expr-python==0.1.4",
 ]
 
 [project.optional-dependencies]
@@ -31,7 +32,7 @@ build-backend = "setuptools.build_meta"
 include = ["athena*"]
 
 [tool.setuptools.package-data]
-"athena.llm" = ["rules/*.toml"]
+"athena.llm" = ["rules/*.toml", "policies/*.toml"]
 
 [tool.ruff]
 line-length = 100

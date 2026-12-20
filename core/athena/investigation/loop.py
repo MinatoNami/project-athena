@@ -153,7 +153,10 @@ class _Guard:
                      rules=screening.rule_ids())
         return _quote(data) + _screen_note(screening)
 
-    def deny(self, *, step: int, name: Any, arguments: Any, rule: str, reason: str) -> None:
+    def deny(
+        self, *, step: int, name: Any, arguments: Any, rule: str, reason: str,
+        policy: dict[str, str] | None = None,
+    ) -> None:
         denial = {"step": step, "tool": name, "rule": rule, "reason": reason}
         self.result.denials.append(denial)
         record_isolated(
@@ -165,6 +168,7 @@ class _Guard:
                 **denial,
                 "tool": str(name)[:100],
                 "arguments": _bounded(arguments),
+                **(policy or {}),
             },
         )
         log.info("investigation.tool_call_denied", tool=str(name)[:100], rule=rule)
@@ -257,7 +261,8 @@ def investigate(
             decision = check_tool_call(ToolCallRequest(name, arguments), scope, ledger)
             if not decision.allowed:
                 guard.deny(step=step, name=name, arguments=arguments,
-                           rule=decision.rule, reason=decision.reason)
+                           rule=decision.rule, reason=decision.reason,
+                           policy=decision.audit_detail())
                 result.tool_calls.append(
                     {"step": step, "tool": name, "arguments": arguments, "ok": False,
                      "denied": decision.rule}
