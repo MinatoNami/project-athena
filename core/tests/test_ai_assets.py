@@ -300,3 +300,45 @@ def test_node_agent_config_ingest_fills_the_inventory(session):
     session.flush()
     assert outcome["ai_assets"] == 2
     assert ("/etc/mcp/servers.json", "mcp_server", "fs") in _inventory(session, host)
+
+
+def test_the_api_lists_ai_assets_with_their_open_findings(session, tmp_path):
+    from athena.api.routers.ai_assets import list_ai_assets
+
+    repo = _repo(session)
+    record_repository_scan(
+        session, asset=repo, discovery=_tree(tmp_path, RISKY), scanner=ScannerReport(status=None)
+    )
+    session.flush()
+    listed = list_ai_assets(
+        asset_id=str(repo.id),
+        asset_type="mcp_server",
+        source=None,
+        limit=10,
+        _=None,
+        session=session,
+    )
+    assert listed["total"] == 2
+    github = next(i for i in listed["items"] if i["name"] == "github")
+    assert [f["rule"] for f in github["findings"]] == [
+        "mcp-plaintext-secret",
+        "mcp-unpinned-package",
+    ]
+    assert FAKE_PAT not in json.dumps(listed, default=str)
+    assert listed["scans"]["ai-asset"] == {"succeeded": 1}
+    assert listed["scanner"]["llm_analysis"] == "not enabled"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [("asset_id", "nope", 404), ("asset_type", "robot", 422), ("source", "cloud", 422)],
+)
+def test_the_api_refuses_bad_filters(session, field, value, code):
+    from fastapi import HTTPException
+
+    from athena.api.routers.ai_assets import list_ai_assets
+
+    args = {"asset_id": None, "asset_type": None, "source": None, field: value}
+    with pytest.raises(HTTPException) as raised:
+        list_ai_assets(**args, limit=10, _=None, session=session)
+    assert raised.value.status_code == code
