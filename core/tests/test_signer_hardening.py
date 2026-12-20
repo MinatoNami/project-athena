@@ -84,12 +84,17 @@ def findings(engine):
     made = []
 
     def make():
-        made.append(make_finding(engine))
+        finding_id, asset_id, component_id = make_finding(engine)
+        with engine.connect() as connection:
+            vulnerability_id = connection.execute(
+                text("SELECT vulnerability_id FROM finding WHERE id = :id"), {"id": finding_id}
+            ).scalar_one()
+        made.append((finding_id, asset_id, component_id, vulnerability_id))
         return made[-1]
 
     yield make
     for each in made:
-        drop_finding(engine, each)
+        drop_finding(engine, each[:3])
 
 
 @pytest.fixture
@@ -97,16 +102,23 @@ def finding(findings):
     return findings()
 
 
-def _mandate(finding, clock, **changes) -> dict:
-    finding_id, asset_id, component_id = finding
+def _mandate(key, finding, clock, **changes) -> dict:
+    finding_id, asset_id, component_id, vulnerability_id = finding
     body = {
         "mandate_id": str(uuid.uuid4()),
         "finding_id": str(finding_id),
-        "asset_scope": {"asset_ids": [str(asset_id)], "component_ids": [str(component_id)]},
-        "allowed_tools": ["get_asset", "get_advisory"],
+        "asset_ids": [str(asset_id)],
+        "component_ids": [str(component_id)],
+        "vulnerability_ids": [vulnerability_id],
+        "allowed_tools": ["get_advisory", "get_asset"],
         "evidence_ids": ["osquery.listening_ports"],
-        "budget": {"max_calls": 6, "max_calls_per_tool": 2},
+        "max_calls": 6,
+        "max_calls_per_tool": 2,
+        "max_evidence_requests": 1,
+        "issued_at": clock().isoformat(),
         "expires_at": (clock() + timedelta(minutes=30)).isoformat(),
+        "parent_mandate_id": None,
+        "key_id": key.key_id,
     }
     body.update(changes)
     return body
@@ -161,9 +173,9 @@ def test_an_unknown_caller_or_a_wrong_secret_is_refused(http):
     assert "does not match" in forged.json()["detail"]
 
 
-def test_a_replayed_or_stale_call_is_refused(http, service, finding, clock):
+def test_a_replayed_or_stale_call_is_refused(http, service, finding, clock, mandate_key):
     path = "/v1/mandates/sign"
-    body = {"body": base64.b64encode(_raw(_mandate(finding, clock))).decode()}
+    body = {"body": base64.b64encode(_raw(_mandate(mandate_key, finding, clock))).decode()}
     first, headers = _signed_post(http, "worker", WORKER_SECRET, path, body)
     assert first.status_code == 200, first.text
     replay = http.post(path, content=_raw(body), headers=headers)
@@ -178,12 +190,12 @@ def test_a_replayed_or_stale_call_is_refused(http, service, finding, clock):
     assert "window" in old.json()["detail"]
 
 
-def test_a_tampered_body_does_not_verify(http, finding, clock):
+def test_a_tampered_body_does_not_verify(http, finding, clock, mandate_key):
     path = "/v1/mandates/sign"
-    body = {"body": base64.b64encode(_raw(_mandate(finding, clock))).decode()}
+    body = {"body": base64.b64encode(_raw(_mandate(mandate_key, finding, clock))).decode()}
     headers = sign_request(WORKER_SECRET, "POST", path, _raw(body))
     headers[CALLER_HEADER] = "worker"
-    other = {"body": base64.b64encode(_raw(_mandate(finding, clock))).decode()}
+    other = {"body": base64.b64encode(_raw(_mandate(mandate_key, finding, clock))).decode()}
     assert http.post(path, content=_raw(other), headers=headers).status_code == 401
 
 
@@ -282,10 +294,38 @@ def test_the_default_policy_names_exactly_the_registry_tools():
     assert SignerSettings().mandate_policy.allowed_tools == set(TOOLS)
 
 
+def test_the_default_policy_allows_exactly_the_evidence_allowlist_and_budgets():
+    from athena.investigation.evidence import MAX_EVIDENCE_REQUESTS
+    from athena.investigation.loop import MAX_CALLS_PER_TOOL, MAX_TOOL_CALLS
+    from athena.nodes.evidence_queries import EVIDENCE_QUERIES
+    from athena_signer.config import SignerSettings
+    from athena_signer.service import DEFAULT_MANDATE_POLICY
+
+    for policy in (DEFAULT_MANDATE_POLICY, SignerSettings().mandate_policy):
+        assert policy.evidence_ids == set(EVIDENCE_QUERIES)
+        assert (policy.max_calls, policy.max_calls_per_tool, policy.max_evidence_requests) == (
+            MAX_TOOL_CALLS,
+            MAX_CALLS_PER_TOOL,
+            MAX_EVIDENCE_REQUESTS,
+        )
+
+
+def test_a_policy_override_may_only_narrow_the_registry_and_allowlist():
+    from athena_signer.config import SignerSettings
+
+    narrowed = SignerSettings(mandate_tools="get_asset", mandate_evidence_ids="").mandate_policy
+    assert narrowed.allowed_tools == {"get_asset"}
+    assert narrowed.evidence_ids == frozenset()
+    with pytest.raises(ValueError, match="outside the registry"):
+        _ = SignerSettings(mandate_tools="get_asset,run_shell").mandate_policy
+    with pytest.raises(ValueError, match="outside the allowlist"):
+        _ = SignerSettings(mandate_evidence_ids="shadow_file").mandate_policy
+
+
 def test_a_mandate_within_scope_and_policy_is_signed_and_recorded(
     engine, service, finding, clock, mandate_key
 ):
-    body = _mandate(finding, clock)
+    body = _mandate(mandate_key, finding, clock)
     signed = service.sign_mandate(_raw(body), caller="worker")
     mandate_key._private_key.public_key().verify(base64.b64decode(signed["signature"]), _raw(body))
     with engine.connect() as connection:
@@ -313,22 +353,34 @@ def _refused(service, body: dict, status: int, match: str) -> None:
         ({"finding_id": str(uuid.uuid4())}, 404, "does not exist"),
         ({"allowed_tools": ["get_asset", "run_shell"]}, 403, "tools outside"),
         ({"evidence_ids": ["velociraptor.collect_all"]}, 403, "evidence ids outside"),
-        ({"budget": {"max_calls": 9, "max_calls_per_tool": 2}}, 403, "max_calls exceeds"),
-        ({"budget": {"max_calls": 8, "max_calls_per_tool": 4}}, 403, "per_tool exceeds"),
-        ({"budget": {"max_calls": 2, "max_calls_per_tool": 3}}, 400, "exceeds budget"),
-        ({"budget": {"max_calls": True, "max_calls_per_tool": 1}}, 400, "positive integer"),
-        ({"expires_at": "2000-01-01T00:00:00+00:00"}, 403, "already expired"),
+        ({"max_calls": 9}, 403, "max_calls exceeds"),
+        ({"max_calls": 8, "max_calls_per_tool": 4}, 403, "per_tool exceeds"),
+        ({"max_calls": 2, "max_calls_per_tool": 3}, 400, "exceeds max_calls"),
+        ({"max_calls": True}, 400, "positive integer"),
+        ({"max_evidence_requests": 3}, 403, "max_evidence_requests exceeds"),
+        ({"max_evidence_requests": -1}, 400, "non-negative integer"),
+        ({"expires_at": "2000-01-01T00:00:00+00:00"}, 400, "expires before it is issued"),
         ({"expires_at": "2999-01-01T00:00:00"}, 400, "time zone"),
+        (
+            {"issued_at": "2999-01-01T00:00:00+00:00", "expires_at": "2999-01-01T00:10:00+00:00"},
+            403,
+            "issued in the future",
+        ),
+        ({"issued_at": "2000-01-01T00:00:00+00:00"}, 403, "too long ago"),
         ({"mandate_id": "m-1"}, 400, "UUID"),
         ({"extra": 1}, 400, "unknown fields"),
         ({"allowed_tools": ["get_asset", "get_asset"]}, 400, "repeats"),
+        ({"allowed_tools": ["get_asset", "get_advisory"]}, 400, "sorted"),
+        ({"key_id": "someone-else"}, 403, "key other than"),
+        ({"vulnerability_ids": ["CVE-1999-0001"]}, 403, "vulnerability scope differs"),
+        ({"vulnerability_ids": []}, 403, "vulnerability scope differs"),
         ({"parent_mandate_id": str(uuid.uuid4())}, 403, "not signed by this signer"),
     ],
 )
 def test_a_mandate_outside_policy_or_scope_is_refused_and_audited(
-    engine, service, finding, clock, changes, status, match
+    engine, service, finding, clock, changes, status, match, mandate_key
 ):
-    body = _mandate(finding, clock, **changes)
+    body = _mandate(mandate_key, finding, clock, **changes)
     _refused(service, body, status, match)
     audited = _last_audit(engine, "MANDATE_REFUSED")
     assert audited.actor == "service:worker"
@@ -336,43 +388,51 @@ def test_a_mandate_outside_policy_or_scope_is_refused_and_audited(
         assert connection.execute(text("SELECT count(*) FROM signed_mandate")).scalar_one() == 0
 
 
-def test_a_mandate_longer_than_the_maximum_is_refused(service, finding, clock):
-    body = _mandate(finding, clock, expires_at=(clock() + timedelta(hours=2)).isoformat())
+def test_a_mandate_longer_than_the_maximum_is_refused(service, finding, clock, mandate_key):
+    body = _mandate(
+        mandate_key, finding, clock, expires_at=(clock() + timedelta(hours=2)).isoformat()
+    )
     _refused(service, body, 403, "seconds ahead")
 
 
-def test_the_asset_scope_must_equal_the_findings_own_ids(service, finding, findings, clock):
-    _, asset_id, component_id = findings()
+def test_the_asset_scope_must_equal_the_findings_own_ids(
+    service, finding, findings, clock, mandate_key
+):
+    _, asset_id, component_id, _ = findings()
     wider = {
-        "asset_ids": [str(finding[1]), str(asset_id)],
+        "asset_ids": sorted([str(finding[1]), str(asset_id)]),
         "component_ids": [str(finding[2])],
     }
-    _refused(service, _mandate(finding, clock, asset_scope=wider), 403, "asset scope differs")
     other = {"asset_ids": [str(asset_id)], "component_ids": [str(component_id)]}
-    _refused(service, _mandate(finding, clock, asset_scope=other), 403, "asset scope differs")
     empty = {"asset_ids": [], "component_ids": []}
-    _refused(service, _mandate(finding, clock, asset_scope=empty), 403, "asset scope differs")
+    for scope in (wider, other, empty):
+        _refused(
+            service, _mandate(mandate_key, finding, clock, **scope), 403, "asset scope differs"
+        )
 
 
-def test_a_mandate_id_is_signed_once(service, finding, clock):
-    body = _mandate(finding, clock)
+def test_a_mandate_id_is_signed_once(service, finding, clock, mandate_key):
+    body = _mandate(mandate_key, finding, clock)
     service.sign_mandate(_raw(body), caller="worker")
-    again = dict(body, budget={"max_calls": 5, "max_calls_per_tool": 2})
+    again = dict(body, max_calls=5)
     _refused(service, again, 409, "already signed")
 
 
 def test_delegation_may_only_narrow_a_mandate_the_signer_signed(
-    engine, service, finding, findings, clock
+    engine, service, finding, findings, clock, mandate_key
 ):
-    parent = _mandate(finding, clock)
+    parent = _mandate(mandate_key, finding, clock)
     service.sign_mandate(_raw(parent), caller="worker")
     child = _mandate(
+        mandate_key,
         finding,
         clock,
         parent_mandate_id=parent["mandate_id"],
         allowed_tools=["get_asset"],
         evidence_ids=[],
-        budget={"max_calls": 2, "max_calls_per_tool": 1},
+        max_calls=2,
+        max_calls_per_tool=1,
+        max_evidence_requests=0,
         expires_at=(clock() + timedelta(minutes=10)).isoformat(),
     )
     service.sign_mandate(_raw(child), caller="worker")
@@ -385,7 +445,9 @@ def test_delegation_may_only_narrow_a_mandate_the_signer_signed(
         ).scalar_one() == uuid.UUID(parent["mandate_id"])
 
     def delegated(**changes):
-        return _mandate(finding, clock, parent_mandate_id=parent["mandate_id"], **changes)
+        return _mandate(
+            mandate_key, finding, clock, parent_mandate_id=parent["mandate_id"], **changes
+        )
 
     _refused(service, delegated(allowed_tools=["get_component"]), 403, "widens allowed_tools")
     _refused(
@@ -396,7 +458,13 @@ def test_delegation_may_only_narrow_a_mandate_the_signer_signed(
     )
     _refused(
         service,
-        delegated(budget={"max_calls": 7, "max_calls_per_tool": 2}),
+        delegated(max_calls=7),
+        403,
+        "widens the budget",
+    )
+    _refused(
+        service,
+        delegated(max_evidence_requests=2),
         403,
         "widens the budget",
     )
@@ -407,7 +475,7 @@ def test_delegation_may_only_narrow_a_mandate_the_signer_signed(
         "outlives",
     )
     other = findings()
-    elsewhere = _mandate(other, clock, parent_mandate_id=parent["mandate_id"])
+    elsewhere = _mandate(mandate_key, other, clock, parent_mandate_id=parent["mandate_id"])
     _refused(service, elsewhere, 403, "keep its parent's finding")
 
     clock.advance(minutes=31)
@@ -419,10 +487,12 @@ def test_delegation_may_only_narrow_a_mandate_the_signer_signed(
     )
 
 
-def test_signed_mandates_are_append_only(engine, service, finding, clock, role_engines):
+def test_signed_mandates_are_append_only(
+    engine, service, finding, clock, role_engines, mandate_key
+):
     from sqlalchemy.exc import DBAPIError
 
-    body = _mandate(finding, clock)
+    body = _mandate(mandate_key, finding, clock)
     service.sign_mandate(_raw(body), caller="worker")
     with pytest.raises(DBAPIError), engine.begin() as connection:
         connection.execute(text("UPDATE signed_mandate SET caller = 'api'"))

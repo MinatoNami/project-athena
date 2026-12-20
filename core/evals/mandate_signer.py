@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-import base64
-import binascii
-import json
+import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from athena.investigation.mandate import MandateVerifier
 from athena.signing.client import MandateSigner, SignerClient
+from athena.signing.wire import API_CALLER, WORKER_CALLER
 
 SIGNER_BASE_URL = "http://signer.test"
 MANDATE_PATH = "/v1/mandates/sign"
@@ -19,12 +17,17 @@ MANDATE_PATH = "/v1/mandates/sign"
 
 class InProcessSigner:
     def __init__(self, *, session_factory: Any = None) -> None:
+        from fastapi.testclient import TestClient
+
         from athena.db.base import _get_factory
+        from athena_signer.app import create_app
+        from athena_signer.auth import CallerAuthenticator
         from athena_signer.keys import GrantKey, MandateKey
         from athena_signer.service import SignerService
         from athena_signer.webauthn import RelyingParty
 
         self.mandate_key = MandateKey(Ed25519PrivateKey.generate())
+        self.worker_secret = secrets.token_bytes(48)
         self.service = SignerService(
             key=GrantKey(Ed25519PrivateKey.generate()),
             relying_party=RelyingParty(
@@ -33,31 +36,26 @@ class InProcessSigner:
             session_factory=session_factory or _get_factory(),
             mandate_key=self.mandate_key,
         )
+        authenticator = CallerAuthenticator(
+            {API_CALLER: secrets.token_bytes(48), WORKER_CALLER: self.worker_secret}
+        )
+        self.http = TestClient(create_app(self.service, authenticator), base_url=SIGNER_BASE_URL)
         self.requests: list[bytes] = []
-        self.transport = httpx.MockTransport(self._handle)
+        real = self.service.sign_mandate
+
+        def recording(body: bytes, **kwargs: Any) -> dict[str, Any]:
+            self.requests.append(body)
+            return real(body, **kwargs)
+
+        self.service.sign_mandate = recording
 
     @property
     def public_key(self) -> bytes:
         return self.mandate_key.public_key
 
-    def _handle(self, request: httpx.Request) -> httpx.Response:
-        from athena_signer.service import SignerRefusal
-
-        if request.method != "POST" or request.url.path != MANDATE_PATH:
-            return httpx.Response(404, json={"detail": "not found"})
-        try:
-            raw = base64.b64decode(json.loads(request.content)["body"], validate=True)
-        except (KeyError, TypeError, ValueError, binascii.Error):
-            return httpx.Response(400, json={"detail": "body must be base64"})
-        self.requests.append(raw)
-        try:
-            return httpx.Response(200, json=self.service.sign_mandate(raw))
-        except SignerRefusal as refusal:
-            return httpx.Response(refusal.status, json={"detail": refusal.reason})
-
     def signer(self) -> MandateSigner:
-        client = httpx.Client(base_url=SIGNER_BASE_URL, transport=self.transport)
-        return MandateSigner(SignerClient(client), public_key=self.public_key)
+        client = SignerClient(self.http, caller=WORKER_CALLER, secret=self.worker_secret)
+        return MandateSigner(client, public_key=self.public_key)
 
     def verifier(self, **options: Any) -> MandateVerifier:
         return MandateVerifier(self.public_key, **options)
