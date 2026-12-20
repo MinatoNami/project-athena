@@ -4,14 +4,24 @@ import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from athena.api.deps import Principal, can_operate, can_read, db
+from athena.api.deps import Principal, can_operate, can_read, db, operate_with_step_up
+from athena.approvals.announce import announce_proposal
+from athena.approvals.proposals import propose_from_runtime_policy
+from athena.audit import record
 from athena.db.models import RuntimePolicy
 from athena.runtime import tetragon as t
 from athena.runtime import yamltext
+from athena.runtime.deployments import (
+    DEPLOYMENT_REQUESTED,
+    DeploymentRefused,
+    deployment_parameters,
+    node_states,
+    observed_on,
+)
 from athena.runtime.policy import PolicyRefused, generate, parse_spec
 from athena.runtime.store import (
     PolicyStoreError,
@@ -24,6 +34,7 @@ from athena.runtime.store import (
 from athena.runtime.validate import validate_policy
 
 router = APIRouter(tags=["runtime-policies"])
+PolicyStatus = Literal["draft", "validated", "observing", "enforcing", "removed"]
 
 
 class SpecBody(BaseModel):
@@ -48,6 +59,12 @@ class CreateBody(BaseModel):
 
 class StatusBody(BaseModel):
     status: Literal["draft", "validated", "observing"]
+
+
+class DeploymentBody(BaseModel):
+    node_id: uuid.UUID
+    operation: Literal["apply", "remove"] = "apply"
+    enforce_actions: list[dict[str, Any]] = Field(default_factory=list, max_length=3)
 
 
 def _spec(raw: dict[str, Any]) -> Any:
@@ -121,9 +138,7 @@ def create(
 @router.get("/runtime-policies")
 def list_policies(
     name: str | None = None,
-    policy_status: Literal["draft", "validated", "observing"] | None = Query(
-        default=None, alias="status"
-    ),
+    policy_status: PolicyStatus | None = Query(default=None, alias="status"),
     limit: int = Query(default=100, ge=1, le=500),
     _: Principal = Depends(can_read),
     session: Session = Depends(db),
@@ -172,3 +187,73 @@ def change_status(
     except PolicyStoreError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     return serialise(policy)
+
+
+@router.get("/runtime-policies/{policy_id}/deployments")
+def list_deployments(
+    policy_id: uuid.UUID,
+    _: Principal = Depends(can_read),
+    session: Session = Depends(db),
+) -> dict[str, Any]:
+    policy = _policy(session, policy_id)
+    states = node_states(session, policy.id)
+    return {
+        "policy_id": str(policy.id),
+        "status": policy.status,
+        "nodes": [
+            {key: value for key, value in state.items() if key != "seq"}
+            for _, state in sorted(states.items())
+        ],
+    }
+
+
+@router.post("/runtime-policies/{policy_id}/deployments", status_code=status.HTTP_201_CREATED)
+def request_deployment(
+    policy_id: uuid.UUID,
+    body: DeploymentBody,
+    principal: Principal = Depends(operate_with_step_up),
+    session: Session = Depends(db),
+) -> dict[str, Any]:
+    policy = _policy(session, policy_id)
+    try:
+        action, parameters = deployment_parameters(
+            session,
+            policy,
+            node_id=body.node_id,
+            operation=body.operation,
+            enforce_actions=body.enforce_actions,
+        )
+    except DeploymentRefused as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    target = f"node:{body.node_id}"
+    evidence = {
+        "kind": "runtime_policy",
+        "policy_id": str(policy.id),
+        "policy_version": policy.version,
+        "policy_status": policy.status,
+        "content_hash": parameters["content_hash"],
+        "observed_hash": policy.content_hash,
+        "mode": parameters["mode"],
+        "observed_on_node": observed_on(session, policy, body.node_id),
+    }
+    try:
+        proposal_id = propose_from_runtime_policy(
+            session,
+            action=action,
+            target=target,
+            parameters=parameters,
+            finding_id=policy.finding_id,
+            requester_id=principal.user.id,
+            requested_by=principal.actor,
+            evidence=[evidence],
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    record(
+        session,
+        actor=principal.actor,
+        action=DEPLOYMENT_REQUESTED,
+        subject=f"runtime_policy:{policy.id}",
+        detail={**evidence, "action": action, "target": target, "proposal_id": str(proposal_id)},
+    )
+    return announce_proposal(session, actor=principal.actor, proposal_id=proposal_id)

@@ -73,6 +73,7 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/playbooks/import"),
     ("POST", "/api/v1/playbooks/runs"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/advance"),
+    ("POST", "/api/v1/runtime-policies/{policy_id}/deployments"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/steps/{step_id}/complete"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/steps/{step_id}/parameters"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/export/tracecat"),

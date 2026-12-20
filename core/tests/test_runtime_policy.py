@@ -515,7 +515,8 @@ def test_build_request_makes_an_observe_payload_for_the_executor():
     record = _record("observing")
     request = build_request(record, operation="apply", node_id=uuid.uuid4(), grant_id=uuid.uuid4())
     payload = request.payload()
-    assert payload["action"] == "runtime.tracing_policy"
+    assert payload["action"] == "sensor.policy_apply"
+    assert request.grant_parameters()["content_hash"] == record.content_hash
     assert payload["mode"] == "observe"
     assert payload["content_hash"] == record.content_hash
     assert VirtualPatchRequest.model_validate(payload) == request
@@ -523,8 +524,10 @@ def test_build_request_makes_an_observe_payload_for_the_executor():
 
 def test_build_request_refuses_enforcement_drafts_and_tampering():
     ids = {"node_id": uuid.uuid4(), "grant_id": uuid.uuid4()}
-    with pytest.raises(EnforcementUnavailable, match="not available"):
+    with pytest.raises(EnforcementUnavailable, match="observing on this node first"):
         build_request(_record(), operation="apply", mode="enforce", **ids)
+    with pytest.raises(EnforcementUnavailable, match="observing on this node first"):
+        build_request(_record("observing"), operation="apply", mode="enforce", **ids)
     with pytest.raises(EnforcementUnavailable, match="draft"):
         build_request(_record("draft"), operation="apply", **ids)
     with pytest.raises(EnforcementUnavailable, match="hash"):

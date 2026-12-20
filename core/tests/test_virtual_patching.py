@@ -1,0 +1,377 @@
+from __future__ import annotations
+
+import pathlib
+import secrets
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import delete, text
+from sqlalchemy.orm import Session
+
+from athena.approvals.controls import approval_refusal
+from athena.approvals.plans import PLANNERS, dry_run
+from athena.approvals.proposals import proposal_for_record, propose_from_plan
+from athena.approvals.records import load_change_record
+from athena.approvals.sensor_plans import POLICY_APPLY, POLICY_REMOVE
+from athena.audit import record
+from athena.db.models import RuntimePolicy
+from athena.runtime import tetragon as t
+from athena.runtime.deployments import node_states, record_deployments
+from athena.runtime.enforcement import (
+    EnforcementUnavailable,
+    enforcing_document,
+    observe_projection,
+)
+from athena.runtime.policy import ProtectFile, UprobeHook, generate
+from athena.runtime.shield import ShieldAttestation, ShirudoGateClosed, record_attestation
+
+SIGKILL = [{"action": "Sigkill"}]
+
+
+def _unique(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:10]}"
+
+
+@pytest.fixture
+def people(engine):
+    from athena.api.auth import hash_token
+    from athena.db.models import Session_, User
+
+    created: dict[str, tuple[uuid.UUID, str]] = {}
+    with Session(engine) as s:
+        for role in ("operator", "viewer"):
+            user = User(
+                email=f"vp-{role}-{uuid.uuid4().hex[:8]}@example.test",
+                password_hash=secrets.token_hex(16),
+                role=role,
+            )
+            s.add(user)
+            s.flush()
+            token = secrets.token_urlsafe(32)
+            s.add(
+                Session_(
+                    user_id=user.id,
+                    token_hash=hash_token(token),
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    step_up_at=datetime.now(UTC),
+                )
+            )
+            created[role] = (user.id, token)
+        s.commit()
+    yield created
+    with Session(engine) as s:
+        s.execute(
+            text(
+                "DELETE FROM approval_proposal WHERE change_record_id IN "
+                "(SELECT id FROM change_record WHERE requester_id = ANY(:ids))"
+            ),
+            {"ids": [u for u, _ in created.values()]},
+        )
+        s.execute(
+            text("DELETE FROM change_record WHERE requester_id = ANY(:ids)"),
+            {"ids": [u for u, _ in created.values()]},
+        )
+        s.execute(delete(User).where(User.id.in_([u for u, _ in created.values()])))
+        s.commit()
+
+
+@pytest.fixture
+def node(engine):
+    node_id = uuid.uuid4()
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO node (id, display_name, public_key, capabilities) "
+                "VALUES (:id, 'tetragon-host', :key, '[]'::jsonb)"
+            ),
+            {"id": node_id, "key": secrets.token_bytes(32)},
+        )
+    yield node_id
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM node WHERE id = :id"), {"id": node_id})
+
+
+def _client(token: str):
+    from fastapi.testclient import TestClient
+
+    from athena.api.app import create_app
+    from athena.api.auth import SESSION_COOKIE
+
+    return TestClient(create_app(), cookies={SESSION_COOKIE: token})
+
+
+def _executor_event(engine, record_id: str, action: str, plan_change: dict, *, kind="APPLIED"):
+    with Session(engine) as s:
+        detail = {"action": action, "result": "verified", "record_state": "verified"}
+        if kind == "APPLIED":
+            detail["observation"] = {
+                "target": plan_change["target"],
+                "operation": "remove" if action == POLICY_REMOVE else "apply",
+                "policy_id": plan_change["policy_id"],
+                "policy_version": plan_change["policy_version"],
+                "content_hash": plan_change["content_hash"],
+                "mode": plan_change["mode"],
+            }
+        else:
+            detail["result"] = "rolled_back"
+        record(
+            s,
+            actor="executor",
+            action=f"CHANGE_{kind}",
+            subject=f"change_record:{record_id}",
+            detail=detail,
+        )
+        s.commit()
+
+
+def _sweep(engine) -> dict[str, int]:
+    with Session(engine) as s:
+        counts = record_deployments(s)
+        s.commit()
+    return counts
+
+
+def _request(client, policy_id, node_id, **body):
+    return client.post(
+        f"/api/v1/runtime-policies/{policy_id}/deployments",
+        json={"node_id": str(node_id), **body},
+    )
+
+
+def _change(engine, proposal: dict) -> dict:
+    with Session(engine) as s:
+        row = load_change_record(s, uuid.UUID(proposal["change_record"]["id"]))
+        return {"id": str(row.id), "action": row.action, "target": row.target, **row.parameters}
+
+
+def _refusal(engine, record_id: str):
+    with Session(engine) as s:
+        change = load_change_record(s, uuid.UUID(record_id))
+        proposal = proposal_for_record(s, change.id)
+        return approval_refusal(s, change, proposal, now=datetime.now(UTC))
+
+
+def _applied(engine, change: dict) -> None:
+    _executor_event(
+        engine,
+        change["id"],
+        change["action"],
+        {**change, "target": change["target"]},
+    )
+
+
+def test_the_sensor_planners_are_byte_identical_copies():
+    from athena.approvals import sensor_plans
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    executor = root / "executor" / "athena_executor" / "actions" / "sensor_plans.py"
+    assert pathlib.Path(sensor_plans.__file__).read_bytes() == executor.read_bytes()
+
+
+def test_the_sensor_actions_have_deterministic_dry_runs():
+    assert {POLICY_APPLY, POLICY_REMOVE} <= set(PLANNERS)
+    generated = generate(ProtectFile(path="/etc/shadow"))
+    parameters = {
+        "policy_id": str(uuid.uuid4()),
+        "policy_name": generated.name,
+        "policy_version": 1,
+        "content_hash": generated.content_hash,
+        "mode": "observe",
+        "document": generated.document,
+    }
+    target = f"node:{uuid.uuid4()}"
+    plan, digest = dry_run(POLICY_APPLY, target, parameters)
+    assert plan["change"]["actions"] == ["Post"]
+    assert dry_run(POLICY_APPLY, target, dict(reversed(parameters.items())))[1] == digest
+
+
+def test_sensor_actions_are_not_proposed_from_a_bare_plan(session):
+    with pytest.raises(ValueError, match="requested from its runtime policy"):
+        propose_from_plan(
+            session,
+            action=POLICY_APPLY,
+            target=f"node:{uuid.uuid4()}",
+            parameters={},
+            finding_id=None,
+            requester_id=uuid.uuid4(),
+            requested_by="user:x",
+        )
+
+
+def test_enforcement_adds_actions_only_to_the_observed_policy():
+    generated = generate(ProtectFile(path="/etc/shadow"))
+    enforced = enforcing_document(generated.document, SIGKILL)
+    assert enforced != generated.document
+    assert t.content_hash(observe_projection(enforced)) == generated.content_hash
+    with pytest.raises(EnforcementUnavailable, match="each enforcing action"):
+        enforcing_document(generated.document, [{"action": "Post"}])
+    with pytest.raises(EnforcementUnavailable, match="between one"):
+        enforcing_document(generated.document, [])
+    uprobe = generate(UprobeHook(path="/usr/lib/libc.so.6", symbols=["system"]))
+    with pytest.raises(EnforcementUnavailable, match="does not validate"):
+        enforcing_document(uprobe.document, [{"action": "Override", "argError": -1}])
+
+
+def test_observe_then_enforce_then_remove_runs_through_approvals(engine, people, node):
+    operator = _client(people["operator"][1])
+    created = operator.post(
+        "/api/v1/runtime-policies",
+        json={"spec": {"type": "protect_file", "path": "/etc/shadow", "name": _unique("vp")}},
+    )
+    policy_id = created.json()["id"]
+
+    draft = _request(operator, policy_id, node)
+    assert draft.status_code == 409 and "draft" in draft.text
+    operator.post(f"/api/v1/runtime-policies/{policy_id}/validate")
+
+    early = _request(operator, policy_id, node, enforce_actions=SIGKILL)
+    assert early.status_code == 409 and "observing on this node first" in early.text
+    assert (
+        _client(people["viewer"][1])
+        .post(f"/api/v1/runtime-policies/{policy_id}/deployments", json={"node_id": str(node)})
+        .status_code
+        == 403
+    )
+
+    observe = _request(operator, policy_id, node)
+    assert observe.status_code == 201, observe.text
+    observe_change = _change(engine, observe.json())
+    assert observe_change["action"] == POLICY_APPLY and observe_change["mode"] == "observe"
+    assert _refusal(engine, observe_change["id"]).code == "recommend_only"
+    with Session(engine) as s:
+        assert s.get(RuntimePolicy, uuid.UUID(policy_id)).status == "validated"
+        requested = s.execute(
+            text(
+                "SELECT count(*) FROM audit_event WHERE subject = :s "
+                "AND action = 'RUNTIME_POLICY_DEPLOYMENT_REQUESTED'"
+            ),
+            {"s": f"runtime_policy:{policy_id}"},
+        ).scalar_one()
+        assert requested == 1
+
+    _applied(engine, observe_change)
+    assert _sweep(engine)["recorded"] >= 1
+    assert _sweep(engine)["recorded"] == 0
+    with Session(engine) as s:
+        policy = s.get(RuntimePolicy, uuid.UUID(policy_id))
+        assert policy.status == "observing"
+        assert node_states(s, policy.id)[str(node)]["mode"] == "observe"
+
+    again = _request(operator, policy_id, node)
+    assert again.status_code == 409 and "already deployed" in again.text
+
+    enforce = _request(operator, policy_id, node, enforce_actions=SIGKILL)
+    assert enforce.status_code == 201, enforce.text
+    enforce_change = _change(engine, enforce.json())
+    assert enforce_change["mode"] == "enforce"
+    assert enforce_change["content_hash"] != created.json()["content_hash"]
+    assert _refusal(engine, enforce_change["id"]).code == "recommend_only"
+
+    _applied(engine, enforce_change)
+    _sweep(engine)
+    with Session(engine) as s:
+        assert s.get(RuntimePolicy, uuid.UUID(policy_id)).status == "enforcing"
+
+    remove = _request(operator, policy_id, node, operation="remove")
+    assert remove.status_code == 201, remove.text
+    remove_change = _change(engine, remove.json())
+    assert remove_change["action"] == POLICY_REMOVE
+    assert remove_change["content_hash"] == enforce_change["content_hash"]
+    assert remove_change["mode"] == "enforce"
+
+    _applied(engine, remove_change)
+    _sweep(engine)
+    with Session(engine) as s:
+        assert s.get(RuntimePolicy, uuid.UUID(policy_id)).status == "removed"
+    stale = _refusal(engine, enforce_change["id"])
+    assert stale is not None and stale.code == "stale"
+
+    _executor_event(engine, remove_change["id"], POLICY_REMOVE, {}, kind="ROLLED_BACK")
+    _sweep(engine)
+    with Session(engine) as s:
+        policy = s.get(RuntimePolicy, uuid.UUID(policy_id))
+        assert policy.status == "enforcing"
+        assert node_states(s, policy.id)[str(node)]["operation"] == "rollback"
+
+    listed = _client(people["viewer"][1]).get(f"/api/v1/runtime-policies/{policy_id}/deployments")
+    assert listed.status_code == 200
+    assert listed.json()["status"] == "enforcing"
+    assert listed.json()["nodes"][0]["state"] == "present"
+
+
+def test_a_revoked_or_unknown_node_cannot_receive_a_policy(engine, people, node):
+    operator = _client(people["operator"][1])
+    created = operator.post(
+        "/api/v1/runtime-policies",
+        json={"spec": {"type": "protect_file", "path": "/etc/passwd", "name": _unique("vp")}},
+    )
+    policy_id = created.json()["id"]
+    operator.post(f"/api/v1/runtime-policies/{policy_id}/validate")
+    unknown = _request(operator, policy_id, uuid.uuid4())
+    assert unknown.status_code == 409 and "unknown or revoked" in unknown.text
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE node SET revoked_at = now() WHERE id = :id"), {"id": node})
+    assert _request(operator, policy_id, node).status_code == 409
+
+
+def test_shirudo_attestation_goes_to_the_audit_chain_only_in_a_lab(session):
+    from athena.config import Settings
+
+    attestation = ShieldAttestation(
+        node_id=uuid.uuid4(),
+        profile="cve-shield",
+        quote_sha256="a" * 64,
+        pcr_digest="b" * 64,
+        attested_at=datetime.now(UTC),
+    )
+    with pytest.raises(ShirudoGateClosed):
+        record_attestation(session, attestation, Settings(_env_file=None), actor="executor")
+    lab = Settings(_env_file=None, shirudo_lab=True, environment="lab")
+    record_attestation(session, attestation, lab, actor="executor")
+    detail = session.execute(
+        text(
+            "SELECT detail FROM audit_event WHERE action = 'SHIRUDO_ATTESTATION' AND subject = :s"
+        ),
+        {"s": f"node:{attestation.node_id}"},
+    ).scalar_one()
+    assert detail["source"] == "shirudo attest" and detail["quote_sha256"] == "a" * 64
+
+
+def test_the_enforcement_migration_downgrades_and_upgrades_cleanly(engine):
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", engine.url.render_as_string(hide_password=False))
+    name = _unique("vp-mig")
+    generated = generate(ProtectFile(path="/etc/group", name=name))
+    with Session(engine) as s:
+        s.add(
+            RuntimePolicy(
+                name=name,
+                version=1,
+                kind=generated.kind,
+                source="generated",
+                content_hash=generated.content_hash,
+                document=generated.document,
+                status="enforcing",
+                validation_errors=[],
+                created_by="user:t",
+            )
+        )
+        s.commit()
+    command.downgrade(cfg, "0084")
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                text("SELECT status FROM runtime_policy WHERE name = :n"), {"n": name}
+            ).scalar_one()
+            == "observing"
+        )
+    command.upgrade(cfg, "head")
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE runtime_policy SET status = 'removed' WHERE name = :n"), {"n": name}
+        )
+        connection.execute(text("DELETE FROM runtime_policy WHERE name = :n"), {"n": name})

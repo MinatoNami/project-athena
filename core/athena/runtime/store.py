@@ -16,10 +16,15 @@ from athena.runtime.validate import validate_policy
 DRAFT = "draft"
 VALIDATED = "validated"
 OBSERVING = "observing"
+ENFORCING = "enforcing"
+REMOVED = "removed"
+STATUSES = (DRAFT, VALIDATED, OBSERVING, ENFORCING, REMOVED)
 TRANSITIONS: dict[str, frozenset[str]] = {
     DRAFT: frozenset(),
     VALIDATED: frozenset({OBSERVING, DRAFT}),
     OBSERVING: frozenset({VALIDATED, DRAFT}),
+    ENFORCING: frozenset(),
+    REMOVED: frozenset({VALIDATED, DRAFT}),
 }
 
 
@@ -202,6 +207,35 @@ def set_status(
         },
     )
     return policy
+
+
+def settle_status(
+    session: Session, policy: RuntimePolicy, status: str, *, actor: str, reason: dict[str, Any]
+) -> bool:
+    if status not in STATUSES:
+        raise PolicyStoreError(f"unknown status {status!r}")
+    if policy.status == status:
+        return False
+    before = policy.status
+    policy.status = status
+    policy.status_changed_by = actor
+    policy.status_changed_at = func.now()
+    session.flush()
+    record(
+        session,
+        actor=actor,
+        action="RUNTIME_POLICY_STATUS",
+        subject=_subject(policy),
+        detail={
+            "name": policy.name,
+            "version": policy.version,
+            "content_hash": policy.content_hash,
+            "from": before,
+            "to": status,
+            **reason,
+        },
+    )
+    return True
 
 
 def serialise(policy: RuntimePolicy, *, include_document: bool = True) -> dict[str, Any]:

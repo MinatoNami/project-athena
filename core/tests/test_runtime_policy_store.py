@@ -150,18 +150,18 @@ def test_a_draft_cannot_skip_validation_or_enforce(session, target):
     assert policy.status == "draft"
 
 
-def test_enforcing_is_never_a_stored_status(session):
+def test_enforcing_is_never_set_by_hand(session):
     policy, _ = create_from_spec(
         session, ProtectFile(path="/etc/hosts", name=_unique("hosts")), actor="user:t"
     )
     validate_stored(session, policy, actor="user:t")
-    with pytest.raises(PolicyStoreError, match="unknown status"):
+    with pytest.raises(PolicyStoreError, match="cannot move a validated policy to enforcing"):
         set_status(session, policy, "enforcing", actor="user:t")
     session.flush()
     with pytest.raises(Exception, match="check"):
         with session.begin_nested():
             session.execute(
-                text("UPDATE runtime_policy SET status = 'enforcing' WHERE id = :id"),
+                text("UPDATE runtime_policy SET status = 'armed' WHERE id = :id"),
                 {"id": policy.id},
             )
 
@@ -252,4 +252,7 @@ def test_api_role_reads_and_writes_runtime_policies_but_never_deletes(engine):
     granted: dict[str, set[str]] = {}
     for grantee, privilege in rows:
         granted.setdefault(grantee, set()).add(privilege)
-    assert granted == {"athena_api": {"SELECT", "INSERT", "UPDATE"}}
+    assert granted == {
+        "athena_api": {"SELECT", "INSERT", "UPDATE"},
+        "athena_worker": {"SELECT", "UPDATE"},
+    }
