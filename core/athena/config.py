@@ -107,9 +107,24 @@ class Settings(BaseSettings):
         "alpine/git:v2.54.1"
         "@sha256:29cff25811f790b9f72fc266bf8009a5a911714c0e03c31c47339c50909d9aef"
     )
+    node_image: str = (
+        "node:22.21.1-slim"
+        "@sha256:25b3eb23a00590b7499f2a2ce939322727fcce1b15fdd69754fcd09536a3ae2c"
+    )
+    python_image: str = (
+        "python:3.12.12-slim"
+        "@sha256:f3fa41d74a768c2fce8016b98c191ae8c1bacd8f1152870a3f9f87d350920b7c"
+    )
+    golang_image: str = (
+        "golang:1.27.3-alpine"
+        "@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18"
+    )
+    patch_fetch_timeout: int = Field(default=900, ge=60)
+    patch_test_timeout: int = Field(default=1800, ge=60)
 
     @field_validator(
-        "gitleaks_image", "trivy_image", "syft_image", "git_image", mode="before"
+        "gitleaks_image", "trivy_image", "syft_image", "git_image",
+        "node_image", "python_image", "golang_image", mode="before"
     )
     @classmethod
     def _blank_image_means_default(cls, value: Any, info: Any) -> Any:
