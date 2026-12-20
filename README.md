@@ -61,7 +61,8 @@ box unless you put something in front of it deliberately.
 | `2375` | `docker-proxy` | Read-only Docker socket proxy, for image scanning. | `ATHENA_DOCKER_PROXY_PORT` / `ATHENA_DOCKER_PROXY_BIND` |
 
 Not published at all, and reachable only on the internal compose network: `db`
-(Postgres 5432), `worker`, `scheduler`, `executor`.
+(Postgres 5432), `worker`, `scheduler`, `executor`, and `egress-proxy` (3128, on
+the sandbox network).
 
 ### Putting a gateway in front
 
@@ -83,6 +84,32 @@ Serving the dashboard under a **path prefix** rather than its own hostname needs
 more than a proxy rule: Nuxt writes asset URLs into the client bundle at build
 time, so the base path has to be baked in when the image is built. Give it a
 subdomain unless you are prepared to rebuild for the path.
+
+## Scanner sandbox egress
+
+Scanners run in throwaway containers with no network. The two that need one, the
+git clone and the Syft image scan, run on the `athena-sandbox` network, which is
+`internal: true`: the only way out is `egress-proxy`, which lets each sandbox run
+reach only the destinations that run declared, and only while it is running.
+Every connection, allowed or refused, is written to `sandbox_connection`, linked to
+its `sandbox_run` row (purpose, subject, image, permitted destinations, outcome).
+
+The operator decides which external hosts a sandbox may ever declare:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ATHENA_SANDBOX_EGRESS_ALLOW` | `github.com,gitlab.com,bitbucket.org` | Comma-separated hosts a sandbox may reach. `host` means port 443; `host:port` for anything else; `*.example.com` covers subdomains only. A repository on any other host fails to clone with a message naming the host. |
+| `ATHENA_SANDBOX_NETWORK` | `athena-sandbox` | The internal network networked sandboxes join. |
+| `ATHENA_SANDBOX_EGRESS_PROXY` | `egress-proxy:3128` | Where sandboxes find the proxy. |
+
+Set `ATHENA_SANDBOX_EGRESS_ALLOW` in `deploy/.env`, for example
+`ATHENA_SANDBOX_EGRESS_ALLOW=github.com,git.example.internal:8443`. Repositories
+are cloned over https only; ssh clone URLs are refused because they cannot go
+through the proxy. The image scan reaches only the Docker socket proxy, which is
+Athena's own service and needs no allowlist entry. The proxy refuses any
+allowlisted name that resolves to a loopback, link-local or private address, so
+an internal Git server must be listed by a name that resolves to a routable
+address.
 
 ## Deploy to a remote host
 

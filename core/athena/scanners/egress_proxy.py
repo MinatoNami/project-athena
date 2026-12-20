@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import socket
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from urllib.parse import urlsplit, urlunsplit
+
+import structlog
+
+from athena.config import get_settings
+from athena.scanners.egress import (
+    Destination,
+    EgressPolicyError,
+    address_permitted,
+    normalise_host,
+    split_host_port,
+)
+from athena.scanners.egress_ledger import DatabaseLedger, EgressLedger, RunGrant
+
+log = structlog.get_logger(__name__)
+
+REQUEST_HEAD_LIMIT = 16 * 1024
+HEAD_TIMEOUT = 10.0
+CONNECT_TIMEOUT = 15.0
+IDLE_TIMEOUT = 300.0
+CHUNK = 64 * 1024
+HTTP_PORT = 80
+HOP_BY_HOP = {"proxy-authorization", "proxy-connection", "connection", "keep-alive"}
+
+Resolver = Callable[[str, int], Awaitable[list[str]]]
+
+
+class ProxyRequestError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+@dataclass(frozen=True)
+class ProxyRequest:
+    method: str
+    host: str
+    port: int
+    token: uuid.UUID | None
+    forward_head: bytes | None = None
+
+    @property
+    def tunnel(self) -> bool:
+        return self.method == "CONNECT"
+
+
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    status: int
+    reason: str
+    run_id: uuid.UUID | None = None
+    destination: Destination | None = None
+
+
+def parse_request(head: bytes) -> ProxyRequest:
+    try:
+        text = head.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ProxyRequestError(400, "request head is not ASCII") from exc
+    lines = text.split("\r\n")
+    parts = lines[0].split(" ")
+    if len(parts) != 3 or parts[2] not in ("HTTP/1.0", "HTTP/1.1"):
+        raise ProxyRequestError(400, "malformed request line")
+    method, target, version = parts
+    headers = _headers(lines[1:])
+    token = _token(headers)
+
+    try:
+        if method == "CONNECT":
+            host, port = split_host_port(target)
+            return ProxyRequest(method=method, host=host, port=port, token=token)
+
+        url = urlsplit(target)
+        if url.scheme != "http" or not url.hostname:
+            raise ProxyRequestError(
+                400, "only CONNECT tunnels and absolute http:// requests are proxied"
+            )
+        host = normalise_host(url.hostname)
+        port = url.port or HTTP_PORT
+    except EgressPolicyError as exc:
+        raise ProxyRequestError(400, str(exc)) from exc
+    except ValueError as exc:
+        raise ProxyRequestError(400, f"malformed target: {exc}") from exc
+
+    origin_form = urlunsplit(("", "", url.path or "/", url.query, ""))
+    kept = [f"{name}: {value}" for name, value in headers if name.lower() not in HOP_BY_HOP]
+    forward = "\r\n".join([f"{method} {origin_form} {version}", *kept, "Connection: close"])
+    return ProxyRequest(
+        method=method,
+        host=host,
+        port=port,
+        token=token,
+        forward_head=(forward + "\r\n\r\n").encode("ascii"),
+    )
+
+
+def _headers(lines: list[str]) -> list[tuple[str, str]]:
+    headers = []
+    for line in lines:
+        if not line:
+            continue
+        name, sep, value = line.partition(":")
+        if not sep or not name or name != name.strip():
+            raise ProxyRequestError(400, "malformed header")
+        headers.append((name, value.strip()))
+    return headers
+
+
+def _token(headers: list[tuple[str, str]]) -> uuid.UUID | None:
+    for name, value in headers:
+        if name.lower() != "proxy-authorization":
+            continue
+        scheme, _, encoded = value.partition(" ")
+        if scheme.lower() != "basic":
+            return None
+        try:
+            username = base64.b64decode(encoded.strip(), validate=True).decode("ascii")
+            return uuid.UUID(hex=username.partition(":")[0])
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            return None
+    return None
+
+
+def decide(request: ProxyRequest, grant: RunGrant | None) -> Decision:
+    if request.token is None:
+        return Decision(False, 407, "no sandbox run token")
+    if grant is None:
+        return Decision(False, 403, f"no active sandbox run {request.token}")
+    destination = grant.permits(request.host, request.port)
+    if destination is None:
+        return Decision(
+            False, 403, "destination is not in the run's egress allowlist", run_id=grant.run_id
+        )
+    return Decision(True, 200, "allowlisted", run_id=grant.run_id, destination=destination)
+
+
+def vet_addresses(
+    addresses: list[str],
+    destination: Destination,
+    *,
+    check: Callable[..., bool] = address_permitted,
+) -> str | None:
+    if not addresses:
+        return None
+    if not all(check(a, internal=destination.internal) for a in addresses):
+        return None
+    return addresses[0]
+
+
+async def system_resolver(host: str, port: int) -> list[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return list(dict.fromkeys(info[4][0] for info in infos))
+
+
+class EgressProxy:
+    def __init__(
+        self,
+        ledger: EgressLedger | None = None,
+        *,
+        resolver: Resolver = system_resolver,
+        address_check: Callable[..., bool] = address_permitted,
+        idle_timeout: float = IDLE_TIMEOUT,
+    ) -> None:
+        self.ledger = ledger or DatabaseLedger()
+        self.resolver = resolver
+        self.address_check = address_check
+        self.idle_timeout = idle_timeout
+
+    async def start(self, host: str, port: int) -> asyncio.Server:
+        return await asyncio.start_server(self.handle, host, port, limit=REQUEST_HEAD_LIMIT)
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await self._handle(reader, writer)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("egress_proxy.error", error=str(exc))
+        finally:
+            await _close(writer)
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), HEAD_TIMEOUT)
+            request = parse_request(head[:-4])
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError):
+            await _respond(writer, 400, "incomplete or oversized request head")
+            return
+        except ProxyRequestError as exc:
+            await _respond(writer, exc.status, exc.message)
+            return
+
+        grant = None
+        if request.token is not None:
+            grant = await asyncio.to_thread(self.ledger.active_grant, request.token)
+        decision = decide(request, grant)
+        if not decision.allowed:
+            await self._refuse(writer, request, decision)
+            return
+
+        assert decision.destination is not None
+        try:
+            addresses = await asyncio.wait_for(
+                self.resolver(request.host, request.port), CONNECT_TIMEOUT
+            )
+        except (OSError, TimeoutError):
+            addresses = []
+        address = vet_addresses(addresses, decision.destination, check=self.address_check)
+        if address is None:
+            await self._refuse(
+                writer,
+                request,
+                Decision(
+                    False,
+                    403,
+                    "destination does not resolve, or resolves to a forbidden address: "
+                    + ", ".join(addresses[:4]),
+                    run_id=decision.run_id,
+                ),
+            )
+            return
+
+        try:
+            upstream_reader, upstream_writer = await asyncio.wait_for(
+                asyncio.open_connection(address, request.port), CONNECT_TIMEOUT
+            )
+        except (OSError, TimeoutError) as exc:
+            await self._record(
+                request,
+                decision,
+                address=address,
+                allowed=True,
+                reason=f"upstream unreachable: {exc}",
+                closed=True,
+            )
+            await _respond(writer, 502, "upstream unreachable")
+            return
+
+        try:
+            connection_id = await self._record(
+                request, decision, address=address, allowed=True, reason=decision.reason
+            )
+        except Exception:
+            await _close(upstream_writer)
+            await _respond(writer, 503, "egress could not be recorded")
+            raise
+
+        up = _Counter()
+        down = _Counter()
+        try:
+            if request.tunnel:
+                writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                await writer.drain()
+            else:
+                assert request.forward_head is not None
+                upstream_writer.write(request.forward_head)
+                up.count += len(request.forward_head)
+            await asyncio.gather(
+                self._pipe(reader, upstream_writer, up),
+                self._pipe(upstream_reader, writer, down),
+            )
+        finally:
+            await _close(upstream_writer)
+            if connection_id is not None:
+                await asyncio.to_thread(
+                    self.ledger.connection_closed,
+                    connection_id,
+                    bytes_up=up.count,
+                    bytes_down=down.count,
+                )
+
+    async def _refuse(
+        self, writer: asyncio.StreamWriter, request: ProxyRequest, decision: Decision
+    ) -> None:
+        log.info(
+            "egress_proxy.refused",
+            host=request.host,
+            port=request.port,
+            run=str(decision.run_id) if decision.run_id else None,
+            reason=decision.reason,
+        )
+        try:
+            await self._record(
+                request, decision, address=None, allowed=False, reason=decision.reason
+            )
+        finally:
+            await _respond(writer, decision.status, decision.reason)
+
+    async def _record(
+        self,
+        request: ProxyRequest,
+        decision: Decision,
+        *,
+        address: str | None,
+        allowed: bool,
+        reason: str,
+        closed: bool = False,
+    ) -> int | None:
+        connection_id = await asyncio.to_thread(
+            lambda: self.ledger.connection_opened(
+                run_id=decision.run_id,
+                method=request.method,
+                host=request.host,
+                port=request.port,
+                address=address,
+                allowed=allowed,
+                reason=reason,
+            )
+        )
+        if closed and connection_id is not None:
+            await asyncio.to_thread(
+                self.ledger.connection_closed, connection_id, bytes_up=0, bytes_down=0
+            )
+            return None
+        return connection_id
+
+    async def _pipe(
+        self, source: asyncio.StreamReader, sink: asyncio.StreamWriter, counter: _Counter
+    ) -> None:
+        try:
+            while True:
+                chunk = await asyncio.wait_for(source.read(CHUNK), self.idle_timeout)
+                if not chunk:
+                    break
+                counter.count += len(chunk)
+                sink.write(chunk)
+                await sink.drain()
+        except (OSError, TimeoutError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            try:
+                if sink.can_write_eof() and not sink.is_closing():
+                    sink.write_eof()
+            except OSError:
+                pass
+
+
+@dataclass
+class _Counter:
+    count: int = 0
+
+
+async def _respond(writer: asyncio.StreamWriter, status: int, message: str) -> None:
+    reasons = {
+        400: "Bad Request",
+        403: "Forbidden",
+        407: "Proxy Authentication Required",
+        502: "Bad Gateway",
+        503: "Service Unavailable",
+    }
+    body = (message.replace("\r", " ").replace("\n", " ") + "\n").encode("ascii", "replace")
+    head = [
+        f"HTTP/1.1 {status} {reasons.get(status, 'Error')}",
+        "Content-Type: text/plain",
+        f"Content-Length: {len(body)}",
+        "Connection: close",
+    ]
+    if status == 407:
+        head.append('Proxy-Authenticate: Basic realm="athena-sandbox"')
+    try:
+        writer.write(("\r\n".join(head) + "\r\n\r\n").encode("ascii") + body)
+        await writer.drain()
+    except OSError:
+        pass
+
+
+async def _close(writer: asyncio.StreamWriter) -> None:
+    if writer.is_closing():
+        return
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except OSError:
+        pass
+
+
+async def serve() -> None:
+    settings = get_settings()
+    proxy = EgressProxy()
+    server = await proxy.start(settings.sandbox_egress_bind_host, settings.sandbox_egress_bind_port)
+    log.info(
+        "egress_proxy.listening",
+        host=settings.sandbox_egress_bind_host,
+        port=settings.sandbox_egress_bind_port,
+    )
+    async with server:
+        await server.serve_forever()
+
+
+def run() -> None:
+    asyncio.run(serve())

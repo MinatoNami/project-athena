@@ -499,7 +499,7 @@ removal    revokes the certificate, tombstones the asset, retains history
 Scanners parse hostile input — crafted archives, adversarial container layers — so they run in ephemeral containers, never in the worker process.
 
 ```text
-image: pinned digest · network: none (registry allowlist during pull only)
+image: pinned digest · network: none, or a declared egress allowlist via the proxy
 mounts: input read-only, one writable tmpfs · user: unprivileged, no-new-privileges,
 seccomp, dropped caps · limits: cpu, memory, pids, wall-clock, output size
 result: schema-validated JSON on stdout
@@ -508,6 +508,8 @@ result: schema-validated JSON on stdout
 Adapters: **Syft** (SBOM), **Trivy** (image/fs/OS/IaC), **OSV-Scanner** (ecosystem matching), **Gitleaks** (secrets, incl. history), **Semgrep** (SAST), **Nmap** (Phase 2). Each is a thin versioned translator to the evidence model, with tool name and version on every evidence row.
 
 A scanner crash or timeout writes a partial `scan_run` with the failure recorded. **It never marks the target clean.**
+
+**Egress.** A `SandboxSpec` cannot pick a network. A scanner that needs one declares an `EgressAllowlist` (purpose, subject, `host:port` destinations). The runner checks it against `ATHENA_SANDBOX_EGRESS_ALLOW` and Athena's own internal services, records a `sandbox_run`, and starts the container on the internal `athena-sandbox` network with a per-run proxy token. `egress-proxy` (`athena egress-proxy`, `core/athena/scanners/egress_proxy.py`) is the only route off that network: it permits a run's own destinations while the run is open, refuses names resolving to loopback, link-local or (for external hosts) private addresses, and records every attempt in `sandbox_connection`. Today the git clone declares its repository host and the Syft image scan declares the Docker socket proxy; every other scanner runs with no network.
 
 ---
 

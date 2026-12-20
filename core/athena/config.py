@@ -52,7 +52,11 @@ class Settings(BaseSettings):
     work_volume: str = "athena-work"
     work_dir: str = "/work"
     image_scan_memory: str = "3g"
-    sandbox_network: str = "athena-nodechannel"
+    sandbox_network: str = "athena-sandbox"
+    sandbox_egress_proxy: str = "egress-proxy:3128"
+    sandbox_egress_allow: str = "github.com,gitlab.com,bitbucket.org"
+    sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
+    sandbox_egress_bind_port: int = 3128
     docker_proxy_host: str = "tcp://docker-proxy:2375"
 
     code_scans_enabled: bool = True
