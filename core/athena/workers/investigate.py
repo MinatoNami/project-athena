@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from athena.audit import record
 from athena.db.base import session_scope
@@ -503,12 +504,30 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
     if context is None:
         return {"status": "skipped"}
 
+    from athena.control import Halted, is_investigation_blocked, lock_controls
+
+    with session_scope() as session:
+        if is_investigation_blocked(session, uuid.UUID(str(finding_id))):
+            raise Halted("investigation is halted or paused; triage waits for resume")
+
     outcome = triage(context["facts"])
 
     with session_scope() as session:
         finding = session.get(Finding, finding_id)
         if finding is None:
             return {"status": "gone"}
+
+        lock_controls(session, exclusive=False)
+        if is_investigation_blocked(session, finding.id):
+            raise Halted("investigation was halted or paused during triage; verdict not recorded")
+        job_id = payload.get("job_id")
+        if job_id is not None:
+            still_open = session.execute(
+                text("SELECT 1 FROM job WHERE id = :id AND finished_at IS NULL"),
+                {"id": job_id},
+            ).first()
+            if still_open is None:
+                return {"status": "cancelled"}
 
         finding.triage_disposition = outcome.disposition
         finding.triage_reason = outcome.reason

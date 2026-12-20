@@ -21,7 +21,7 @@ from athena.inventory.service import (
     register_asset,
     start_scan,
 )
-from athena.queue import publish
+from athena.queue import enqueue, publish
 from athena.queue.registry import handler
 from athena.remediation import link_image_source
 
@@ -75,6 +75,14 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             detail={"capability": capability, **stats},
         )
         publish(session, topic="assets", subject_id=str(asset.id))
+        if capability == "list_packages":
+            enqueue(
+                session,
+                kind="correlate.asset",
+                key=f"{asset.id}:node-packages",
+                payload={"asset_id": str(asset.id)},
+                priority=4,
+            )
 
     log.info("node.ingested", capability=capability, asset=str(node.asset_id), **stats)
     return {"status": "succeeded", "capability": capability, **stats}
@@ -144,10 +152,15 @@ def _system_info(session, *, asset: Asset, data: dict) -> dict[str, Any]:
 
 
 def _packages(session, *, asset: Asset, run, data: list) -> dict[str, Any]:
+    if not isinstance(data, list):
+        raise ValueError("list_packages result carries no package list")
     components: list[ObservedComponent] = []
-    for pkg in data or []:
-        name, version = pkg.get("name"), pkg.get("version")
+    malformed = 0
+    for pkg in data:
+        row = pkg if isinstance(pkg, dict) else {}
+        name, version = row.get("name"), row.get("version")
         if not name or not version:
+            malformed += 1
             continue
         ecosystem = PACKAGE_ECOSYSTEM.get(pkg.get("source", ""), "generic")
         qualifiers = {k: v for k, v in (("arch", pkg.get("arch")),) if v}
@@ -160,7 +173,9 @@ def _packages(session, *, asset: Asset, run, data: list) -> dict[str, Any]:
                 purl=build_purl(ecosystem, name, version, qualifiers=qualifiers),
             )
         )
-    count = record_components(session, asset=asset, run=run, components=components)
+    count = record_components(
+        session, asset=asset, run=run, components=components, conclusive=malformed == 0
+    )
     return {"packages": count}
 
 

@@ -4,11 +4,13 @@ import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 
 import structlog
 
 from athena.audit import record
 from athena.config import get_settings
+from athena.control import Halted
 from athena.db.base import session_scope
 from athena.queue import (
     claim,
@@ -30,6 +32,7 @@ from athena.workers import (
 
 log = structlog.get_logger(__name__)
 _stop = threading.Event()
+HALT_RETRY_SECONDS = 30
 
 
 def _install_signal_handlers() -> None:
@@ -49,12 +52,23 @@ def _run_one() -> bool:
         if job is None:
             return False
         job_id, kind, payload = job.id, job.kind, dict(job.payload)
+        if kind == "triage.finding":
+            payload["job_id"] = str(job_id)
 
     log.info("job.start", job_id=job_id, kind=kind)
     started = time.monotonic()
 
     try:
         result = get_handler(kind)(payload)
+    except Halted as exc:
+        with session_scope() as session:
+            j = session.get(Job, job_id)
+            if j is not None:
+                j.attempts = max(0, j.attempts - 1)
+                j.lease_until = None
+                j.run_after = datetime.now(UTC) + timedelta(seconds=HALT_RETRY_SECONDS)
+        log.info("job.held_by_halt", job_id=job_id, kind=kind, reason=str(exc))
+        return True
     except Exception as exc:  # noqa: BLE001
         with session_scope() as session:
             j = session.get(Job, job_id)

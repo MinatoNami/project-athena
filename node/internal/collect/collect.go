@@ -123,23 +123,26 @@ type Package struct {
 
 func Packages() ([]Package, error) {
 	if out, err := run("dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\n"); err == nil {
-		return parseTabular(out, "deb"), nil
+		return parseTabular(out, "deb")
 	}
 	if out, err := run("rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"); err == nil {
-		return parseTabular(out, "rpm"), nil
+		return parseTabular(out, "rpm")
 	}
 	if out, err := run("apk", "info", "-v"); err == nil {
-		return parseApk(out), nil
+		return parseApk(out)
 	}
 	return nil, fmt.Errorf("no supported package manager found")
 }
 
-func parseTabular(out, source string) []Package {
-	var pkgs []Package
+func parseTabular(out, source string) ([]Package, error) {
+	pkgs := []Package{}
 	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < 2 || fields[0] == "" || fields[1] == "" {
+		if strings.Trim(line, " \r") == "" {
 			continue
+		}
+		fields := strings.Split(strings.TrimRight(line, "\r\n"), "\t")
+		if len(fields) < 2 || len(fields) > 3 || strings.TrimSpace(fields[0]) == "" || strings.TrimSpace(fields[1]) == "" {
+			return nil, fmt.Errorf("unparseable %s package row %q", source, line)
 		}
 		p := Package{Name: fields[0], Version: fields[1], Source: source}
 		if len(fields) > 2 {
@@ -147,23 +150,28 @@ func parseTabular(out, source string) []Package {
 		}
 		pkgs = append(pkgs, p)
 	}
-	return pkgs
+	return pkgs, nil
 }
 
-func parseApk(out string) []Package {
-	var pkgs []Package
+func parseApk(out string) ([]Package, error) {
+	pkgs := []Package{}
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		idx := strings.LastIndex(line, "-")
-		if idx < 1 {
+		if line == "" {
 			continue
 		}
-		nameVer := line[:idx]
-		if j := strings.LastIndex(nameVer, "-"); j > 0 {
-			pkgs = append(pkgs, Package{Name: nameVer[:j], Version: nameVer[j+1:] + line[idx:], Source: "apk"})
+		idx := strings.LastIndex(line, "-")
+		if idx < 1 {
+			return nil, fmt.Errorf("unparseable apk package row %q", line)
 		}
+		nameVer := line[:idx]
+		j := strings.LastIndex(nameVer, "-")
+		if j <= 0 {
+			return nil, fmt.Errorf("unparseable apk package row %q", line)
+		}
+		pkgs = append(pkgs, Package{Name: nameVer[:j], Version: nameVer[j+1:] + line[idx:], Source: "apk"})
 	}
-	return pkgs
+	return pkgs, nil
 }
 
 type Process struct {
