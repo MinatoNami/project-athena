@@ -341,3 +341,45 @@ def test_only_the_signer_service_mounts_private_keys() -> None:
     assert signer["environment"]["ATHENA_DB_USER"] == "athena_signer"
     assert "ports" not in signer
     assert "master_key" not in signer["secrets"]
+
+
+def test_each_signer_caller_holds_only_its_own_secret() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    callers = {"signer_api_secret": "api", "signer_worker_secret": "worker"}
+    holders = {
+        name: {
+            secret if isinstance(secret, str) else secret.get("source")
+            for secret in service.get("secrets", [])
+        }
+        & set(callers)
+        for name, service in compose["services"].items()
+    }
+    assert {name: keys for name, keys in holders.items() if keys} == {
+        "api": {"signer_api_secret"},
+        "worker": {"signer_worker_secret"},
+        "signer": set(callers),
+    }
+    for secret, caller in callers.items():
+        environment = compose["services"][caller]["environment"]
+        assert environment["ATHENA_SIGNER_CALLER"] == caller
+        assert environment["ATHENA_SIGNER_SECRET_FILE"] == f"/run/secrets/{secret}"
+
+
+def test_only_the_bootstrap_step_holds_the_superuser_password() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    holders = {
+        name
+        for name, service in services.items()
+        if "db_password"
+        in {s if isinstance(s, str) else s.get("source") for s in service.get("secrets", [])}
+    }
+    assert holders == {"db", "db-bootstrap"}
+    migrate = services["migrate"]
+    assert migrate["environment"]["ATHENA_DB_USER"] == "athena_migrate"
+    password_file = migrate["environment"]["ATHENA_DB_PASSWORD_FILE"]
+    assert password_file.endswith("/migrate_db_password")
+    assert migrate["depends_on"]["db-bootstrap"]["condition"] == "service_completed_successfully"
+    assert services["db-bootstrap"]["command"] == ["db-bootstrap"]

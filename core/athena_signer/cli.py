@@ -25,6 +25,7 @@ def build_service(settings: SignerSettings | None = None) -> SignerService:
         session_factory=_get_factory(),
         challenge_ttl=settings.challenge_ttl,
         grant_ttl=settings.grant_ttl,
+        mandate_policy=settings.mandate_policy,
     )
 
 
@@ -35,7 +36,7 @@ def _serve(_: argparse.Namespace) -> int:
 
     settings = SignerSettings()
     uvicorn.run(
-        create_app(build_service(settings)),
+        create_app(build_service(settings), settings.caller_authenticator()),
         host=settings.bind_host,
         port=settings.bind_port,
         log_level="info",
