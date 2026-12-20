@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
+from athena.aiassets.service import record_host_configs
 from athena.codefindings.service import record_code_scan
 from athena.db.models import (
     Asset,
@@ -514,8 +515,10 @@ def agent_configs(session, *, asset: Asset, run, data: Any) -> dict[str, Any]:
         rows=rows,
         complete=complete,
     )
+    inventory = record_host_configs(session, asset=asset, run=run, rows=rows, complete=complete)
     return {
         **stored,
+        "ai_assets": inventory["stored"],
         "configs": len(rows),
         "mcp_servers": sum(len(r["detail"]["server_names"]) for r in rows),
         "unread": len(unread),

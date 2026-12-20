@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,10 @@ def _read_secret_file(path: str | None) -> str | None:
         return None
     return p.read_text(encoding="utf-8").strip()
 
+
+PINNED_IMAGE = re.compile(
+    r"^[a-z0-9][a-z0-9./_-]*:(?P<tag>[A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$"
+)
 
 DEFAULT_INTEGRITY_PATHS = (
     "/etc/passwd",
@@ -107,6 +112,18 @@ class Settings(BaseSettings):
         "alpine/git:v2.54.1"
         "@sha256:29cff25811f790b9f72fc266bf8009a5a911714c0e03c31c47339c50909d9aef"
     )
+
+    mcp_scanner_image: str = ""
+
+    @field_validator("mcp_scanner_image")
+    @classmethod
+    def _optional_image_is_pinned(cls, value: str) -> str:
+        value = value.strip()
+        if value and not PINNED_IMAGE.fullmatch(value):
+            raise ValueError("a scanner image must be pinned as name:version@sha256:digest")
+        if value and PINNED_IMAGE.fullmatch(value)["tag"] == "latest":
+            raise ValueError("a scanner image must name a version, not latest")
+        return value
 
     @field_validator(
         "gitleaks_image", "trivy_image", "syft_image", "git_image", mode="before"
