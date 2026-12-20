@@ -14,6 +14,7 @@ from athena.api.events import broker
 from athena.api.idempotency import idempotent
 from athena.api.ratelimit import install as install_rate_limits
 from athena.api.routers import (
+    approvals,
     assets,
     audit,
     auth,
@@ -87,6 +88,7 @@ def create_app() -> FastAPI:
         jobs.router, audit.router, events.router, suppressions.router,
         notifications.router, metrics.router, exports.router, code.router,
         users.router, control.router, notify_channels.router, remediation.router,
+        approvals.router,
     ):
         app.include_router(r, prefix="/api/v1")
 
