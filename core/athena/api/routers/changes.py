@@ -1,17 +1,17 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, approve_with_step_up, can_read, db
 from athena.approvals.attention import stuck_applying
-from athena.approvals.records import get_change_record
-from athena.approvals.verification import runs_for
+from athena.approvals.records import get_change_record, list_change_records
+from athena.approvals.verification import runs_for, runs_for_many
 from athena.audit import record, record_isolated
 
 router = APIRouter(tags=["changes"])
@@ -31,6 +31,33 @@ def _deny(principal: Principal, subject: str, status_code: int, reason: str) -> 
         detail={"status": status_code, "reason": reason},
     )
     raise HTTPException(status_code, reason)
+
+
+ChangeState = Literal[
+    "proposed",
+    "approved",
+    "applying",
+    "verified",
+    "rolled_back",
+    "needs_human",
+    "failed",
+    "cancelled",
+]
+
+
+@router.get("/change-records")
+def change_records(
+    state: ChangeState | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=100_000),
+    _: Principal = Depends(can_read),
+    session: Session = Depends(db),
+) -> dict[str, Any]:
+    rows, total = list_change_records(session, state=state, limit=limit, offset=offset)
+    runs = runs_for_many(session, [r["id"] for r in rows])
+    for row in rows:
+        row["verifications"] = runs[row["id"]]
+    return {"change_records": rows, "total": total, "limit": limit, "offset": offset}
 
 
 @router.post("/change-records/{record_id}/rollback", status_code=status.HTTP_202_ACCEPTED)

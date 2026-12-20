@@ -68,6 +68,24 @@ def runs_for(session: Session, record_id: uuid.UUID | str) -> list[dict[str, Any
     return [run_dict(r) for r in rows]
 
 
+def runs_for_many(
+    session: Session, record_ids: list[uuid.UUID | str]
+) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {str(r): [] for r in record_ids}
+    if not record_ids:
+        return out
+    rows = session.execute(
+        text(
+            f"SELECT {_RUN_COLUMNS} FROM verification_run "  # noqa: S608
+            "WHERE change_record_id = ANY(:ids) ORDER BY created_at, id"
+        ),
+        {"ids": [uuid.UUID(str(r)) for r in record_ids]},
+    ).all()
+    for row in rows:
+        out[str(row.change_record_id)].append(run_dict(row))
+    return out
+
+
 def _request_rescan(
     session: Session, asset: Asset | None, run_id: uuid.UUID, round_key: str = ""
 ) -> Rescan:
