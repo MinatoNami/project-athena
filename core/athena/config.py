@@ -92,6 +92,7 @@ class Settings(BaseSettings):
         return [validate_system_path(path) for path in value]
 
     code_scans_enabled: bool = True
+    reachability_scans_enabled: bool = False
     gitleaks_image: str = (
         "ghcr.io/gitleaks/gitleaks:v8.30.1"
         "@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
@@ -108,9 +109,18 @@ class Settings(BaseSettings):
         "alpine/git:v2.54.1"
         "@sha256:29cff25811f790b9f72fc266bf8009a5a911714c0e03c31c47339c50909d9aef"
     )
+    osv_scanner_image: str = (
+        "ghcr.io/google/osv-scanner:v2.8.0"
+        "@sha256:ac5adadd5ad1bedcb2b09b68f7955084237754dbcc2cb77220fdb05d3d71cb7e"
+    )
 
     @field_validator(
-        "gitleaks_image", "trivy_image", "syft_image", "git_image", mode="before"
+        "gitleaks_image",
+        "trivy_image",
+        "syft_image",
+        "git_image",
+        "osv_scanner_image",
+        mode="before",
     )
     @classmethod
     def _blank_image_means_default(cls, value: Any, info: Any) -> Any:
