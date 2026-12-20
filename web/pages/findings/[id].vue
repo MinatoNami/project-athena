@@ -270,6 +270,16 @@ const tabs = [
         />
       </div>
 
+      <div v-if="!data.vulnerability.malicious && data.compromise_assessment?.automated"
+           class="banner" :class="{ bad: data.compromise_assessment.automated.outcome === 'evidence_found' }">
+        <strong>Known exploited and applicable here.</strong> Patching does not undo an
+        exploitation that already happened, so Athena looks back over the window since
+        the earliest known exploitation.
+        <CompromiseAssessment
+          :finding-id="data.id" :assessment="data.compromise_assessment" @done="refresh()"
+        />
+      </div>
+
       <div v-else-if="data.deferred" class="banner">
         <strong>This has not been investigated, and will not be at the current
           setting.</strong>
