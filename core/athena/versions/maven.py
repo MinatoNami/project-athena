@@ -73,12 +73,7 @@ def _trim(tokens: list[_Token]) -> list[_Token]:
     for group in groups:
         while group and group[-1].null:
             group.pop()
-        kept: list[_Token] = []
-        for token in reversed(group):
-            if token.numeric and token.value == 0 and kept and not kept[-1].numeric:
-                continue
-            kept.append(token)
-        trimmed.extend(reversed(kept))
+        trimmed.extend(group)
     return trimmed
 
 
