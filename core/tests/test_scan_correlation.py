@@ -154,6 +154,29 @@ def test_a_repeated_package_ingest_does_not_queue_a_second_correlation(session, 
     assert len(_pending_correlations(session, asset)) == 1
 
 
+@pytest.mark.parametrize("data", [None, {}, "none"])
+def test_a_package_result_without_a_package_list_fails_and_replaces_nothing(
+    session, monkeypatch, data
+):
+    _share(session, monkeypatch, node_ingest)
+    asset, task = _node_task(session, "list_packages", data)
+
+    result = node_ingest.ingest({"task_id": str(task.id)})
+
+    assert result["status"] == "failed"
+    assert _pending_correlations(session, asset) == []
+
+
+def test_a_valid_empty_package_list_is_a_successful_observation(session, monkeypatch):
+    _share(session, monkeypatch, node_ingest)
+    asset, task = _node_task(session, "list_packages", [])
+
+    result = node_ingest.ingest({"task_id": str(task.id)})
+
+    assert result["status"] == "succeeded"
+    assert result["packages"] == 0
+
+
 def test_an_observation_without_components_queues_no_correlation(session, monkeypatch):
     _share(session, monkeypatch, node_ingest)
     asset, task = _node_task(session, "list_processes", [{"pid": 1}])

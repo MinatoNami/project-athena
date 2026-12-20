@@ -152,10 +152,13 @@ def _system_info(session, *, asset: Asset, data: dict) -> dict[str, Any]:
 
 
 def _packages(session, *, asset: Asset, run, data: list) -> dict[str, Any]:
+    if not isinstance(data, list):
+        raise ValueError("list_packages result carries no package list")
     components: list[ObservedComponent] = []
     malformed = 0
-    for pkg in data or []:
-        name, version = pkg.get("name"), pkg.get("version")
+    for pkg in data:
+        row = pkg if isinstance(pkg, dict) else {}
+        name, version = row.get("name"), row.get("version")
         if not name or not version:
             malformed += 1
             continue
