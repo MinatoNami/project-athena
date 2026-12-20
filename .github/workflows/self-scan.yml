@@ -1,0 +1,123 @@
+name: Self-scan
+
+on:
+  push: { branches: [main] }
+  pull_request:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  OSV_SCANNER_IMAGE: ghcr.io/google/osv-scanner:v2.8.0@sha256:ac5adadd5ad1bedcb2b09b68f7955084237754dbcc2cb77220fdb05d3d71cb7e
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  KEV_URL: https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+
+jobs:
+  release-tooling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: { python-version: "3.12" }
+      - name: Allowlist has no expired or malformed exceptions
+        run: python .github/scripts/self_scan_gate.py check-allowlist --allowlist .github/self-scan-allowlist.json
+      - name: Gate and release verification tests
+        run: python -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: shellcheck deploy/node/install-node.sh deploy/scripts/release-verify.sh
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: { python-version: "3.12" }
+
+      - name: Resolve Python dependencies to pinned requirements
+        run: |
+          for component in core executor; do
+            python -m venv "$RUNNER_TEMP/venv-$component"
+            "$RUNNER_TEMP/venv-$component/bin/pip" install --quiet -e "./$component"
+            mkdir -p "$RUNNER_TEMP/self-scan/$component"
+            "$RUNNER_TEMP/venv-$component/bin/pip" freeze --exclude-editable \
+              > "$RUNNER_TEMP/self-scan/$component/requirements.txt"
+            echo "$component: $(wc -l < "$RUNNER_TEMP/self-scan/$component/requirements.txt") pinned packages"
+          done
+
+      - name: OSV-Scanner (core, executor, web, node)
+        run: |
+          set +e
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/self-scan:/out" \
+            "$OSV_SCANNER_IMAGE" scan source \
+            --all-packages --format json --output-file /out/osv.json \
+            -L /out/core/requirements.txt \
+            -L /out/executor/requirements.txt \
+            -L /src/web/package-lock.json \
+            -L /src/node/go.mod
+          status=$?
+          set -e
+          if [[ $status -ne 0 && $status -ne 1 ]]; then
+            echo "::error::osv-scanner failed with exit code $status; an incomplete scan is not clean"
+            exit "$status"
+          fi
+          cp "$RUNNER_TEMP/self-scan/osv.json" osv.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: { name: self-scan-osv, path: osv.json, if-no-files-found: error, retention-days: 30 }
+
+  images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [core, executor, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - run: docker build -t "athena-${{ matrix.component }}:self-scan" "${{ matrix.component }}"
+      - name: Trivy image scan
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/self-scan"
+          docker save "athena-$COMPONENT:self-scan" -o "$RUNNER_TEMP/self-scan/$COMPONENT.tar"
+          docker run --rm \
+            -v "$RUNNER_TEMP/self-scan:/scan" -e TRIVY_CACHE_DIR=/scan/.trivy-cache \
+            "$TRIVY_IMAGE" image --input "/scan/$COMPONENT.tar" \
+            --scanners vuln --list-all-pkgs --format json --quiet \
+            --output "/scan/trivy-$COMPONENT.json"
+          cp "$RUNNER_TEMP/self-scan/trivy-$COMPONENT.json" "trivy-$COMPONENT.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: self-scan-trivy-${{ matrix.component }}
+          path: trivy-${{ matrix.component }}.json
+          if-no-files-found: error
+          retention-days: 30
+
+  gate:
+    needs: [release-tooling, dependencies, images]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: { pattern: self-scan-*, path: reports, merge-multiple: true }
+      - name: Fetch the CISA KEV catalogue
+        run: curl -fsSL --retry 5 --retry-all-errors --max-time 60 -o kev.json "$KEV_URL"
+      - name: Fail on KEV-listed or malicious findings
+        run: |
+          python .github/scripts/self_scan_gate.py gate \
+            --allowlist .github/self-scan-allowlist.json \
+            --kev kev.json \
+            --osv reports/osv.json \
+            --trivy reports/trivy-core.json \
+            --trivy reports/trivy-executor.json \
+            --trivy reports/trivy-web.json

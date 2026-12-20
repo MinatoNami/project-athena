@@ -7,8 +7,12 @@ if [[ -r "$_host_file" ]]; then _host_from_file="$(tr -d '[:space:]' < "$_host_f
 HOST="${ATHENA_DEPLOY_HOST:-$_host_from_file}"
 REMOTE_DIR="${ATHENA_REMOTE_DIR:-athena}"
 DRY_RUN=0; ALLOW_DIRTY=0; NO_BUILD=0; ASSUME_YES=0
+RELEASE_TAG=""; SKIP_VERIFY_REASON=""
+CORE_IMAGE=""; EXECUTOR_IMAGE=""; WEB_IMAGE=""; VERIFICATION_RECORD=""
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=/dev/null
+. "$REPO_ROOT/deploy/scripts/release-verify.sh"
 
 if [[ -t 1 ]]; then
   B=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; RST=$'\033[0m'
@@ -35,8 +39,18 @@ deployment reproducible from source.
   ./deploy/deploy.sh bootstrap           mint an admin bootstrap token
   ./deploy/deploy.sh down                stop the stack (database volume preserved)
   ./deploy/deploy.sh --host box deploy   target another host
+  ./deploy/deploy.sh --release v1.2.0    deploy signed release images instead of building
 
 Options: --dry-run  --allow-dirty  --no-build  --yes  --remote-dir PATH
+         --release TAG  --skip-verify REASON
+
+With --release, the images listed in the release's athena-images.txt are checked
+before anything reaches the host: the manifest and every image must carry a
+Sigstore signature, and every image SLSA provenance, from the repository and
+workflow pinned in deploy/release-identity.env. Any failure stops the deploy.
+This needs cosign and an authenticated gh locally. --skip-verify REASON deploys
+the release unverified (for air-gapped installs); the reason is printed, sent to
+syslog, and recorded on the host in RELEASE_VERIFICATION.
 
 Secrets are generated on the remote on first deploy, never overwritten, never
 transferred, never committed. Back up deploy/secrets/master_key out of band: without
@@ -74,6 +88,11 @@ while [[ $# -gt 0 ]]; do
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     --no-build)    NO_BUILD=1; shift ;;
     --yes|-y)      ASSUME_YES=1; shift ;;
+    --release)     RELEASE_TAG="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+    --skip-verify) SKIP_VERIFY_REASON="${2:-}"
+                   [[ -n "$SKIP_VERIFY_REASON" && "$SKIP_VERIFY_REASON" != -* ]] \
+                     || die "--skip-verify needs a reason, e.g. --skip-verify 'air-gapped site'"
+                   shift 2 ;;
     -h|--help)     usage; exit 0 ;;
     deploy|status|logs|doctor|bootstrap|down|secrets)
                    COMMAND="$1"; shift; [[ $# -gt 0 ]] && EXTRA=("$@"); break ;;
@@ -81,6 +100,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 COMMAND="${COMMAND:-deploy}"
+if [[ -n "$SKIP_VERIFY_REASON" && -z "$RELEASE_TAG" ]]; then
+  die "--skip-verify only applies to --release; source builds have no release signature to skip"
+fi
+if [[ -n "$RELEASE_TAG" ]]; then
+  release_valid_tag "$RELEASE_TAG" || die "--release needs a tag such as v1.2.0, got '$RELEASE_TAG'"
+fi
 
 preflight() {
   step "Preflight"
@@ -121,6 +146,56 @@ preflight() {
   fi
 }
 
+verify_release() {
+  step "Verifying release $RELEASE_TAG"
+  release_identity_load "$REPO_ROOT/deploy/release-identity.env" || die "Release identity is not usable."
+  info "Expected signer: $(release_signer_identity "$RELEASE_TAG")"
+
+  local workdir; workdir="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$workdir'" EXIT
+  command -v gh >/dev/null || die "gh is needed to fetch release $RELEASE_TAG's image manifest. Install it and run gh auth login."
+  gh release download "$RELEASE_TAG" --repo "$ATHENA_RELEASE_REPOSITORY" --dir "$workdir" \
+      --pattern athena-images.txt --pattern athena-images.txt.sigstore.json \
+    || die "Could not download athena-images.txt for $RELEASE_TAG from $ATHENA_RELEASE_REPOSITORY."
+
+  local manifest="$workdir/athena-images.txt" lines component ref
+  if [[ -n "$SKIP_VERIFY_REASON" ]]; then
+    release_log_skip "release $RELEASE_TAG images" "$SKIP_VERIFY_REASON"
+    VERIFICATION_RECORD="UNVERIFIED $RELEASE_TAG skipped by ${USER:-unknown} at $(date -u +%Y-%m-%dT%H:%M:%SZ): $SKIP_VERIFY_REASON"
+  else
+    release_verify_blob "$manifest" "$manifest.sigstore.json" "$RELEASE_TAG" \
+      || die "The image manifest for $RELEASE_TAG is not signed by the pinned release workflow. Not deploying."
+    ok "Image manifest signed by the release workflow"
+  fi
+
+  lines="$(release_read_manifest "$manifest")" || die "The image manifest for $RELEASE_TAG is malformed. Not deploying."
+  while read -r component ref; do
+    if [[ -z "$SKIP_VERIFY_REASON" ]]; then
+      release_verify_image "$ref" "$RELEASE_TAG" \
+        || die "The $component image failed verification. Not deploying."
+      ok "$component: signature and SLSA provenance verified"
+    fi
+    case "$component" in
+      core)     CORE_IMAGE="$ref" ;;
+      executor) EXECUTOR_IMAGE="$ref" ;;
+      web)      WEB_IMAGE="$ref" ;;
+    esac
+  done <<<"$lines"
+
+  if [[ -z "$SKIP_VERIFY_REASON" ]]; then
+    VERIFICATION_RECORD="VERIFIED $RELEASE_TAG signer $(release_signer_identity "$RELEASE_TAG") at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  fi
+  info "core:     $CORE_IMAGE"
+  info "executor: $EXECUTOR_IMAGE"
+  info "web:      $WEB_IMAGE"
+}
+
+release_compose() {
+  printf 'ATHENA_CORE_IMAGE=%q ATHENA_EXECUTOR_IMAGE=%q ATHENA_WEB_IMAGE=%q docker compose -f compose.yaml -f compose.release.yaml' \
+    "$CORE_IMAGE" "$EXECUTOR_IMAGE" "$WEB_IMAGE"
+}
+
 confirm_first_deploy() {
   (( ASSUME_YES || DRY_RUN )) && return 0
   local exists
@@ -157,20 +232,34 @@ sync_source() {
 
 do_deploy() {
   preflight
+  if [[ -n "$RELEASE_TAG" ]]; then verify_release; fi
   confirm_first_deploy
   sync_source
 
   step "Secrets"
   remote "bash scripts/gen-secrets.sh"
 
-  if (( ! NO_BUILD )); then
-    step "Building images on $HOST"
-    remote "docker compose build"
-    ok "Images built"
-  fi
+  if [[ -n "$RELEASE_TAG" ]]; then
+    step "Pulling release $RELEASE_TAG images on $HOST, by digest"
+    remote "$(release_compose) pull migrate api worker scheduler executor web"
+    (( DRY_RUN )) || printf '%s\n' "$VERIFICATION_RECORD" \
+      | "${SSH[@]}" "$HOST" "cat > ~/$REMOTE_DIR/RELEASE_VERIFICATION"
+    ok "Images pulled"
 
-  step "Starting stack"
-  remote "docker compose up -d --remove-orphans"
+    step "Starting stack"
+    remote "$(release_compose) up -d --no-build --remove-orphans"
+  else
+    if (( ! NO_BUILD )); then
+      step "Building images on $HOST"
+      remote "docker compose build"
+      ok "Images built"
+    fi
+    (( DRY_RUN )) || "${SSH[@]}" "$HOST" \
+      "printf 'SOURCE BUILD from the synced checkout; no release signature applies\n' > ~/$REMOTE_DIR/RELEASE_VERIFICATION"
+
+    step "Starting stack"
+    remote "docker compose up -d --remove-orphans"
+  fi
 
   step "Waiting for the API"
   remote "bash scripts/wait-healthy.sh 120" || die "Deployment did not converge."
@@ -201,7 +290,8 @@ case "$COMMAND" in
   deploy)    do_deploy ;;
   status)    preflight
              remote "docker compose ps"
-             (( DRY_RUN )) || "${SSH[@]}" "$HOST" "sed 's/^/    deployed sha: /' ~/$REMOTE_DIR/DEPLOYED_SHA 2>/dev/null || true" ;;
+             (( DRY_RUN )) || "${SSH[@]}" "$HOST" "sed 's/^/    deployed sha: /' ~/$REMOTE_DIR/DEPLOYED_SHA 2>/dev/null || true"
+             (( DRY_RUN )) || "${SSH[@]}" "$HOST" "sed 's/^/    release: /' ~/$REMOTE_DIR/RELEASE_VERIFICATION 2>/dev/null || true" ;;
   logs)      remote "docker compose logs -f --tail 100 ${EXTRA[*]-}" ;;
   doctor)    remote "docker compose exec -T api athena doctor" ;;
   bootstrap) remote "docker compose exec -T api athena bootstrap" ;;
