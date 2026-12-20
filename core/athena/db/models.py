@@ -383,6 +383,7 @@ class HostFile(Base):
     first_seen: Mapped[datetime] = _observed_at()
     observed_at: Mapped[datetime] = _observed_at()
     changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    baseline: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class HostBinary(Base):

@@ -5,6 +5,7 @@ import binascii
 import hashlib
 import posixpath
 import re
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,6 +22,7 @@ from athena.db.models import (
     HostProcess,
     HostService,
 )
+from athena.nodes import integrity
 from athena.scanners import startup_hooks
 
 MAX_PROCESSES = 20_000
@@ -308,7 +310,9 @@ def _store_files(
     }
 
 
-def file_integrity(session, *, asset: Asset, run, data: Any) -> dict[str, Any]:
+def file_integrity(
+    session, *, asset: Asset, run, data: Any, node_id: uuid.UUID | None = None
+) -> dict[str, Any]:
     report, entries = _report(data, "entries")
     errors = _report_errors(report)
 
@@ -336,9 +340,16 @@ def file_integrity(session, *, asset: Asset, run, data: Any) -> dict[str, Any]:
         not errors and not report.get("truncated") and not batch.capped and not batch.malformed
     )
     unhashed = sum(1 for r in rows if r["file_type"] == "file" and not r["sha256"])
+    previous = integrity.snapshot(session, asset)
     stats = _store_files(
         session, asset=asset, run=run, category=CATEGORY_INTEGRITY, rows=rows, complete=complete
     )
+    if complete:
+        stats.update(
+            integrity.evaluate(
+                session, asset=asset, node_id=node_id, rows=rows, previous=previous
+            )
+        )
     return {
         **stats,
         "unhashed": unhashed,

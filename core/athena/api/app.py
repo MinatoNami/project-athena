@@ -23,6 +23,7 @@ from athena.api.routers import (
     exports,
     findings,
     health,
+    host_state,
     jobs,
     metrics,
     nodes,
@@ -82,7 +83,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     for r in (
-        auth.router, assets.router, findings.router, nodes.router,
+        auth.router, assets.router, findings.router, nodes.router, host_state.router,
         jobs.router, audit.router, events.router, suppressions.router,
         notifications.router, metrics.router, exports.router, code.router,
         users.router, control.router, notify_channels.router,

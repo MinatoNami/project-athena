@@ -18,6 +18,11 @@ defineProps<{ name: string }>()
       <rect x="4.2" y="13.4" width="6.4" height="6.4" rx="1.4" />
       <rect x="13.4" y="13.4" width="6.4" height="6.4" rx="1.4" />
     </template>
+    <template v-else-if="name === 'nodes'">
+      <rect x="4.2" y="4.5" width="15.6" height="6" rx="1.4" />
+      <rect x="4.2" y="13.5" width="15.6" height="6" rx="1.4" />
+      <path d="M7.5 7.5h.01M7.5 16.5h.01" />
+    </template>
     <template v-else-if="name === 'metrics'">
       <path d="M4.5 19.5V10" /><path d="M10.2 19.5V4.5" />
       <path d="M15.8 19.5v-6" /><path d="M21 19.5V8" />
