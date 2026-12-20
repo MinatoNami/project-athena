@@ -438,6 +438,8 @@ Extension patterns used below:
 - **Touch:** a new `core/athena/telemetry/` package and a new router `core/athena/api/routers/telemetry.py`, the `ingest.telemetry` job kind, and migration `0034_event_store`.
 - **Risks:** volume; log content is hostile input (ATT&CK v20 prompt-injection techniques).
 
+**Status, 21 December 2026:** **Done:** 965510c, 770a10f, 5361c00, 4b738fa (merged in 00f47aa); 6ba2cbe. Tetragon (default), Falco, Suricata EVE, Zeek and osquery are normalised to OCSF 1.10 and stored by migration 0080 in a day-partitioned table behind an `EventStore` protocol. Partitions are created and dropped only through SECURITY DEFINER functions the worker may run. Retention defaults to 14 days, and a daily budget per source records overflow as a gap. Per-source watermarks report gaps (unobserved, silence, over budget, expired). Free text is screened by `llm/screen.py`, and investigation reads screened events only. The `ingest.telemetry` and `telemetry.retention` jobs and `routers/telemetry.py` (node push through signed agent requests) are in. ADRs 0051 (event store, 6.4) and 0052 (sensor, 6.5). Open: a node-agent forwarder that reads sensor output on the host; the osquery class fallback is unverified against the OCSF schema.
+
 **5.2 The detection worker.**
 
 - **Build:**
@@ -446,6 +448,8 @@ Extension patterns used below:
   - First use cases: SafePay precursors and wfx-loot workflow tampering.
 - **Touch:** a new `core/athena/workers/detect.py`, migration `0035_detection_rules`, and suppression through `core/athena/suppression/service.py`.
 - **Risks:** pySigma is LGPL-2.1, and the matching module is weeks old.
+
+**Status, 21 December 2026:** **Done:** 5f4389d, 0034d72, d39915f, 0978149, f8f56c9, bab1237 (merged in 8297a57). Migration 0081 adds versioned rules, suppressions and a per-batch marker. pySigma 2.5.0 (LGPL-2.1, an unmodified library dependency) with `sigma.matching`, SafePolicy and google-re2 1.1.20261208 runs behind an OCSF field-mapping pipeline; the fallback matcher was not needed. Ten first rules cover SafePay precursors (6) and wfx-loot runner tampering (4), each with hit and near-miss tests. Matches become `detection` findings (`class_uid` 2004, ATT&CK ids, telemetry event refs), aggregated per rule, subject and day, and queued to `investigate.detection` rather than alerted raw. Suppression goes through `suppression/service.py`. `GET /detection/coverage` feeds the coverage view. ADR 0054 records the licence and dependency table. Open: a web UI for rules and suppressions; detection investigation has no model step yet.
 
 **5.3 Indicator intel and ATT&CK.**
 
@@ -457,6 +461,8 @@ Extension patterns used below:
 - **Touch:** `core/athena/intel/feeds.py`, a new `core/athena/intel/indicators.py`, handlers in `core/athena/workers/intel_jobs.py`, and migration `0036_indicators_and_attack`.
 - **Tests:** a withdrawn indicator retracts its matches, mirroring `core/tests/test_source_withdrawal.py`.
 
+**Status, 21 December 2026:** **Done:** 59889e7, 703b548, 6c9e1f9, 0b77f18, c1262bc, 2c8d1fc, f336619 (merged in 7c94c79). Migration 0082 adds indicators with their own confidence (decaying by a per-type half-life) and expiry (feed or per-type TTL from the last assertion), and indicator matches. A withdrawn or revoked indicator retracts its matches and sets a finding raised only by them to `unmatched`, all audited. MISP (the user's own instance, 2.5.52 or later, HTTPS only), OpenCTI and CISA STIX 2.1 imports run as `intel.poll.misp`, `intel.poll.opencti` and `intel.import.cisa_stix`. Curated, hash-checked subsets of ATT&CK v20 (215 techniques) and D3FEND 1.6.0 load from `intel/data/`. A read-only `/indicators` router. ADR 0053. Open: ARTEX, a full upstream refresh of the curated catalogues, and an indicators page.
+
 **5.4 Cloud posture** (PRD Phase 3 scope; needs decision 6.1).
 
 - **Build:**
@@ -465,6 +471,8 @@ Extension patterns used below:
   - Prioritise the GitHub OIDC trust-restriction check, the Bedrock and AgentCore identity checks, and the wfx-loot cloud indicators.
   - The RFC 10070 audience check is **Athena's own** misconfiguration check, not a Prowler check.
 - **Touch:** migration `0037_cloud_accounts`.
+
+**Status, 21 December 2026:** **Done in code and tests:** a943c8d, a7e2ee8, d472b9a, a1786f2, 0244167, 8c39a49 (merged in 62ea35f); b3bee5d. Migration 0083 adds cloud accounts and read-only, envelope-sealed credentials, with cloud resources as assets. Prowler 5.53.0 is pinned by digest and runs in the sandbox with secret environment values kept out of the command, a per-region provider egress allowlist, and any fixer flag refused. Its OCSF output becomes misconfiguration findings: FAIL opens, PASS resolves only after a complete scan, and MANUAL or partial never counts as clean. The GitHub OIDC, Bedrock, AgentCore and wfx-loot checks are raised to at least high, and Athena's own checks include the RFC 10070 audience pinning. The `scan.cloud` job and `/cloud/accounts` (step-up for credentials) are in. ADR 0055. Open: a scheduled scan sweep, S3 egress, closing findings on deleted resources, Prowler check ids confirmed against a real run, and a first live scan.
 
 **5.5 Virtual patching.**
 
@@ -475,7 +483,11 @@ Extension patterns used below:
   - `shirudo attest` evidence goes to the audit chain.
 - **Why:** this is runtime control, so it happens only through grants.
 
+**Status, 21 December 2026:** **Partial, waiting on Phase 4 (4.1, 4.2):** 7ffb990, 8f47de4, 7b5ed21, 1e2222c (merged in 371c872). Tetragon 1.8 TracingPolicy generation and validation run as data in observe mode (only `Post`; enforcing actions need a flag nothing sets; uprobe `Override` always refused). Migration 0084 stores versioned policies whose status cannot be enforcing, and every change is audited. `routers/runtime_policies.py` is in. The Shirudo pilot is gated behind `ATHENA_SHIRUDO_LAB` and a lab environment. `runtime/enforcement.py` defines the request and protocol the executor action will implement. ADR 0056. Open: the executor action, deploying to nodes, an enforcing status and a grant-gated route, all waiting on Phase 4's node helper and executor actions.
+
 **5.6 Close-out and coverage.** An incident close-out report: an audit-chain timeline, actions, evidence, ATT&CK techniques and D3FEND countermeasures. Add MTTR and time to mitigate to `core/athena/metrics/service.py`, and a coverage view from `web/components/CoveragePanel.vue`.
+
+**Status, 21 December 2026:** **Partial, waiting on Phase 4 action data:** b898de3, 57a51c9, 4fc682c (merged in 39bcafb); 91d278f, 289413e, 6ba2cbe, 8e774cd, 923b736 (merged in 25a8fca). A close-out report (`GET /findings/{id}/closeout`, JSON or Markdown) covers the audit-chain timeline with verification over the covered range, actions, evidence including screened telemetry, and ATT&CK techniques with D3FEND countermeasures from the pinned catalogues. MTTR and time to mitigate are in `metrics/service.py`, rebuilt from the audit chain with median, p90 and not-enough-data states. A `/coverage` page shows telemetry freshness and gaps and ATT&CK coverage beside `CoveragePanel.vue`. Open: the executor action provider and verified-resolution audit events from Phase 4, and nothing creates incident findings yet.
 
 ### Track S: Self-protection (throughout)
 
@@ -556,6 +568,8 @@ The indicative timeline assumes three to four engineers; weeks are counted from 
 
   Record the amendment as an ADR, and update §50 and `docs/MILESTONES.md`.
 
+  **Accepted, 21 December 2026** (9320e12): [ADR 0001](decisions/0001-prd-scope-amendment.md) is Accepted, PRD §50 is amended, and `docs/MILESTONES.md` adds M9.
+
 **6.2 OCSF as the internal schema** (before 2.1).
 
 - **Options:**
@@ -574,6 +588,7 @@ The indicative timeline assumes three to four engineers; weeks are counted from 
   - OpenSearch.
   - ClickHouse.
 - **Recommendation:** Postgres daily partitions with short retention and a volume budget for each source, behind an interface so ClickHouse can replace it later. That keeps one database and one backup and role model.
+- **Accepted, 21 December 2026:** built in 5.1 and recorded as [ADR 0051](decisions/0051-event-store.md).
 
 **6.5 Runtime sensor** (before 5.1).
 
@@ -581,6 +596,7 @@ The indicative timeline assumes three to four engineers; weeks are counted from 
   - Tetragon 1.8: observability and enforcement.
   - Falco 0.45: detection only.
 - **Recommendation:** Tetragon by default, because one component serves both 5.1 and 5.5. Accept Falco events from users who already run it.
+- **Accepted, 21 December 2026:** built in 5.1 and recorded as [ADR 0052](decisions/0052-runtime-sensor.md).
 
 **6.6 Policy language** (before 3.4).
 

@@ -283,7 +283,7 @@ Added on 21 December 2026 by [decision 0001](decisions/0001-prd-scope-amendment.
 
 **Decision point.** *Does runtime evidence change verdicts?* If detection findings rarely alter an investigation's outcome, shrink the sensor surface rather than grow it.
 
-**Status, 21 December 2026.** In progress on `phase/5`.
+**Status, 21 December 2026.** Built on `phase/5`: telemetry ingestion and the event store, the Sigma detection worker, indicator intel with ATT&CK and D3FEND, Prowler cloud posture, close-out reports with MTTR and time to mitigate, and observe-mode TracingPolicy generation. Open: enforcement (checkpoint 6) waits on the plan's Phase 4 executor actions and node helper, and no checkpoint has been demonstrated against the fixture estate yet.
 
 ---
 
