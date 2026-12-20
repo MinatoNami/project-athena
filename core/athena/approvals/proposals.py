@@ -15,6 +15,7 @@ from athena.approvals.plans import WORKSPACE_ACTIONS
 from athena.approvals.records import as_dict as record_dict
 from athena.approvals.records import create_change_record
 from athena.db.models import Finding, PatchWorkspace
+from athena.remediation.forge import grant_scope
 from athena.remediation.upgrade import Upgrade
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
 from athena.remediation.workspace import (
@@ -24,6 +25,8 @@ from athena.remediation.workspace import (
     pin_dry_run_plan,
     pin_parameters,
     plan_digest,
+    pull_request_body,
+    pull_request_title,
 )
 
 ROLLOUT_STAGES = ("single", "canary", "fleet")
@@ -43,7 +46,8 @@ _COLUMNS = (
     "p.created_at, p.updated_at, c.action, c.target, c.parameters, c.finding_id, "
     "c.advisory_revision, c.dry_run_output, c.dry_run_digest, c.requester_id, "
     "c.state AS record_state, c.claimed_by_grant, c.created_at AS record_created_at, "
-    "c.updated_at AS record_updated_at"
+    "c.updated_at AS record_updated_at, c.health_state, c.window_ends_at, "
+    "c.rollback_requested_at, c.rollback_requested_by, c.rollback_reason"
 )
 _FROM = "FROM approval_proposal p JOIN change_record c ON c.id = p.change_record_id"
 
@@ -63,6 +67,11 @@ class _Record:
         self.claimed_by_grant = row.claimed_by_grant
         self.created_at = row.record_created_at
         self.updated_at = row.record_updated_at
+        self.health_state = row.health_state
+        self.window_ends_at = row.window_ends_at
+        self.rollback_requested_at = row.rollback_requested_at
+        self.rollback_requested_by = row.rollback_requested_by
+        self.rollback_reason = row.rollback_reason
 
 
 def change_of(row: Any) -> _Record:
@@ -267,6 +276,8 @@ def propose_from_workspace(
         raise ProposalConflict("the finding no longer exists")
     if finding.advisory_revision != workspace.advisory_revision:
         raise ProposalConflict(STALE_REVISION)
+    if action == OPEN_PULL_REQUEST:
+        parameters = _pull_request_parameters(workspace)
     created = create_change_record(
         session,
         action=action,
@@ -313,6 +324,32 @@ def propose_from_workspace(
         rollout_stage="single",
         requested_by=requested_by,
     )
+
+
+def _pull_request_parameters(workspace: PatchWorkspace) -> dict[str, Any]:
+    if not workspace.base_commit:
+        raise ProposalConflict("the patch workspace recorded no base commit")
+    try:
+        scope = grant_scope(workspace.repository)
+    except ValueError as exc:
+        raise ProposalConflict(f"no forge can open this pull request: {exc}") from None
+    upgrade = Upgrade(
+        ecosystem=workspace.ecosystem,
+        package=workspace.package,
+        from_version=workspace.from_version,
+        to_version=workspace.to_version,
+    )
+    return {
+        "branch": workspace.branch,
+        "base": workspace.base_branch,
+        "base_commit": workspace.base_commit,
+        "diff": workspace.diff,
+        "diff_sha256": workspace.diff_sha256,
+        "title": pull_request_title(upgrade),
+        "body": pull_request_body(upgrade, workspace.finding_id),
+        "egress": list(scope.egress),
+        "credentials": list(scope.credentials),
+    }
 
 
 def _workspace_change(workspace: PatchWorkspace) -> tuple[str, dict[str, Any]]:

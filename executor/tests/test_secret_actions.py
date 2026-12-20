@@ -339,6 +339,8 @@ def test_revocations_are_irreversible_and_registered_by_default():
     assert registry.get("credential.revoke").reversible is False
     assert registry.get("secret.rotate").reversible is False
     assert registry.get("secret.validate").reversible is True
+    for name in ("secret.validate", "credential.revoke", "secret.rotate"):
+        assert registry.get(name).health_window == timedelta(0)
     assert "indicator.block" not in registry.names()
     assert "package.pin" not in registry.names()
 

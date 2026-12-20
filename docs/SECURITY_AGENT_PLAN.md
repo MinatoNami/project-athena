@@ -228,6 +228,8 @@ Extension patterns used below:
   - Revoked and frozen grants are refused.
   - A simulated crash is reconciled.
 
+**Status, 21 December 2026:** **Done:** 60d763b, 2ecc40b, 3939f5f, 5f3e422, 90da766, 73161d7, 67a4f52. Proposals carry evidence and the dry-run diff (migration 0042). Core refuses self-approval, stale proposals, level 0 actions, frozen or out-of-window changes, concurrency overruns and fleet-before-canary before calling the signer, and the signer re-checks separation of duties. The executor re-checks concurrency, canary order, freezes and windows at claim time and never claims a revoked grant; startup recovery runs over every record left `applying`. The approvals page approves with a WebAuthn security key and enrols keys. Open: level 2 (deferred by design), an admin page for autonomy levels and windows (the API exists), and serving revocations to nodes (4.1).
+
 **1.2 The M4 patch workspace.**
 
 - **Build:**
@@ -242,6 +244,8 @@ Extension patterns used below:
 - **Why:** Defense Factory ships PRs with tests; OpenSSF says never trust an AI patch without tests and human review. PRD open question 3 (direct PRs or diffs only) is answered here: PRs, under a grant.
 - **Touch:** `core/athena/remediation/classify.py`, `core/athena/remediation/source.py`, a new `core/athena/remediation/workspace.py`, and migration `0025_patch_workspaces`.
 
+**Status, 21 December 2026:** **Partial:** db89497, aa09897, 44a0f8e, a90e828, 7f4d0b9, 1f78551, be84388, 8f056e1, 6f230c7. Deterministic manifest upgrades for npm, pip and Go modules run in a sandboxed workspace that fetches through registry-only egress, checks the diff scope and runs the tests with no network. Open pull requests and merge requests are read from GitHub and GitLab for dedupe. `forge.open_pull_request` opens a GitHub pull request or GitLab merge request through the REST API under a grant, with the token from the executor's sealed store and egress only to the forge host, and rolls back by closing it and deleting Athena's branch. The approvals page shows the signed diff. Open: OSV-Scanner fix guidance (the scanner lands with Phase 3), model-drafted changes, ecosystems beyond npm, pip and Go, and a live Docker run.
+
 **1.3 The verify job.**
 
 - **Build:**
@@ -252,15 +256,19 @@ Extension patterns used below:
 - **Touch:** migration `0026_verification_runs`.
 - **Done when:** in the fixture estate, a vulnerable image goes through PR, rebuild and rescan to `resolved` end to end.
 
+**Status, 21 December 2026:** **Partial:** 90da766, 1110950. After a change is verified, the scheduler queues a rescan and resolves the finding with verification evidence linking the change record only when a complete rescan no longer reports it; otherwise it reopens the finding and alerts. Pull request changes wait for the merge, up to `ATHENA_VERIFY_MERGE_DEADLINE_DAYS`. An in-process acceptance test walks finding, patch workspace, proposal, WebAuthn approval, grant, executor pull request, rescan and `resolved` with the audit chain intact. Open: the same run against the live fixture estate, and reproducer checks.
+
 **1.4 Rollback and recovery.** Every reversible action has a rollback. It runs automatically when verify fails, including on a health regression within the action's window, or when a human triggers it from the UI. Both paths are audited.
 
 - **Failed or interrupted apply:** the executor claims the change record and the grant together in one transaction before the first side effect: a conditional `UPDATE change_record SET state='applying', claimed_by_grant=<grant> WHERE id=<id> AND state='approved' AND claimed_by_grant IS NULL`, and the grant moves to `applying` only if that update touched one row. A second grant for the same record, from another fresh assertion, finds the record no longer `approved`, claims nothing, performs no side effect and is marked `consumed` with a `lost_claim` audit entry. Only the claiming grant may finalize the record, and finalization is conditional on `claimed_by_grant` matching. Startup recovery reads both and treats them as one unit. If `apply` errors, it runs `rollback` (compensate) at once. If the executor crashes, on restart it finds every grant left in `applying`, runs `verify` and then `rollback` as the action defines, and audits the outcome. Recovery finalizes the grant (`consumed`) and the change record (`rolled_back`, `verified` or `needs_human`) in one transaction, together with the audit entry, so a crash leaves both still `applying` and the next startup retries. Recovery is idempotent: `verify` and `rollback` tolerate being run again after a partial earlier attempt. A grant and change record never disagree.
 - **Irreversible actions** (credential revocation, rotation, live secret validation) declare `reversible = false` in the registry. Their failed or interrupted applies are not compensated: they move to `needs_human`, alert, and keep the change record open until an operator reconciles it.
 - **Tests:** interrupt a reversible action after its first side effect, restart the executor, and confirm the target is restored, audited, and that the grant and change record end in matching states; crash a second time during recovery finalization, before the terminal transaction commits, and confirm both records are still `applying` and the next restart completes recovery without skipping either; two fresh assertions for the same change record produce two grants, and concurrent executor claims let exactly one reach `applying` and perform side effects, while the other ends `consumed` with no side effect and cannot finalize the record; an interrupted irreversible action ends in `needs_human` with no automatic rollback.
 
+**Status, 21 December 2026:** **Done:** fc4c240, 73161d7, 90da766, e2f322d, 7b6167f. Claim and finalize follow the trigger-enforced contract, a lost claim is recorded, failed applies roll back, irreversible failures go to `needs_human` with an alert, and recovery is idempotent. Actions declare a health window; a failing health check or an approver's rollback request inside the window rolls back under the same claim. Core reports records stuck in `applying` without a live executor lock. The Changes page lists records and lets approvers request a rollback. Open: nothing.
+
 **1.5 Outbound notifications and ticketing.** Add Slack, Telegram, email and webhook channels to `core/athena/notify/service.py`, which is in-app only today, so approvers are reached. Add ticket creation through a connector. Messages carry ids and links only, never secrets or untrusted text.
 
-**Status, 21 December 2026:** **Partial:** a13ab11, be442ae, 9cc5e85. Slack, Telegram, email and signed-webhook channels with secrets sealed in `notification_channel` (migration 0026), admin step-up routes, a retrying `notify.deliver` job with a delivery log, host-pinned https egress, an ids-only message builder, a generic signed-webhook ticket connector, and an admin page. Open: Jira and ServiceNow connectors, recording the external ticket id, digests on outbound channels, refusing webhook hosts that resolve to private addresses, and a network-layer egress allowlist.
+**Status, 21 December 2026:** **Done:** a13ab11, be442ae, 9cc5e85, ec2ec6d, 8977620. Slack, Telegram, email, signed-webhook, Jira and ServiceNow channels with sealed secrets, external ticket ids recorded in `ticket_link` (migration 0040), digests on outbound channels, DNS-pinned https egress that refuses private addresses, an ids-only message builder, and approver notifications for new proposals. Open: a network-layer egress allowlist for notifications.
 
 ### Phase 2: Identify breadth, low risk (in parallel with Phase 1)
 

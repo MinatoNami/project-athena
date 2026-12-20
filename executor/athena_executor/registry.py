@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import timedelta
 
 from athena_executor.actions.base import Action
 from athena_executor.actions.connector_plans import REVOKE, ROTATE
@@ -10,7 +11,8 @@ from athena_executor.actions.delegated import (
     PackagePinAction,
     PullRequests,
 )
-from athena_executor.actions.noop import NoopAction
+from athena_executor.actions.forge import OpenPullRequest
+from athena_executor.actions.noop import NoopAction, fixed_health
 from athena_executor.actions.secrets import CredentialRevokeAction, SecretValidateAction
 from athena_executor.http import TransportFactory, proxied
 
@@ -48,9 +50,14 @@ def default_registry(
     transports: TransportFactory = proxied,
     host: HostActions | None = None,
     pulls: PullRequests | None = None,
+    noop_health_window: timedelta = timedelta(0),
+    noop_healthy: bool = True,
+    forge_hosts: str = "github.com=github",
+    forge_timeout: float = 20.0,
 ) -> ActionRegistry:
     actions: list[Action] = [
-        NoopAction(),
+        NoopAction(health_window=noop_health_window, health_check=fixed_health(noop_healthy)),
+        OpenPullRequest(forge_hosts=forge_hosts, timeout=forge_timeout),
         SecretValidateAction(transports),
         CredentialRevokeAction(REVOKE, transports),
         CredentialRevokeAction(ROTATE, transports),

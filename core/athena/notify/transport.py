@@ -172,10 +172,14 @@ class StdlibTransport:
         resolver: Resolver | None = None,
         connector: Connector | None = None,
         mailer: Mailer | None = None,
+        max_reply_bytes: int = MAX_REPLY_BYTES,
+        timeout: float | None = None,
     ) -> None:
         self._resolve = resolver or system_resolver
         self._connect = connector or _https_connector
         self._mail = mailer or _smtp_mailer
+        self._max_reply = max_reply_bytes
+        self._timeout = timeout
 
     def post(self, *, host: str, url: str, body: bytes, headers: dict[str, str]) -> int:
         return self.exchange(method="POST", host=host, url=url, body=body, headers=headers).status
@@ -191,14 +195,14 @@ class StdlibTransport:
             raise EgressRefused("the url carries an invalid port") from None
         address = resolve_public(host, port, self._resolve)
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        timeout = get_settings().notify_delivery_timeout_seconds
+        timeout = self._timeout or get_settings().notify_delivery_timeout_seconds
         try:
             connection = self._connect(address, host, port, timeout)
             try:
                 connection.request(method, target, body=body, headers=headers)
                 response = connection.getresponse()
                 status = int(response.status)
-                data = response.read(MAX_REPLY_BYTES + 1)
+                data = response.read(self._max_reply + 1)
             finally:
                 connection.close()
         except EgressRefused:
@@ -207,7 +211,7 @@ class StdlibTransport:
             raise DeliveryError(f"connection failed ({type(exc).__name__})") from None
         if 300 <= status < 400:
             raise EgressRefused("redirects are not followed")
-        if len(data) > MAX_REPLY_BYTES:
+        if len(data) > self._max_reply:
             data = b""
         return Reply(status=status, data=data)
 

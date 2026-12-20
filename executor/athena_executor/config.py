@@ -21,12 +21,19 @@ class ExecutorSettings(BaseSettings):
     db_password_file: str | None = None
 
     poll_interval_seconds: float = Field(default=2.0, gt=0)
+    health_check_interval_seconds: float = Field(default=30.0, ge=0)
+
+    noop_health_window_seconds: float = Field(default=0.0, ge=0)
+    noop_healthy: bool = True
 
     grant_public_key_file: str | None = None
     grant_max_lifetime_seconds: int = Field(default=900, gt=0)
 
     executor_private_key_file: str | None = None
     egress_proxy: str | None = None
+
+    forge_hosts: str = "github.com=github,gitlab.com=gitlab"
+    forge_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
 
     def database_url(self) -> URL:
         password = None
@@ -59,3 +66,7 @@ class ExecutorSettings(BaseSettings):
     @property
     def grant_max_lifetime(self) -> timedelta:
         return timedelta(seconds=self.grant_max_lifetime_seconds)
+
+    @property
+    def noop_health_window(self) -> timedelta:
+        return timedelta(seconds=self.noop_health_window_seconds)

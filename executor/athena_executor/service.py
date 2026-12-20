@@ -4,6 +4,7 @@ import base64
 import binascii
 import hmac
 import json
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -54,8 +55,54 @@ GRANT_TO = text(
     "WHERE id = :id AND state = :expected"
 )
 FINALIZE_RECORD = text(
-    "UPDATE change_record SET state = :state "
+    "UPDATE change_record SET state = :state, "
+    "health_state = CASE WHEN CAST(:window AS interval) IS NULL THEN health_state "
+    "ELSE 'watching' END, "
+    "window_ends_at = CASE WHEN CAST(:window AS interval) IS NULL THEN window_ends_at "
+    "ELSE now() + CAST(:window AS interval) END "
     "WHERE id = :id AND claimed_by_grant = :grant AND state = 'applying'"
+)
+ACTION_LOCK = text("SELECT pg_advisory_xact_lock(hashtext(:key))")
+AUTONOMY = text(
+    "SELECT max_concurrent, requires_window FROM action_autonomy WHERE action_class = :action"
+)
+ACTIVE_WINDOW = text(
+    "SELECT reason FROM change_window WHERE kind = :kind AND cancelled_at IS NULL "
+    "AND starts_at <= now() AND ends_at > now() "
+    "AND (action_class IS NULL OR action_class = :action) ORDER BY starts_at LIMIT 1"
+)
+IN_FLIGHT = text(
+    "SELECT count(*) FROM change_record WHERE action = :action AND id <> :id "
+    "AND (state = 'applying' OR (state = 'verified' AND health_state = 'watching'))"
+)
+ROLLOUT = text(
+    "SELECT rollout_group, rollout_stage FROM approval_proposal WHERE change_record_id = :id"
+)
+CANARIES = text(
+    "SELECT c.state, c.health_state FROM approval_proposal p "
+    "JOIN change_record c ON c.id = p.change_record_id "
+    "WHERE p.rollout_group = :group AND p.rollout_stage = 'canary' AND p.state <> 'withdrawn'"
+)
+WATCHED = text(
+    "SELECT id FROM change_record WHERE state = 'verified' "
+    "AND (health_state = 'watching' OR rollback_requested_at IS NOT NULL) "
+    "ORDER BY updated_at, id"
+)
+WATCH_ROW = text(
+    "SELECT id, action, target, parameters, dry_run_output, dry_run_digest, state, "
+    "claimed_by_grant, health_state, window_ends_at, rollback_requested_at, "
+    "rollback_requested_by, rollback_reason, now() >= window_ends_at AS window_over "
+    "FROM change_record WHERE id = :id AND state = 'verified' "
+    "AND (health_state = 'watching' OR rollback_requested_at IS NOT NULL) "
+    "FOR UPDATE SKIP LOCKED"
+)
+END_WATCH = text(
+    "UPDATE change_record SET state = :state, health_state = :health "
+    "WHERE id = :id AND claimed_by_grant = :grant AND state = 'verified'"
+)
+PASS_WATCH = text(
+    "UPDATE change_record SET health_state = 'passed' "
+    "WHERE id = :id AND state = 'verified' AND health_state = 'watching'"
 )
 TRY_LOCK = text("SELECT pg_try_advisory_lock(:key)")
 UNLOCK = text("SELECT pg_advisory_unlock(:key)")
@@ -105,12 +152,19 @@ class Executor:
         *,
         hook: Hook = _no_hook,
         contexts: ContextFactory | None = None,
+        health_interval: float = 0.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._engine = engine
         self._verifier = verifier
         self._runner = Runner(registry, contexts)
         self._hook = hook
+        self._health_interval = health_interval
+        self._clock = clock
         self._halt_refused: set[uuid.UUID] = set()
+        self._deferred: dict[uuid.UUID, str] = {}
+        self._passed_over: set[uuid.UUID] = set()
+        self._health_checked: dict[uuid.UUID, float] = {}
 
     def recover(self) -> list[Outcome]:
         with self._engine.connect() as connection, connection.begin():
@@ -140,11 +194,15 @@ class Executor:
             with connection.begin():
                 halt = connection.execute(HALTED).one_or_none()
                 halted = halt is None or bool(halt.halted)
-                skip = [str(seen) for seen in self._halt_refused] if halted else []
+                skipped = set(self._passed_over)
+                if halted:
+                    skipped |= self._halt_refused
+                skip = [str(seen) for seen in skipped]
                 grant_id = connection.execute(PICK_ISSUED, {"skip": skip}).scalar_one_or_none()
                 if not halted:
                     self._halt_refused.clear()
                 if grant_id is None:
+                    self._passed_over.clear()
                     return None
                 row = connection.execute(GRANT_ROW, {"id": grant_id}).one()
                 if halted:
@@ -166,6 +224,11 @@ class Executor:
                     verified = self._admit(row, record)
                 except GrantRejected as rejected:
                     return self._reject(connection, grant_id, record.id, rejected)
+
+                deferral = self._deferral(connection, record)
+                if deferral is not None:
+                    return self._defer(connection, grant_id, record.id, deferral)
+                self._deferred.pop(grant_id, None)
 
                 claim = connection.execute(CLAIM_RECORD, {"grant": grant_id, "id": record.id})
                 if claim.rowcount != 1:
@@ -196,6 +259,174 @@ class Executor:
             raise
         return Claim(verified, grant_id, record.id)
 
+    def _deferral(self, connection: Connection, record: Any) -> tuple[str, str] | None:
+        connection.execute(ACTION_LOCK, {"key": f"executor-claim:{record.action}"})
+        frozen = connection.execute(
+            ACTIVE_WINDOW, {"kind": "freeze", "action": record.action}
+        ).first()
+        if frozen is not None:
+            return ("frozen", f"a change freeze is in force: {frozen.reason}")
+        autonomy = connection.execute(AUTONOMY, {"action": record.action}).first()
+        if autonomy is not None and autonomy.requires_window:
+            open_window = connection.execute(
+                ACTIVE_WINDOW, {"kind": "maintenance", "action": record.action}
+            ).first()
+            if open_window is None:
+                return ("outside_window", f"{record.action} runs only in a maintenance window")
+        limit = autonomy.max_concurrent if autonomy is not None else None
+        if limit is not None:
+            busy = connection.execute(
+                IN_FLIGHT, {"action": record.action, "id": record.id}
+            ).scalar_one()
+            if busy >= limit:
+                return (
+                    "concurrency",
+                    f"{record.action} already has {busy} change(s) in flight; "
+                    f"the limit is {limit}",
+                )
+        rollout = connection.execute(ROLLOUT, {"id": record.id}).one_or_none()
+        if rollout is not None and rollout.rollout_stage == "fleet":
+            canaries = connection.execute(CANARIES, {"group": rollout.rollout_group}).all()
+            settled = all(
+                c.state == "verified" and c.health_state in ("none", "passed") for c in canaries
+            )
+            if not canaries or not settled:
+                return (
+                    "canary_pending",
+                    "the canary changes in this rollout are not verified and healthy",
+                )
+        return None
+
+    def _defer(
+        self,
+        connection: Connection,
+        grant_id: uuid.UUID,
+        record_id: uuid.UUID,
+        deferral: tuple[str, str],
+    ) -> Outcome:
+        code, reason = deferral
+        self._passed_over.add(grant_id)
+        if self._deferred.get(grant_id) != code:
+            self._deferred[grant_id] = code
+            audit.record(
+                connection,
+                actor=ACTOR,
+                action="GRANT_DEFERRED",
+                subject=f"change_record:{record_id}",
+                detail={"grant_id": str(grant_id), "code": code, "reason": reason},
+            )
+        return Outcome(grant_id, record_id, "deferred", reason=reason)
+
+    def watch(self) -> list[Outcome]:
+        with self._engine.connect() as connection, connection.begin():
+            watched = list(connection.execute(WATCHED).scalars())
+        for gone in set(self._health_checked) - set(watched):
+            del self._health_checked[gone]
+        outcomes = []
+        for record_id in watched:
+            outcome = self._watch_one(record_id)
+            if outcome is not None:
+                outcomes.append(outcome)
+        return outcomes
+
+    def _health_due(self, record_id: uuid.UUID) -> bool:
+        last = self._health_checked.get(record_id)
+        return last is None or self._clock() - last >= self._health_interval
+
+    def _watch_one(self, record_id: uuid.UUID) -> Outcome | None:
+        with self._engine.connect() as connection, connection.begin():
+            record = connection.execute(WATCH_ROW, {"id": record_id}).one_or_none()
+            if record is None:
+                return None
+            requested = record.rollback_requested_at is not None
+            if not requested and not self._health_due(record_id):
+                return None
+            grant_id = record.claimed_by_grant
+            trigger = "human" if requested else "health"
+            row = connection.execute(GRANT_ROW, {"id": grant_id}).one()
+            try:
+                payload, signature = _decode(row)
+                grant = self._verifier.authenticate(payload, signature)
+                _check_binding(grant, row, record)
+            except GrantRejected as rejected:
+                result = RunResult(RunStatus.NEEDS_HUMAN, record.action, (), None, rejected.reason)
+            else:
+                plan = record.dry_run_output
+                if requested:
+                    result = self._runner.roll_back(grant, plan, "a person requested a rollback")
+                else:
+                    self._health_checked[record_id] = self._clock()
+                    if self._runner.check_health(grant, plan):
+                        if not record.window_over:
+                            return None
+                        return self._pass_watch(connection, record, grant_id)
+                    result = self._runner.roll_back(
+                        grant, plan, "the health check failed within the window"
+                    )
+            return self._end_watch(connection, record, grant_id, trigger, result)
+
+    def _pass_watch(self, connection: Connection, record: Any, grant_id: uuid.UUID) -> Outcome:
+        if connection.execute(PASS_WATCH, {"id": record.id}).rowcount != 1:
+            raise FinalizationLost(f"change_record {record.id} is no longer watched")
+        audit.record(
+            connection,
+            actor=ACTOR,
+            action="CHANGE_HEALTH_PASSED",
+            subject=f"change_record:{record.id}",
+            detail={"grant_id": str(grant_id), "action": record.action},
+        )
+        self._hook("watch_before_commit", grant_id)
+        return Outcome(grant_id, record.id, "health_passed", "verified")
+
+    def _end_watch(
+        self,
+        connection: Connection,
+        record: Any,
+        grant_id: uuid.UUID,
+        trigger: str,
+        result: RunResult,
+    ) -> Outcome:
+        record_state = RECORD_STATE[result.status]
+        if trigger == "health":
+            health = "failed"
+        elif record.health_state == "watching":
+            health = "cancelled"
+        else:
+            health = record.health_state
+        moved = connection.execute(
+            END_WATCH,
+            {"state": record_state, "health": health, "id": record.id, "grant": grant_id},
+        ).rowcount
+        if moved != 1:
+            raise FinalizationLost(f"change_record {record.id} is no longer verified")
+        audit.record(
+            connection,
+            actor=ACTOR,
+            action="CHANGE_ROLLED_BACK" if record_state == "rolled_back" else "CHANGE_NEEDS_HUMAN",
+            subject=f"change_record:{record.id}",
+            detail={
+                "grant_id": str(grant_id),
+                "action": result.action,
+                "trigger": trigger,
+                "requested_by": record.rollback_requested_by,
+                "result": result.status.value,
+                "record_state": record_state,
+                "health_state": health,
+                "steps": list(result.steps),
+                "credentials": list(result.credentials),
+                "reason": result.reason,
+            },
+        )
+        self._hook("watch_before_commit", grant_id)
+        log.warning(
+            "executor.rolled_back",
+            grant_id=str(grant_id),
+            change_record_id=str(record.id),
+            trigger=trigger,
+            state=record_state,
+        )
+        return Outcome(grant_id, record.id, result.status.value, record_state, result.reason)
+
     def _reject(
         self,
         connection: Connection,
@@ -203,6 +434,7 @@ class Executor:
         record_id: uuid.UUID,
         rejected: GrantRejected,
     ) -> Outcome:
+        self._deferred.pop(grant_id, None)
         expired = isinstance(rejected, GrantExpired)
         state = "expired" if expired else "consumed"
         outcome = "expired" if expired else f"rejected: {rejected.reason}"
@@ -245,8 +477,10 @@ class Executor:
         result: RunResult,
         audit_action: str,
     ) -> None:
+        window = result.health_window if record_state == "verified" else None
         moved = connection.execute(
-            FINALIZE_RECORD, {"state": record_state, "id": record_id, "grant": grant_id}
+            FINALIZE_RECORD,
+            {"state": record_state, "id": record_id, "grant": grant_id, "window": window},
         ).rowcount
         if moved != 1:
             raise FinalizationLost(f"change_record {record_id} is not applying under {grant_id}")
@@ -259,6 +493,7 @@ class Executor:
             "steps": list(result.steps),
             "credentials": list(result.credentials),
             "reason": result.reason,
+            "health_window_seconds": window.total_seconds() if window is not None else None,
         }
         if result.observation is not None:
             detail["observation"] = result.observation

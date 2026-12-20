@@ -98,12 +98,13 @@ The operator decides which external hosts a sandbox may ever declare:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `ATHENA_SANDBOX_EGRESS_ALLOW` | `github.com,gitlab.com,bitbucket.org` | Comma-separated hosts a sandbox may reach. `host` means port 443; `host:port` for anything else; `*.example.com` covers subdomains only. A repository on any other host fails to clone with a message naming the host. |
+| `ATHENA_SANDBOX_EGRESS_ALLOW` | `github.com,gitlab.com,bitbucket.org,registry.npmjs.org,pypi.org,files.pythonhosted.org,proxy.golang.org,sum.golang.org` | Comma-separated hosts a sandbox may reach. `host` means port 443; `host:port` for anything else; `*.example.com` covers subdomains only. A repository on any other host fails to clone with a message naming the host. |
+| `ATHENA_FORGE_HOSTS` | `github.com=github,gitlab.com=gitlab` | Forges Athena reads open pull requests from, as `host=github` or `host=gitlab`. GitHub Enterprise and self-managed GitLab hosts are added here. The worker reads open pull requests with the read-only token in `deploy/secrets/forge_read_token` (empty means dedupe is recorded as unchecked). The executor opens pull requests with the sealed credential `forge.<host>`, submitted with `athena seal-credential --name forge.github.com`. |
 | `ATHENA_SANDBOX_NETWORK` | `athena-sandbox` | The internal network networked sandboxes join. |
 | `ATHENA_SANDBOX_EGRESS_PROXY` | `egress-proxy:3128` | Where sandboxes find the proxy. |
 
 Set `ATHENA_SANDBOX_EGRESS_ALLOW` in `deploy/.env`, for example
-`ATHENA_SANDBOX_EGRESS_ALLOW=github.com,git.example.internal:8443`. Repositories
+`ATHENA_SANDBOX_EGRESS_ALLOW=github.com,git.example.internal:8443`; keep the package registries in the list, or patch workspaces cannot fetch dependencies. Repositories
 are cloned over https only; ssh clone URLs are refused because they cannot go
 through the proxy. The image scan reaches only the Docker socket proxy, which is
 Athena's own service and needs no allowlist entry. The proxy refuses any

@@ -17,11 +17,12 @@ from athena.approvals.host_plans import HostPlanError, pin_plan
 from athena.config import Settings, get_settings
 from athena.db.models import Asset, AssetComponent, Component, Finding, Vulnerability
 from athena.findings.kinds import VULNERABILITY
-from athena.inventory.identity import AssetKind
+from athena.inventory.identity import AssetKind, IdentityError, normalise_repository_url
 from athena.remediation.classify import RemediationClass, plan_for
 from athena.remediation.dedupe import (
     EquivalentPullRequest,
     ForgeReader,
+    ForgeUnavailable,
     OpenPullRequest,
     find_equivalent,
 )
@@ -174,6 +175,21 @@ def diff_digest(diff: str) -> str:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
 
+def pull_request_title(upgrade: Upgrade) -> str:
+    return f"Update {upgrade.package} from {upgrade.from_version} to {upgrade.to_version}"[:256]
+
+
+def pull_request_body(upgrade: Upgrade, finding_id: uuid.UUID | str) -> str:
+    return (
+        f"Athena upgrades `{upgrade.package}` ({upgrade.ecosystem}) from "
+        f"`{upgrade.from_version}` to `{upgrade.to_version}`, the first version that fixes "
+        f"finding `{finding_id}`.\n\n"
+        "Only the manifest and its lockfile changed, the edit matches the deterministic plan, "
+        "and the project's tests passed in an isolated workspace with no network.\n\n"
+        "Review the change before merging; Athena does not merge pull requests."
+    )
+
+
 def branch_name(upgrade: Upgrade) -> str:
     package = _BRANCH_UNSAFE.sub("-", upgrade.package).strip("-.") or "package"
     version = _BRANCH_UNSAFE.sub("-", upgrade.to_version).strip("-.") or "fixed"
@@ -236,6 +252,10 @@ def patch_target(session: Session, finding: Finding) -> PatchTarget:
     if source is None or not source.clone_url:
         raise NotPatchable("no source repository with a clone URL is known for this asset")
 
+    try:
+        repository = normalise_repository_url(source.clone_url)
+    except IdentityError:
+        repository = source.repository
     hint = placement.install_path if placement and asset.kind == AssetKind.REPOSITORY else None
     return PatchTarget(
         finding_id=finding.id,
@@ -246,7 +266,7 @@ def patch_target(session: Session, finding: Finding) -> PatchTarget:
             from_version=component.version,
             to_version=finding.fixed_version,
         ),
-        repository=source.repository,
+        repository=repository,
         clone_url=source.clone_url,
         base_branch=source.default_branch,
         manifest_hint=hint,
@@ -555,11 +575,20 @@ def prepare_workspace(
     outcome = WorkspaceOutcome(status=FAILED, branch=branch_name(upgrade))
     open_prs: list[OpenPullRequest] | None = None
     if forge is not None:
-        open_prs = list(forge.open_pull_requests(target.repository))
-        outcome.dedupe_checked = True
-        match = _equivalent(open_prs, target, outcome.branch, None)
-        if match is not None:
-            return _link(outcome, match)
+        try:
+            open_prs = list(forge.open_pull_requests(target.repository))
+        except ForgeUnavailable as exc:
+            outcome.evidence.append(
+                {"step": "dedupe", "outcome": "unchecked", "reason": str(exc)[:300]}
+            )
+        else:
+            outcome.dedupe_checked = True
+            outcome.evidence.append(
+                {"step": "dedupe", "outcome": "checked", "open_pull_requests": len(open_prs)}
+            )
+            match = _equivalent(open_prs, target, outcome.branch, None)
+            if match is not None:
+                return _link(outcome, match)
 
     workspace = _Workspace(target, outcome, settings)
     try:

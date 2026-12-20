@@ -55,6 +55,7 @@ TRIAGE_SWEEP_INTERVAL = 120
 COMPROMISE_SWEEP_INTERVAL = 600
 IDEMPOTENCY_SWEEP_INTERVAL = 3600
 COMPROMISE_SWEEP_BATCH = 50
+CHANGE_SWEEP_INTERVAL = 60
 
 
 def _acquire_leadership(session) -> bool:
@@ -262,6 +263,31 @@ def _sweep_idempotency_keys(session, last_run: dict[str, float], now: float) -> 
         log.info("scheduler.idempotency_keys_swept", removed=removed)
 
 
+def _reconcile_changes_once(session, last_run: dict[str, float]) -> None:
+    if "change-reconcile" in last_run:
+        return
+    from athena.approvals.attention import reconcile_at_startup
+
+    stuck = reconcile_at_startup(session)
+    last_run["change-reconcile"] = time.monotonic()
+    if stuck:
+        log.warning("scheduler.changes_stuck_applying", count=len(stuck))
+
+
+def _sweep_changes(session, last_run: dict[str, float], now: float) -> None:
+    if now - last_run.get("change-sweep", 0) < CHANGE_SWEEP_INTERVAL:
+        return
+    last_run["change-sweep"] = now
+
+    from athena.approvals.attention import escalate_needs_human
+    from athena.approvals.verification import sweep
+
+    escalated = escalate_needs_human(session)
+    verified = sweep(session)
+    if escalated or any(verified.values()):
+        log.info("scheduler.changes_swept", escalated=len(escalated), **verified)
+
+
 def run() -> None:
     def handle(signum, _frame):
         log.info("shutdown.signal", signal=signum)
@@ -291,6 +317,8 @@ def run() -> None:
                 _sweep_images(session, last_run, now)
                 _sweep_triage(session, last_run, now)
                 _sweep_compromise_assessments(session, last_run, now)
+                _reconcile_changes_once(session, last_run)
+                _sweep_changes(session, last_run, now)
                 for name, interval, kind, payload in (*SCHEDULE, *csaf_schedule()):
                     if now - last_run.get(name, 0) < interval:
                         continue

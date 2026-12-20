@@ -30,6 +30,10 @@ class OpenPullRequest:
         }
 
 
+class ForgeUnavailable(RuntimeError):
+    pass
+
+
 class ForgeReader(Protocol):
     def open_pull_requests(self, repository: str) -> Sequence[OpenPullRequest]: ...
 

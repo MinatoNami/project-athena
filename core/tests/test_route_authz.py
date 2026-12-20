@@ -58,6 +58,7 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/approvals/autonomy/{action_class}"),
     ("POST", "/api/v1/approvals/windows"),
     ("POST", "/api/v1/approvals/windows/{window_id}/cancel"),
+    ("POST", "/api/v1/change-records/{record_id}/rollback"),
     ("POST", "/api/v1/grants/{grant_id}/revoke"),
     ("POST", "/api/v1/executor/credentials"),
     ("POST", "/api/v1/playbooks/import"),
@@ -234,6 +235,7 @@ READ_ROUTES = [
     "/api/v1/selfwatch/destinations",
     "/api/v1/playbooks",
     "/api/v1/playbooks/runs",
+    "/api/v1/change-records",
 ]
 
 DENIED_ONLY_ROUTES = ["/api/v1/events"]
