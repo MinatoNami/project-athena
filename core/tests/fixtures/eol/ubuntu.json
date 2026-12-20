@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.2.0",
+  "generated_at": "2026-12-20T00:00:00+00:00",
+  "last_modified": "2026-12-01T00:00:00+00:00",
+  "result": {
+    "name": "ubuntu",
+    "aliases": ["ubuntu-linux"],
+    "label": "Ubuntu",
+    "category": "os",
+    "tags": ["canonical", "linux-distribution", "os"],
+    "releases": [
+      {"name": "24.04", "codename": "Noble Numbat", "label": "24.04 'Noble Numbat' (LTS)", "releaseDate": "2024-04-25", "isLts": true, "ltsFrom": null, "isEoas": false, "eoasFrom": "2029-05-31", "isEol": false, "eolFrom": "2029-05-31", "isEoes": false, "eoesFrom": "2034-04-25", "isMaintained": true, "latest": {"name": "24.04.3", "date": "2025-08-07", "link": "https://wiki.ubuntu.com/NobleNumbat/ReleaseNotes/"}, "custom": null},
+      {"name": "22.04", "codename": "Jammy Jellyfish", "label": "22.04 'Jammy Jellyfish' (LTS)", "releaseDate": "2022-04-21", "isLts": true, "ltsFrom": null, "isEoas": true, "eoasFrom": "2024-09-30", "isEol": false, "eolFrom": "2027-06-01", "isEoes": false, "eoesFrom": "2032-04-21", "isMaintained": true, "latest": {"name": "22.04.5", "date": "2024-09-12", "link": "https://wiki.ubuntu.com/JammyJellyfish/ReleaseNotes/"}, "custom": null},
+      {"name": "20.04", "codename": "Focal Fossa", "label": "20.04 'Focal Fossa' (LTS)", "releaseDate": "2020-04-23", "isLts": true, "ltsFrom": null, "isEoas": true, "eoasFrom": "2022-04-01", "isEol": true, "eolFrom": "2025-05-29", "isEoes": false, "eoesFrom": "2030-04-23", "isMaintained": true, "latest": {"name": "20.04.6", "date": "2023-03-23", "link": "https://wiki.ubuntu.com/FocalFossa/ReleaseNotes/"}, "custom": null},
+      {"name": "16.04", "codename": "Xenial Xerus", "label": "16.04 'Xenial Xerus' (LTS)", "releaseDate": "2016-04-21", "isLts": true, "ltsFrom": null, "isEoas": true, "eoasFrom": "2018-10-01", "isEol": true, "eolFrom": "2021-04-30", "isEoes": true, "eoesFrom": "2026-04-23", "isMaintained": false, "latest": {"name": "16.04.7", "date": "2020-08-13", "link": null}, "custom": null}
+    ]
+  }
+}

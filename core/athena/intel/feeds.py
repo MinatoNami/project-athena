@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 import structlog
 
-from athena.intel import csaf
+from athena.intel import csaf, eol
 
 log = structlog.get_logger(__name__)
 
@@ -280,3 +280,22 @@ def fetch_csaf_optional(client: httpx.Client, url: str) -> bytes | None:
         return _csaf_get(client, url).content
     except FeedError:
         return None
+
+
+def fetch_eol_product(client: httpx.Client, product: str) -> dict[str, Any]:
+    if not eol.PRODUCT_NAME.match(product):
+        raise FeedError(f"endoflife.date: refusing product name {product!r}")
+    url = eol.API_URL.format(product=product)
+    try:
+        response = client.get(url)
+    except httpx.HTTPError as exc:
+        raise FeedError(f"endoflife.date {product}: {exc}") from exc
+    if response.status_code != 200:
+        raise FeedError(f"endoflife.date {product}: HTTP {response.status_code}")
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise FeedError(f"endoflife.date {product}: not JSON") from exc
+    if not isinstance(body, dict):
+        raise FeedError(f"endoflife.date {product}: not a JSON object")
+    return body

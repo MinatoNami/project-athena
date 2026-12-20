@@ -11,7 +11,7 @@ from athena.correlation import correlate_advisory, correlate_asset
 from athena.correlation.engine import stale_findings
 from athena.db.base import session_scope
 from athena.db.models import Asset, IntelSource, Vulnerability
-from athena.intel import csaf, csaf_integrity, csaf_ledger, feeds
+from athena.intel import csaf, csaf_integrity, csaf_ledger, eol, feeds
 from athena.intel.ingest import (
     apply_epss,
     apply_kev,
@@ -239,6 +239,65 @@ def poll_epss(payload: dict[str, Any]) -> dict[str, Any]:
         )
     log.info("intel.epss", scored=len(scores), matched=updated, model=model)
     return {"status": "ok", "scored": len(scores), "matched": updated, "model": model}
+
+
+@handler("intel.poll.eol")
+def poll_eol(payload: dict[str, Any]) -> dict[str, Any]:
+    with session_scope() as session:
+        wanted = sorted(
+            {
+                product
+                for asset in eol.targets(session)
+                if (product := eol.product_for(eol.os_of(asset)[0])) is not None
+            }
+        )
+
+    products: dict[str, dict[str, eol.Cycle] | None] = {}
+    errors: list[str] = []
+    with feeds.http_client(timeout=30.0) as client:
+        for product in wanted:
+            try:
+                products[product] = eol.parse_product(feeds.fetch_eol_product(client, product))
+            except (feeds.FeedError, eol.EolError) as exc:
+                products[product] = None
+                errors.append(f"{product}: {exc}")
+
+    today = datetime.now(UTC).date()
+    states: dict[str, int] = {}
+    changes = {"created": 0, "regressed": 0, "resolved": 0}
+    with session_scope() as session:
+        for asset in eol.targets(session):
+            distro, release = eol.os_of(asset)
+            evaluation = eol.evaluate(distro, release, products, today)
+            states[evaluation.state] = states.get(evaluation.state, 0) + 1
+            for change, count in eol.apply(session, asset, evaluation, today).items():
+                changes[change] += count
+        succeeded = not wanted or len(errors) < len(wanted)
+        record_source_result(
+            session, name=eol.SOURCE, succeeded=succeeded,
+            advisories=sum(1 for cycles in products.values() if cycles),
+            error="; ".join(errors[:3]) if errors else None,
+        )
+        if succeeded and errors:
+            source = session.get(IntelSource, eol.SOURCE)
+            source.last_error = (
+                f"{len(errors)} of {len(wanted)} products failed: {errors[0]}"
+            )[:2000]
+        if any(changes.values()):
+            record(
+                session,
+                actor="system:worker",
+                action="EOL_EVALUATED",
+                subject=f"intel_source:{eol.SOURCE}",
+                detail={"states": states, **changes, "failed_products": len(errors)},
+            )
+            publish(session, topic="findings", subject_id=eol.SOURCE)
+
+    log.info("intel.eol", products=len(wanted), failed=len(errors), states=states, **changes)
+    return {
+        "status": "ok" if succeeded else "failed", "products": len(wanted),
+        "failed": len(errors), "states": states, **changes,
+    }
 
 
 VULNRICHMENT_RECHECK_DAYS = 7

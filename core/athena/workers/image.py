@@ -57,10 +57,14 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
         )
         return {"status": "failed", "reason": reason}
 
-    components, warnings, notes = syft.parse(result.json())
+    document = result.json()
+    components, warnings, notes = syft.parse(document)
+    image_os = syft.image_os(document)
 
     with session_scope() as session:
         asset = session.get(Asset, asset_id)
+        if image_os != asset.attributes.get("image_os"):
+            asset.attributes = {**asset.attributes, "image_os": image_os}
         run = start_scan(
             session, asset=asset, kind="image", tool="syft", tool_version=tool_version
         )
