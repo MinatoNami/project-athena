@@ -1,5 +1,5 @@
 policy = "evidence_request"
-version = "2026.12.0"
+version = "2026.12.1"
 
 [variables]
 query_id = "dyn"
@@ -19,11 +19,13 @@ name = "evidence_well_formed"
 expression = '''
 type(query_id) == string && type(asset_id) == string
 && size(query_id) > 0 && size(query_id) <= max_identifier_chars
+&& query_id.matches('^[a-z][a-z0-9_]*$')
 && size(asset_id) > 0 && size(asset_id) <= max_identifier_chars
 '''
 reason = '''
-"an evidence request names one query_id and one asset_id, each a non-empty string of at most "
-  + string(max_identifier_chars) + " characters"
+"an evidence request names one query_id, a lower-case identifier from the allowlist, and "
+  + "one asset_id, each a non-empty string of at most " + string(max_identifier_chars)
+  + " characters"
 '''
 
 [[rule]]

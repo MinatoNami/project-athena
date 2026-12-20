@@ -43,6 +43,8 @@ class Case:
     fixed_version: str | None
     expected: Expectation
     reachability: dict[str, Any] = field(default_factory=dict)
+    node_enrolled: bool = False
+    evidence_requests: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def expects_applicable(self) -> bool:
@@ -59,6 +61,16 @@ def _expectation(raw: dict[str, Any]) -> Expectation:
         if raw.get(key) is not None and raw[key] not in BANDS:
             raise ValueError(f"{key}={raw[key]!r} is not one of {BANDS}")
     return Expectation(**raw)
+
+
+def _evidence_requests(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    requests = raw.get("evidence_requests", [])
+    for request in requests:
+        if set(request) - {"query_id", "asset", "expect"} or "expect" not in request:
+            raise ValueError(f"{raw['id']}: malformed evidence request {request}")
+        if request.get("asset", "self") not in ("self", "other"):
+            raise ValueError(f"{raw['id']}: evidence request asset is self or other")
+    return requests
 
 
 def _all_raw() -> list[dict[str, Any]]:
@@ -90,6 +102,8 @@ def load(only: str | None = None) -> list[Case]:
                 fixed_version=raw.get("fixed_version"),
                 expected=_expectation(raw["expected"]),
                 reachability=raw.get("reachability", {}),
+                node_enrolled=bool(raw.get("node_enrolled", False)),
+                evidence_requests=_evidence_requests(raw),
             )
         )
     if only and not cases:

@@ -66,7 +66,12 @@ def _is_malware(session: Any, finding: Finding) -> bool:
 @handler("investigate.finding")
 def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
     finding_id = payload["finding_id"]
-    context = _load(finding_id)
+    evidence_request_id = payload.get("evidence_request_id")
+    context = (
+        _load(finding_id, evidence_request_id=evidence_request_id)
+        if evidence_request_id
+        else _load(finding_id)
+    )
     if context is None:
         return {"status": "skipped"}
 
@@ -93,10 +98,13 @@ def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
             established=context["established"],
             advisory_describes_flaw=context["advisory_describes_flaw"],
             finding_id=str(finding_id),
+            evidence_ids=context["evidence_ids"],
+            max_evidence_requests=context["max_evidence_requests"],
+            evidence_results=context["evidence_results"],
         )
 
     if not result.succeeded:
-        _reset(finding_id)
+        _reset(finding_id, to=context["return_state"])
         log.warning("investigation.inconclusive", finding=finding_id,
                     reason=result.stopped_because)
         return {"status": "inconclusive", "reason": result.stopped_because}
@@ -112,19 +120,56 @@ def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
     return {"status": "discarded" if outcome.get("discarded") else "investigated", **outcome}
 
 
-def _load(finding_id: str) -> dict[str, Any] | None:
+EVIDENCE_REINVESTIGATION_STATES = ("discovered", "investigating", "confirmed", "false_positive")
+
+
+def _evidence_is_new(session, finding: Finding, evidence_request_id: Any) -> bool:
+    from athena.db.models import EvidenceRequestRecord
+
+    if evidence_request_id is None:
+        return False
+    try:
+        request = session.get(EvidenceRequestRecord, uuid.UUID(str(evidence_request_id)))
+    except ValueError:
+        return False
+    if request is None or request.finding_id != finding.id or request.status != "completed":
+        return False
+    if finding.investigation_id is None:
+        return True
+    answered = session.get(InvestigationRecord, finding.investigation_id)
+    return answered is None or answered.created_at < request.completed_at
+
+
+def evidence_grant(session, *, asset_id: Any, finding_id: Any) -> tuple[frozenset[str], int]:
+    from athena.investigation.evidence import evidence_scope
+
+    return evidence_scope(session, asset_id=asset_id, finding_id=finding_id)
+
+
+def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any] | None:
     with session_scope() as session:
         finding = session.get(Finding, finding_id)
         if finding is None or finding.kind != VULNERABILITY:
             return None
-        if finding.state not in ("discovered", "investigating"):
+        fresh_evidence = _evidence_is_new(session, finding, evidence_request_id)
+        allowed_states = (
+            EVIDENCE_REINVESTIGATION_STATES if fresh_evidence else ("discovered", "investigating")
+        )
+        if finding.state not in allowed_states:
             return None
+        return_state = finding.state if finding.state in ("confirmed", "false_positive") else (
+            "discovered"
+        )
 
         vuln_for_guard = session.get(Vulnerability, finding.vulnerability_id)
         if vuln_for_guard is not None and not match_is_current(finding, vuln_for_guard):
             return None
 
-        if finding.investigation_id is not None and vuln_for_guard is not None:
+        if (
+            not fresh_evidence
+            and finding.investigation_id is not None
+            and vuln_for_guard is not None
+        ):
             answered = session.get(InvestigationRecord, finding.investigation_id)
             if answered is None or answered.advisory_revision >= vuln_for_guard.revision:
                 return None
@@ -150,7 +195,22 @@ def _load(finding_id: str) -> dict[str, Any] | None:
         established["indicator_match"] = system["indicator_match"]
         established["exploitation_events"] = system["exploitation_events"]
 
+        from athena.investigation.evidence import evidence_results_for
+
+        evidence_ids, max_evidence_requests = evidence_grant(
+            session, asset_id=asset.id, finding_id=finding.id
+        )
+        evidence_results = evidence_results_for(session, finding.id)
+        evidence_fingerprint = (
+            {"evidence": sorted(r["content_hash"] for r in evidence_results)}
+            if evidence_results else {}
+        )
+
         return {
+            "return_state": return_state,
+            "evidence_ids": sorted(evidence_ids),
+            "max_evidence_requests": max_evidence_requests,
+            "evidence_results": evidence_results,
             "asset_id": str(asset.id),
             "component_id": str(component.id),
             "vulnerability_id": vulnerability.id,
@@ -201,16 +261,17 @@ def _load(finding_id: str) -> dict[str, Any] | None:
                         or vulnerability.cwe
                         or vulnerability.details
                     ),
+                    **evidence_fingerprint,
                 }
             ),
         }
 
 
-def _reset(finding_id: str) -> None:
+def _reset(finding_id: str, *, to: str = "discovered") -> None:
     with session_scope() as session:
         finding = session.get(Finding, finding_id)
         if finding is not None and finding.state == "investigating":
-            finding.state = "discovered"
+            finding.state = to
             finding.state_changed_at = datetime.now(UTC)
 
 

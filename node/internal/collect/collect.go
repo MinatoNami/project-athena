@@ -25,26 +25,58 @@ var Registry = map[string]func(args map[string]any) (any, error){
 	"list_agent_configs":   func(args map[string]any) (any, error) { return AgentConfigs(args) },
 	"list_binaries":        func(args map[string]any) (any, error) { return Binaries(args) },
 	"list_auth_events":     func(args map[string]any) (any, error) { return AuthEvents(args) },
+	"run_evidence_query":   func(args map[string]any) (any, error) { return EvidenceQuery(args) },
 }
 
+const maxCommandOutputBytes = 256 << 20
+
 func run(name string, args ...string) (string, error) {
+	out, truncated, err := runLimited(commandTimeout, maxCommandOutputBytes, name, args...)
+	if err == nil && truncated {
+		return "", fmt.Errorf("%s output exceeded %d bytes", name, maxCommandOutputBytes)
+	}
+	return out, err
+}
+
+type cappedBuffer struct {
+	buf       strings.Builder
+	limit     int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	room := c.limit - c.buf.Len()
+	if room <= 0 {
+		c.truncated = c.truncated || len(p) > 0
+		return len(p), nil
+	}
+	if len(p) > room {
+		c.buf.Write(p[:room])
+		c.truncated = true
+		return len(p), nil
+	}
+	c.buf.Write(p)
+	return len(p), nil
+}
+
+func runLimited(timeout time.Duration, limit int, name string, args ...string) (string, bool, error) {
 	cmd := exec.Command(name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 
 	done := make(chan error, 1)
-	var out strings.Builder
-	cmd.Stdout = &out
+	out := &cappedBuffer{limit: limit}
+	cmd.Stdout = out
 	if err := cmd.Start(); err != nil {
-		return "", err
+		return "", false, err
 	}
 	go func() { done <- cmd.Wait() }()
 
 	select {
 	case err := <-done:
-		return out.String(), err
-	case <-time.After(commandTimeout):
+		return out.buf.String(), out.truncated, err
+	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
-		return "", fmt.Errorf("%s timed out after %s", name, commandTimeout)
+		return "", false, fmt.Errorf("%s timed out after %s", name, timeout)
 	}
 }
 

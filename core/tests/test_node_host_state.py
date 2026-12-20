@@ -57,7 +57,7 @@ def test_every_go_collector_is_a_declared_capability_and_collected():
     source = (REPO / "node/internal/collect/collect.go").read_text()
     registry = set(re.findall(r'^\s+"(\w+)":\s+func', source, re.MULTILINE))
     assert registry == set(CAPABILITIES)
-    assert set(COLLECTION_ORDER) == set(CAPABILITIES)
+    assert set(COLLECTION_ORDER) == set(CAPABILITIES) - {"run_evidence_query"}
 
 
 def test_processes_are_stored_and_replaced_by_a_complete_run(session):

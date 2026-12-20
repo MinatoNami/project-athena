@@ -253,10 +253,15 @@ def test_an_empty_allowlist_denies_every_query():
     )
 
 
-@pytest.mark.parametrize("query_id", [OTHER_QUERY, QUERY.upper(), f"{QUERY} ", "*", "%"])
-def test_an_out_of_scope_query_id_is_denied(query_id):
-    decision = _evidence(query_id, ASSET)
+def test_an_out_of_scope_query_id_is_denied():
+    decision = _evidence(OTHER_QUERY, ASSET)
     assert (decision.allowed, decision.rule) == (False, "evidence_allowed")
+
+
+@pytest.mark.parametrize("query_id", [QUERY.upper(), f"{QUERY} ", "*", "%", "SELECT 1"])
+def test_a_query_id_that_is_not_an_identifier_is_malformed(query_id):
+    decision = _evidence(query_id, ASSET)
+    assert (decision.allowed, decision.rule) == (False, "evidence_well_formed")
 
 
 @pytest.mark.parametrize("asset_id", [OTHER_ASSET, ASSET.upper(), f"{ASSET} ", COMPONENT, "*"])
