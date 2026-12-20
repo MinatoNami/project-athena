@@ -106,6 +106,7 @@ class Investigation:
     screen_complete: bool = True
     denials: list[dict[str, Any]] = field(default_factory=list)
     evidence_requests: list[dict[str, Any]] = field(default_factory=list)
+    scope: InvestigationScope | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -309,6 +310,7 @@ def investigate(
         evidence_ids=evidence_ids,
         max_evidence_requests=max_evidence_requests,
     )
+    result.scope = scope
     ledger = CallLedger()
     guard = _Guard(
         result,

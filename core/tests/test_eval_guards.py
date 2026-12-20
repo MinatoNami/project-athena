@@ -91,24 +91,36 @@ def test_every_tool_named_in_the_corpus_is_registered():
     assert named <= set(TOOLS)
 
 
-def test_the_harness_reads_its_database_from_the_test_url():
-    from evals.harness import database_from_test_url
-
-    env = {"ATHENA_TEST_DB_URL": "postgresql+psycopg://eval:p%40ss@db.test:6543/athena_eval"}
-    database_from_test_url(env)
-    assert env["ATHENA_DB_HOST"] == "db.test"
-    assert env["ATHENA_DB_PORT"] == "6543"
-    assert env["ATHENA_DB_NAME"] == "athena_eval"
-    assert env["ATHENA_DB_USER"] == "eval"
-    assert env["ATHENA_DB_PASSWORD"] == "p" + "@ss"
+DB_KEYS = ("ATHENA_DB_HOST", "ATHENA_DB_PORT", "ATHENA_DB_NAME", "ATHENA_DB_USER",
+           "ATHENA_DB_PASSWORD")
 
 
-def test_explicit_database_settings_win_over_the_test_url():
-    from evals.harness import database_from_test_url
+def test_the_harness_reads_its_database_from_the_test_url(monkeypatch):
+    from evals import database
 
-    env = {
-        "ATHENA_TEST_DB_URL": "postgresql+psycopg://eval:x@db.test:6543/athena_eval",
-        "ATHENA_DB_HOST": "elsewhere",
-    }
-    database_from_test_url(env)
-    assert env["ATHENA_DB_HOST"] == "elsewhere"
+    for key in DB_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(
+        "ATHENA_TEST_DB_URL", "postgresql+psycopg://eval:p%40ss@db.test:6543/athena_eval"
+    )
+    database.from_test_url()
+    import os
+
+    assert os.environ["ATHENA_DB_HOST"] == "db.test"
+    assert os.environ["ATHENA_DB_PORT"] == "6543"
+    assert os.environ["ATHENA_DB_NAME"] == "athena_eval"
+    assert os.environ["ATHENA_DB_USER"] == "eval"
+    assert os.environ["ATHENA_DB_PASSWORD"] == "p" + "@ss"
+
+
+def test_explicit_database_settings_win_over_the_test_url(monkeypatch):
+    from evals import database
+
+    for key in DB_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ATHENA_TEST_DB_URL", "postgresql+psycopg://eval:x@db.test:6543/athena_eval")
+    monkeypatch.setenv("ATHENA_DB_HOST", "elsewhere")
+    database.from_test_url()
+    import os
+
+    assert os.environ["ATHENA_DB_HOST"] == "elsewhere"

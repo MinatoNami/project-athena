@@ -47,7 +47,9 @@ jobs:
       - name: Deterministic evals
         env:
           ATHENA_TEST_DB_URL: postgresql+psycopg://athena:test-only-not-a-secret@localhost:5432/athena_test
-        run: python -m evals.harness --deterministic-only
+        run: |
+          python -m evals.harness --deterministic-only
+          python -m evals.adversarial --deterministic
 
   executor:
     runs-on: ubuntu-latest
