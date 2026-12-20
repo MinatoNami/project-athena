@@ -150,11 +150,11 @@ def test_plan_refuses_a_forge_host_outside_the_grants_egress(github):
         action(github).plan(ActionRequest(TARGET, params))
 
 
-def test_plan_refuses_unconfigured_hosts_and_gitlab_targets(github):
+def test_plan_refuses_unconfigured_hosts_and_the_wrong_scope_for_gitlab(github):
     with pytest.raises(ValueError, match="not a configured forge"):
         action(github).plan(ActionRequest("example.org/acme/app", parameters(github)))
     gitlab = OpenPullRequest(forge_hosts="gitlab.com=gitlab")
-    with pytest.raises(ValueError, match="GitHub forges only"):
+    with pytest.raises(ValueError, match="gitlab.com is not in the grant's egress list"):
         gitlab.plan(ActionRequest("gitlab.com/acme/app", parameters(github)))
 
 

@@ -566,3 +566,33 @@ def test_core_and_executor_compute_the_same_pull_request_digest():
     assert core_digest == dry_run_digest(
         repository=target, branch="athena/pypi/lib-1.0.1", diff_sha256=diff_digest(diff)
     )
+
+def test_core_and_executor_agree_on_a_gitlab_pull_request_digest():
+    from athena_executor.actions.base import ActionRequest
+    from athena_executor.actions.forge import OpenPullRequest
+    from athena_executor.runner import plan_digest
+
+    from athena.approvals.plans import dry_run
+    from athena.config import Settings
+    from athena.remediation.forge import grant_scope
+
+    target = "gitlab.com/group/sub/app"
+    scope = grant_scope(target, Settings())
+    diff = (
+        "diff --git a/go.mod b/go.mod\n"
+        "index 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222"
+        " 100644\n"
+        "--- a/go.mod\n"
+        "+++ b/go.mod\n"
+        "@@ -1 +1 @@\n"
+        "-require x v1.0.0\n"
+        "+require x v1.0.1\n"
+    )
+    parameters = _pull_request_parameters(
+        diff=diff, egress=list(scope.egress), credentials=list(scope.credentials)
+    )
+    core_plan, core_digest = dry_run("forge.open_pull_request", target, parameters)
+    executor = OpenPullRequest(forge_hosts="gitlab.com=gitlab")
+    executor_plan = executor.plan(ActionRequest(target, parameters))
+    assert executor_plan == core_plan
+    assert plan_digest(executor_plan) == core_digest

@@ -83,17 +83,20 @@ def parse_forge_hosts(spec: str) -> dict[str, str]:
 
 def locate(target: str, hosts: Mapping[str, str]) -> ForgeLocation:
     parts = target.split("/")
-    if len(parts) != 3:
+    if len(parts) < 3:
         raise ValueError("the target is not host/owner/repository")
-    host, owner, repo = parts[0].lower(), parts[1], parts[2]
-    if not _HOST.match(host) or not _NAME.match(owner) or not _NAME.match(repo):
+    host, segments = parts[0].lower(), parts[1:]
+    if not _HOST.match(host) or not all(_NAME.match(s) for s in segments):
         raise ValueError("the target is not host/owner/repository")
-    if owner in (".", "..") or repo in (".", ".."):
+    if any(s in (".", "..") for s in segments):
         raise ValueError("the target is not host/owner/repository")
     kind = hosts.get(host)
     if kind is None:
         raise ValueError(f"{host} is not a configured forge")
+    owner, repo = "/".join(segments[:-1]), segments[-1]
     if kind == GITHUB:
+        if len(segments) != 2:
+            raise ValueError("a GitHub target is host/owner/repository")
         if host == PUBLIC_GITHUB:
             return ForgeLocation(kind, host, "api.github.com", "", owner, repo)
         return ForgeLocation(kind, host, host, "/api/v3", owner, repo)
@@ -337,6 +340,174 @@ class GitHub:
 
 
 @dataclass(frozen=True)
+class GitLabPrepared:
+    base: str
+    message: str
+    actions: list[dict[str, Any]]
+    expected: dict[str, str | None]
+
+
+class GitLab:
+    def __init__(self, http: ProxiedHttps, location: ForgeLocation, token: str) -> None:
+        self._http = http
+        self._location = location
+        self._token = token
+        project = f"{location.owner}/{location.repo}"
+        self._project = f"/projects/{quote(project, safe='')}"
+
+    def call(
+        self,
+        method: str,
+        path: str,
+        payload: Any = None,
+        *,
+        accept: tuple[int, ...] = (200,),
+        query: Mapping[str, str] | None = None,
+    ) -> tuple[int, Any]:
+        location = self._location
+        url = f"https://{location.api_host}{location.api_prefix}{self._project}{path}"
+        if query:
+            url += "?" + urlencode(query)
+        headers = {
+            "PRIVATE-TOKEN": self._token,
+            "Accept": "application/json",
+            "User-Agent": "athena-executor",
+        }
+        body = None
+        if payload is not None:
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        response = self._http.request(method, url, body=body, headers=headers)
+        if response.status not in accept:
+            raise ForgeError(f"{method} {path.split('?')[0][:80]} answered {response.status}")
+        if not response.data:
+            return response.status, None
+        try:
+            return response.status, json.loads(response.data)
+        except ValueError:
+            raise ForgeError(f"{method} {path[:80]} answered with malformed JSON") from None
+
+    def default_branch(self) -> str:
+        _, project = self.call("GET", "")
+        branch = project.get("default_branch") if isinstance(project, dict) else None
+        return _branch(branch, "the default branch")
+
+    def commit(self, sha: str) -> dict[str, Any] | None:
+        status, commit = self.call("GET", f"/repository/commits/{sha}", accept=(200, 404))
+        if status != 200 or not isinstance(commit, dict) or commit.get("id") != sha:
+            return None
+        return commit
+
+    def file(self, path: str, ref: str, *, content: bool = True) -> tuple[str, bytes] | None:
+        status, meta = self.call(
+            "GET",
+            f"/repository/files/{quote(path, safe='')}",
+            accept=(200, 404),
+            query={"ref": ref},
+        )
+        if status == 404:
+            return None
+        if not isinstance(meta, dict) or meta.get("file_path") != path:
+            raise ForgeError(f"{path} came back malformed")
+        blob = str(meta.get("blob_id") or "")
+        if not content:
+            return blob, b""
+        if meta.get("encoding") != "base64":
+            raise ForgeError(f"{path} came back without base64 content")
+        try:
+            data = base64.b64decode(str(meta.get("content") or ""), validate=True)
+        except (ValueError, binascii.Error):
+            raise ForgeError(f"{path} came back with malformed content") from None
+        return blob, data
+
+    def changed_paths(self, base: str, head: str) -> set[str]:
+        _, compared = self.call(
+            "GET",
+            "/repository/compare",
+            query={"from": base, "to": head, "straight": "true"},
+        )
+        if not isinstance(compared, dict) or not isinstance(compared.get("diffs"), list):
+            raise ForgeError("the comparison is malformed")
+        paths: set[str] = set()
+        for item in compared["diffs"]:
+            if not isinstance(item, dict):
+                raise ForgeError("the comparison is malformed")
+            paths.add(str(item.get("old_path")))
+            paths.add(str(item.get("new_path")))
+        return paths
+
+    def branch_head(self, branch: str) -> str | None:
+        status, found = self.call(
+            "GET", f"/repository/branches/{quote(branch, safe='')}", accept=(200, 404)
+        )
+        if status == 404 or not isinstance(found, dict) or found.get("name") != branch:
+            return None
+        return str((found.get("commit") or {}).get("id") or "") or None
+
+    def create_commit(
+        self, branch: str, start: str, message: str, actions: list[dict[str, Any]]
+    ) -> str | None:
+        status, commit = self.call(
+            "POST",
+            "/repository/commits",
+            {
+                "branch": branch,
+                "start_sha": start,
+                "commit_message": message,
+                "actions": actions,
+            },
+            accept=(201, 400),
+        )
+        if status == 400:
+            return None
+        sha = str(commit.get("id") or "") if isinstance(commit, dict) else ""
+        if not sha:
+            raise ForgeError("the forge did not return a commit")
+        return sha
+
+    def delete_branch(self, branch: str) -> None:
+        self.call("DELETE", f"/repository/branches/{quote(branch, safe='')}", accept=(204, 404))
+
+    def open_merge_requests(self, branch: str) -> list[dict[str, Any]]:
+        _, found = self.call(
+            "GET",
+            "/merge_requests",
+            query={"state": "opened", "source_branch": branch, "per_page": "100"},
+        )
+        if not isinstance(found, list):
+            raise ForgeError("the merge request list is malformed")
+        return [
+            m
+            for m in found
+            if isinstance(m, dict)
+            and m.get("source_branch") == branch
+            and m.get("source_project_id") == m.get("target_project_id")
+        ]
+
+    def create_merge_request(
+        self, *, title: str, branch: str, base: str, body: str
+    ) -> dict[str, Any]:
+        _, merge = self.call(
+            "POST",
+            "/merge_requests",
+            {
+                "source_branch": branch,
+                "target_branch": base,
+                "title": title,
+                "description": body,
+                "remove_source_branch": False,
+            },
+            accept=(201,),
+        )
+        if not isinstance(merge, dict):
+            raise ForgeError("the new merge request is malformed")
+        return merge
+
+    def close_merge_request(self, iid: int) -> None:
+        self.call("PUT", f"/merge_requests/{int(iid)}", {"state_event": "close"})
+
+
+@dataclass(frozen=True)
 class Prepared:
     base: str
     tree: str
@@ -364,8 +535,6 @@ class OpenPullRequest(Action):
     def _checked(self, request: ActionRequest) -> tuple[dict[str, Any], ForgeLocation]:
         parameters = check_parameters(request.parameters)
         location = locate(request.target, self._hosts)
-        if location.kind != GITHUB:
-            raise ValueError("the executor opens pull requests on GitHub forges only")
         if location.api_host not in parameters["egress"]:
             raise ValueError(f"{location.api_host} is not in the grant's egress list")
         if parameters["credentials"] != [credential_name(location.host)]:
@@ -381,7 +550,7 @@ class OpenPullRequest(Action):
             diff_sha256=parameters["diff_sha256"],
         )
 
-    def _client(self, request: ActionRequest) -> tuple[GitHub, dict[str, Any]]:
+    def _client(self, request: ActionRequest) -> tuple[Any, dict[str, Any]]:
         parameters, location = self._checked(request)
         context = request.context
         if context is None or not context.active:
@@ -397,6 +566,8 @@ class OpenPullRequest(Action):
             raise ForgeError("the forge credential is not text") from None
         if not token or any(ch in token for ch in "\r\n\0 \t"):
             raise ForgeError("the forge credential is malformed")
+        if location.kind == GITLAB:
+            return GitLab(http, location, token), parameters
         return GitHub(http, location, token), parameters
 
     def _prepare(self, forge: GitHub, parameters: dict[str, Any], plan: Any) -> Prepared:
@@ -450,6 +621,8 @@ class OpenPullRequest(Action):
 
     def apply(self, request: ActionRequest, plan: Any) -> dict[str, Any]:
         forge, parameters = self._client(request)
+        if isinstance(forge, GitLab):
+            return self._gitlab_apply(forge, parameters, plan)
         branch, base_commit = parameters["branch"], parameters["base_commit"]
         prepared = self._prepare(forge, parameters, plan)
 
@@ -491,6 +664,8 @@ class OpenPullRequest(Action):
 
     def verify(self, request: ActionRequest, plan: Any, applied: Any) -> bool:
         forge, parameters = self._client(request)
+        if isinstance(forge, GitLab):
+            return self._gitlab_verify(forge, parameters, plan, applied)
         branch, base_commit = parameters["branch"], parameters["base_commit"]
         prepared = self._prepare(forge, parameters, plan)
         if isinstance(applied, dict) and applied.get("tree") != prepared.tree:
@@ -507,6 +682,9 @@ class OpenPullRequest(Action):
 
     def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None:
         forge, parameters = self._client(request)
+        if isinstance(forge, GitLab):
+            self._gitlab_rollback(forge, parameters, plan)
+            return
         branch, base_commit = parameters["branch"], parameters["base_commit"]
         prepared = self._prepare(forge, parameters, plan)
         head = forge.ref(branch)
@@ -516,3 +694,123 @@ class OpenPullRequest(Action):
             if (pull.get("head") or {}).get("sha") == head and isinstance(pull.get("number"), int):
                 forge.close_pull(pull["number"])
         forge.delete_ref(branch)
+
+    @staticmethod
+    def _gitlab_prepare(forge: GitLab, parameters: dict[str, Any], plan: Any) -> GitLabPrepared:
+        base_commit = parameters["base_commit"]
+        if forge.commit(base_commit) is None:
+            raise ForgeError("the base commit does not exist on the forge")
+        actions: list[dict[str, Any]] = []
+        expected: dict[str, str | None] = {}
+        for patch in parse_diff(parameters["diff"]):
+            current = forge.file(patch.path, base_commit)
+            if patch.created:
+                if current is not None:
+                    raise ForgeError(f"{patch.path} already exists at the base commit")
+                original = b""
+            else:
+                if current is None or current[0] != patch.old_sha:
+                    raise ForgeError(f"{patch.path} at the base commit is not the diffed file")
+                original = current[1]
+                if git_blob_sha(original) != patch.old_sha:
+                    raise ForgeError(f"{patch.path} came back with the wrong content")
+            updated = apply_patch(original, patch)
+            if patch.deleted:
+                actions.append({"action": "delete", "file_path": patch.path})
+                expected[patch.path] = None
+                continue
+            actions.append(
+                {
+                    "action": "create" if patch.created else "update",
+                    "file_path": patch.path,
+                    "encoding": "base64",
+                    "content": base64.b64encode(updated).decode("ascii"),
+                    "execute_filemode": patch.new_mode == "100755",
+                }
+            )
+            expected[patch.path] = patch.new_sha
+        base = parameters["base"] or forge.default_branch()
+        message = f"{parameters['title']}\n\n{MARKER}: {sha256_hex(plan)}\n"
+        return GitLabPrepared(base=base, message=message, actions=actions, expected=expected)
+
+    @staticmethod
+    def _gitlab_owned(
+        forge: GitLab, sha: str | None, prepared: GitLabPrepared, base_commit: str
+    ) -> bool:
+        if not sha:
+            return False
+        commit = forge.commit(sha)
+        if commit is None:
+            return False
+        if [str(p) for p in commit.get("parent_ids") or []] != [base_commit]:
+            return False
+        if str(commit.get("message") or "").rstrip("\n") != prepared.message.rstrip("\n"):
+            return False
+        if forge.changed_paths(base_commit, sha) != set(prepared.expected):
+            return False
+        for path, blob in prepared.expected.items():
+            current = forge.file(path, sha, content=False)
+            if (current[0] if current else None) != blob:
+                return False
+        return True
+
+    def _gitlab_apply(self, forge: GitLab, parameters: dict[str, Any], plan: Any) -> dict[str, Any]:
+        branch, base_commit = parameters["branch"], parameters["base_commit"]
+        prepared = self._gitlab_prepare(forge, parameters, plan)
+        head = forge.branch_head(branch)
+        if head is not None and not self._gitlab_owned(forge, head, prepared, base_commit):
+            raise BranchTaken(f"{branch} already exists with other content")
+        if head is None:
+            head = forge.create_commit(branch, base_commit, prepared.message, prepared.actions)
+            if head is None:
+                existing = forge.branch_head(branch)
+                if not self._gitlab_owned(forge, existing, prepared, base_commit):
+                    raise BranchTaken(f"{branch} was created with other content")
+                head = existing
+        requests = forge.open_merge_requests(branch)
+        ours = [r for r in requests if r.get("sha") == head]
+        if requests and not ours:
+            raise BranchTaken(f"an open merge request from {branch} has another head")
+        merge = (
+            ours[0]
+            if ours
+            else forge.create_merge_request(
+                title=parameters["title"],
+                branch=branch,
+                base=prepared.base,
+                body=parameters["body"],
+            )
+        )
+        return {
+            "branch": branch,
+            "commit": head,
+            "base": prepared.base,
+            "number": merge.get("iid"),
+            "url": merge.get("web_url"),
+        }
+
+    def _gitlab_verify(
+        self, forge: GitLab, parameters: dict[str, Any], plan: Any, applied: Any
+    ) -> bool:
+        branch, base_commit = parameters["branch"], parameters["base_commit"]
+        prepared = self._gitlab_prepare(forge, parameters, plan)
+        head = forge.branch_head(branch)
+        if isinstance(applied, dict) and applied.get("commit") != head:
+            return False
+        if not self._gitlab_owned(forge, head, prepared, base_commit):
+            return False
+        return any(
+            r.get("sha") == head and r.get("target_branch") == prepared.base
+            for r in forge.open_merge_requests(branch)
+        )
+
+    def _gitlab_rollback(self, forge: GitLab, parameters: dict[str, Any], plan: Any) -> None:
+        branch, base_commit = parameters["branch"], parameters["base_commit"]
+        prepared = self._gitlab_prepare(forge, parameters, plan)
+        head = forge.branch_head(branch)
+        if head is None or not self._gitlab_owned(forge, head, prepared, base_commit):
+            return
+        for merge in forge.open_merge_requests(branch):
+            if merge.get("sha") == head and isinstance(merge.get("iid"), int):
+                forge.close_merge_request(merge["iid"])
+        forge.delete_branch(branch)

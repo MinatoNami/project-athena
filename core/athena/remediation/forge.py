@@ -88,8 +88,6 @@ class GrantScope:
 def grant_scope(repository: str, settings: Settings | None = None) -> GrantScope:
     settings = settings or get_settings()
     location = locate(repository, parse_forge_hosts(settings.forge_hosts))
-    if location.kind != GITHUB:
-        raise ValueError("the executor opens pull requests on GitHub forges only")
     return GrantScope(egress=(location.api_host,), credentials=(credential_name(location.host),))
 
 
