@@ -13,8 +13,16 @@ from athena.approvals.plans import WORKSPACE_ACTIONS
 from athena.approvals.records import as_dict as record_dict
 from athena.approvals.records import create_change_record
 from athena.db.models import Finding, PatchWorkspace
+from athena.remediation.forge import grant_scope
+from athena.remediation.upgrade import Upgrade
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
-from athena.remediation.workspace import PROPOSED, diff_digest, dry_run_digest
+from athena.remediation.workspace import (
+    PROPOSED,
+    diff_digest,
+    dry_run_digest,
+    pull_request_body,
+    pull_request_title,
+)
 
 ROLLOUT_STAGES = ("single", "canary", "fleet")
 
@@ -255,11 +263,33 @@ def propose_from_workspace(
         raise ProposalConflict("the finding no longer exists")
     if finding.advisory_revision != workspace.advisory_revision:
         raise ProposalConflict(STALE_REVISION)
+    if not workspace.base_commit:
+        raise ProposalConflict("the patch workspace recorded no base commit")
+    try:
+        scope = grant_scope(workspace.repository)
+    except ValueError as exc:
+        raise ProposalConflict(f"no forge can open this pull request: {exc}") from None
+    upgrade = Upgrade(
+        ecosystem=workspace.ecosystem,
+        package=workspace.package,
+        from_version=workspace.from_version,
+        to_version=workspace.to_version,
+    )
     created = create_change_record(
         session,
         action=OPEN_PULL_REQUEST,
         target=workspace.repository,
-        parameters={"branch": workspace.branch, "diff_sha256": workspace.diff_sha256},
+        parameters={
+            "branch": workspace.branch,
+            "base": workspace.base_branch,
+            "base_commit": workspace.base_commit,
+            "diff": workspace.diff,
+            "diff_sha256": workspace.diff_sha256,
+            "title": pull_request_title(upgrade),
+            "body": pull_request_body(upgrade, workspace.finding_id),
+            "egress": list(scope.egress),
+            "credentials": list(scope.credentials),
+        },
         requester_id=requester_id,
         finding_id=finding.id,
         advisory_revision=workspace.advisory_revision,
