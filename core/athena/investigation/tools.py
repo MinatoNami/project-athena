@@ -234,13 +234,15 @@ TOOL_DESCRIPTIONS = {
         "'no mapping' when the weakness is not mapped."
     ),
     "lookup_indicator": (
-        "Indicators of compromise for this advisory seen on the asset (asset_id, "
-        "vulnerability_id). Source 'none' means nothing was checked, not that nothing "
-        "was found."
+        "Indicator sightings on the asset from the intel store, and live indicators "
+        "labelled with this advisory (asset_id, vulnerability_id). Source 'none' means "
+        "nothing was checked, and an incomplete answer means nothing was ruled out."
     ),
     "query_events": (
-        f"Up to {MAX_ROWS} runtime events on the asset (asset_id, optional "
-        "vulnerability_id). Source 'none' means there is no telemetry, which is not clean."
+        f"Up to {MAX_ROWS} screened runtime events a detection rule flagged on the asset "
+        "in the last day, with a few recent events for context and the telemetry "
+        "coverage (asset_id, optional vulnerability_id). Source 'none' or a gap in "
+        "coverage means the telemetry is incomplete, which is not clean."
     ),
 }
 
