@@ -24,6 +24,7 @@ adversarial = ["pyrit==1.2.1"]
 
 [project.scripts]
 athena = "athena.cli:main"
+athena-signer = "athena_signer.cli:main"
 
 [build-system]
 requires = ["setuptools>=75"]

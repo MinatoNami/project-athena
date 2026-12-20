@@ -379,3 +379,56 @@ def test_mandate_key_detector_catches_the_usual_routes(source: str) -> None:
 )
 def test_mandate_key_detector_allows_public_keys_and_unrelated_private_keys(source: str) -> None:
     assert not _mandate_key_offences(source)
+
+
+SIGNER_PACKAGE = REPO / "core" / "athena_signer"
+PRIVATE_KEY_MARKERS = ("grant_private_key", "mandate_private_key")
+KEY_SCANNED_ROOTS = (CORE_PACKAGE, EXECUTOR_PACKAGE, REPO / "core" / "evals", SIGNER_PACKAGE)
+
+
+def test_only_the_signer_references_the_private_key_paths() -> None:
+    offenders = []
+    for root in KEY_SCANNED_ROOTS:
+        for py in _python_files(root):
+            if SIGNER_PACKAGE in py.parents:
+                continue
+            source = py.read_text(encoding="utf-8")
+            offenders.extend(
+                f"{py.relative_to(REPO)}: {marker}"
+                for marker in PRIVATE_KEY_MARKERS
+                if marker in source
+            )
+    assert offenders == []
+    signer_files = _python_files(SIGNER_PACKAGE)
+    signer_sources = "".join(py.read_text(encoding="utf-8") for py in signer_files)
+    assert all(marker in signer_sources for marker in PRIVATE_KEY_MARKERS)
+
+
+def test_core_never_imports_the_signer() -> None:
+    reached = {
+        module
+        for py in _python_files(CORE_PACKAGE)
+        for module in _imports_of(py)
+        if module == "athena_signer" or module.startswith("athena_signer.")
+    }
+    assert reached == set()
+
+
+def test_only_the_signer_service_mounts_private_keys() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    holders = {
+        name: {
+            secret if isinstance(secret, str) else secret.get("source")
+            for secret in service.get("secrets", [])
+        }
+        & set(PRIVATE_KEY_MARKERS)
+        for name, service in compose["services"].items()
+    }
+    assert {name for name, keys in holders.items() if keys} == {"signer"}
+    assert holders["signer"] == set(PRIVATE_KEY_MARKERS)
+    signer = compose["services"]["signer"]
+    assert signer["networks"] == ["private"]
+    assert signer["environment"]["ATHENA_DB_USER"] == "athena_signer"
+    assert "ports" not in signer
+    assert "master_key" not in signer["secrets"]
