@@ -8,7 +8,15 @@ from typing import Any
 from sqlalchemy import String, cast, exists, func, select, text
 from sqlalchemy.orm import Session, aliased
 
-from athena.db.models import Asset, AssetComponent, AssetEdge, Component, Finding, ScanRun
+from athena.db.models import (
+    VULNERABILITY,
+    Asset,
+    AssetComponent,
+    AssetEdge,
+    Component,
+    Finding,
+    ScanRun,
+)
 from athena.inventory.identity import AssetKind
 from athena.inventory.purl import build_purl, normalise_name
 
@@ -191,6 +199,7 @@ def close_absent_findings(session: Session, run: ScanRun) -> int:
     )
     absent = session.execute(
         select(Finding).where(
+            Finding.kind == VULNERABILITY,
             Finding.asset_id == run.asset_id,
             Finding.state.in_(OPEN_STATES),
             ~still_installed,
@@ -303,6 +312,7 @@ def record_components(
                   JOIN scan_run observed_by ON observed_by.id = removed.scan_run_id
                   JOIN finding ON finding.asset_id = :asset
                               AND finding.component_id = removed.component_id
+                              AND finding.kind = 'vulnerability'
                  WHERE observed_by.kind = :kind AND observed_by.tool = :tool
                 """
             ),

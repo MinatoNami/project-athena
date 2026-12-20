@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from athena.api.deps import Principal, can_operate, can_read, db
 from athena.audit import record
 from athena.db.models import (
+    VULNERABILITY,
     Asset,
     AssetComponent,
     AssetEdge,
@@ -32,7 +33,11 @@ router = APIRouter(tags=["inventory"])
 
 COMPONENT_LIST_LIMIT = 1000
 
-_LISTED = (Vulnerability.withdrawn_at.is_(None), Finding.state != "unmatched")
+_LISTED = (
+    Finding.kind == VULNERABILITY,
+    Vulnerability.withdrawn_at.is_(None),
+    Finding.state != "unmatched",
+)
 
 TIERS = {"production", "staging", "development", "personal", "unknown"}
 EXPOSURES = {"internet", "internal", "isolated", "unknown"}

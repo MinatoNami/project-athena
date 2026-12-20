@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from athena.audit import record
-from athena.db.models import Asset, Evidence, Finding, Vulnerability
+from athena.db.models import VULNERABILITY, Asset, Evidence, Finding, Vulnerability
 from athena.notify import emit
 from athena.notify.service import URGENT
 from athena.queue import publish
@@ -106,6 +106,7 @@ def open_compromise_assessments(
         select(Finding.id)
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
         .where(
+            Finding.kind == VULNERABILITY,
             Vulnerability.malicious.is_(True),
             Finding.state.notin_(NOT_ASSESSED_STATES),
             ~select(Evidence.id)

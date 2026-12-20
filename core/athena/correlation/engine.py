@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from athena.db.models import (
+    VULNERABILITY,
     AffectedRange,
     Asset,
     AssetComponent,
@@ -227,6 +228,7 @@ def _record(
 ) -> tuple[Finding, str]:
     existing = session.execute(
         select(Finding).where(
+            Finding.kind == VULNERABILITY,
             Finding.vulnerability_id == candidate.vulnerability_id,
             Finding.asset_id == candidate.asset_id,
             Finding.component_id == candidate.component_id,
@@ -522,7 +524,8 @@ def _mark_evaluated(session: Session, vulnerability: Vulnerability) -> None:
     session.execute(
         text(
             "UPDATE finding SET advisory_revision = :rev"
-            " WHERE vulnerability_id = :id AND advisory_revision < :rev"
+            " WHERE kind = 'vulnerability' AND vulnerability_id = :id"
+            " AND advisory_revision < :rev"
         ),
         {"rev": vulnerability.revision, "id": vulnerability.id},
     )
@@ -547,6 +550,7 @@ def _close_unmatched(
 
     open_findings = session.execute(
         select(Finding).where(
+            Finding.kind == VULNERABILITY,
             Finding.vulnerability_id == vulnerability.id,
             Finding.state.in_(OPEN_STATES),
         )
@@ -617,7 +621,8 @@ def stale_findings(session: Session, limit: int = 500) -> list[str]:
         text(
             "SELECT DISTINCT f.vulnerability_id FROM finding f "
             "  JOIN vulnerability v ON v.id = f.vulnerability_id "
-            " WHERE f.advisory_revision < v.revision LIMIT :limit"
+            " WHERE f.kind = 'vulnerability' AND f.advisory_revision < v.revision"
+            " LIMIT :limit"
         ),
         {"limit": limit},
     ).all()
