@@ -25,7 +25,12 @@ const items = computed(() => [
   { to: '/intel', label: 'Intelligence', glyph: 'intel' },
   { to: '/metrics', label: 'Metrics', glyph: 'metrics' },
   { to: '/activity', label: 'Activity', glyph: 'activity' },
-  ...(showsAdminNav(me.value) ? [{ to: '/users', label: 'Users', glyph: 'users' }] : []),
+  ...(showsAdminNav(me.value)
+    ? [
+        { to: '/users', label: 'Users', glyph: 'users' },
+        { to: '/channels', label: 'Channels', glyph: 'activity' },
+      ]
+    : []),
 ])
 
 const paletteOpen = ref(false)
