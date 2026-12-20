@@ -41,6 +41,9 @@ export default defineEventHandler(async (event) => {
   }
 
   setResponseStatus(event, response.status)
+  for (const [name, value] of Object.entries(forwardedHeaders(response.headers))) {
+    setHeader(event, name, value)
+  }
   const contentType = response.headers.get('content-type') || 'application/json'
   setHeader(event, 'content-type', contentType)
 

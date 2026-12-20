@@ -113,7 +113,7 @@ Extension patterns used below:
   - A replayed key returns the original response.
   - Break-glass writes an audit entry.
 - **Done when:** two users with different roles exist, and one cannot approve their own request.
-- **Status, 28 November 2026:** **Partial.** Route roles and step-up are done: 9c6e747, a3ba2f9, 5ed85db, ce4b85c, 48afb8b, a2f790f. TOTP (b7d200d), break-glass (7d07b91), user management (e0ace1f, cf23d01) and BFF CSRF protection (f3bce6c) have landed. `Idempotency-Key` replay landed in 2cc4556, 90bd1f9 and 1bf6189. An independent review then led to five fixes: a TOTP failure lockout (49a9c7c), ASCII-only codes (5733e89), a last-admin guard (1f5c5ba), invite expiry (282a419) and a safe 0021 downgrade (6957176). Open: the self-approval check, which needs the approvals of 1.1, and IP-level rate limiting in front of login.
+- **Status, 28 November 2026:** **Partial.** Route roles and step-up are done: 9c6e747, a3ba2f9, 5ed85db, ce4b85c, 48afb8b, a2f790f. TOTP (b7d200d), break-glass (7d07b91), user management (e0ace1f, cf23d01) and BFF CSRF protection (f3bce6c) have landed. `Idempotency-Key` replay landed in 2cc4556, 90bd1f9 and 1bf6189. An independent review then led to five fixes: a TOTP failure lockout (49a9c7c), ASCII-only codes (5733e89), a last-admin guard (1f5c5ba), invite expiry (282a419) and a safe 0021 downgrade (6957176). A second review hardened these paths. `Idempotency-Key` now reserves the key before the handler runs, so an overlapping or post-crash retry gets 409 and never re-executes; credential-bearing responses (invite, MFA enrolment, enrol tokens) are never stored; the query string is part of the fingerprint; and human node mutations replay while agent endpoints stay outside. MFA checks and login take the account's row lock before the lockout count and the password check. Open: the self-approval check, which needs the approvals of 1.1, and IP-level rate limiting in front of login.
 
 **0.2 Allowlist the jobs API.**
 
@@ -175,7 +175,7 @@ Extension patterns used below:
 - **Why:** CrowdStrike's AI Kill Switch.
 - **Touch:** migration `0022_control_state`.
 - **Tests:** while halted, refusals are logged and queued work stays queued, never dropped.
-- **Status, 28 November 2026:** **Partial:** 67713f4, d0f2b4a, 1a08cb3. The halt, per-finding pause and cancel, and the gateway and claim checks have landed, behind step-up routes. Open: the signer and executor checks (neither is wired to the database yet), and the dashboard banner.
+- **Status, 28 November 2026:** **Partial:** 67713f4, d0f2b4a, 1a08cb3. The halt, per-finding pause and cancel, and the gateway and claim checks have landed, behind step-up routes. Triage jobs obey the same checks as investigations: a halted or held `triage.finding` is neither scheduled, claimed nor run, a halt after claim returns the job to the queue without a verdict, and cancel removes it. Open: the signer and executor checks (neither is wired to the database yet), and the dashboard banner.
 
 **0.8 CI coverage.** Run `python -m evals.harness --deterministic-only` (`core/evals/harness.py`) against CI Postgres; `core/evals/README.md` says it runs in CI, but it does not. Also run `npm test` in `web/` and the executor tests, on Go 1.27.3.
 
