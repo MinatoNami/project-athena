@@ -125,7 +125,9 @@ def test_an_operator_suppresses_a_detection_and_revokes_it(engine, people):
         )
         detection.run_batch(s, batch)
         finding_id = s.execute(
-            select(Finding.id).where(Finding.identity_ref == f"host:{node}")
+            select(Finding.id).where(
+                Finding.kind == "detection", Finding.identity_ref == f"host:{node}"
+            )
         ).scalar_one()
         s.commit()
     operator = people("operator")

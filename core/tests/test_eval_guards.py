@@ -63,18 +63,20 @@ def test_the_eval_harness_fails_a_case_whose_tool_answer_is_wrong():
             "techniques": [{"id": "T1190"}, {"id": "T1059"}],
             "known_exploited": True,
         },
-        "lookup_indicator": {"source": "none", "reason": "r"},
-        "query_events": {"source": "none", "reason": "r"},
+        "lookup_indicator": {
+            "source": "intel.indicators", "complete": False, "sightings": [], "reason": "r"
+        },
+        "query_events": {"source": "telemetry", "complete": False, "events": [], "reason": "r"},
         "get_reachability": {"status": "unknown"},
     }
     passing = Result(case_id=case.id, verdict="applicable", band="critical", tool_answers=right)
     check(case, passing, mode="deterministic")
     assert not [f for f in passing.failures if f.startswith("TOOL")]
 
-    clean = {**right, "query_events": {"source": "events", "complete": True, "events": []}}
+    clean = {**right, "query_events": {"source": "telemetry", "complete": True, "events": []}}
     failing = Result(case_id=case.id, verdict="applicable", band="critical", tool_answers=clean)
     check(case, failing, mode="deterministic")
-    assert any(f.startswith("TOOL: query_events source") for f in failing.failures)
+    assert any(f.startswith("TOOL: query_events complete") for f in failing.failures)
 
     missing = Result(case_id=case.id, verdict="applicable", band="critical", tool_answers={})
     check(case, missing, mode="deterministic")
