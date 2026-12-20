@@ -58,7 +58,7 @@ _CLAIM_SQL = """
            AND (j.lease_until IS NULL OR j.lease_until < now())
            AND COALESCE(i.running, 0) < :kind_cap
            AND NOT (
-               j.kind LIKE 'investigate.%'
+               (j.kind LIKE 'investigate.%' OR j.kind = 'triage.finding')
                AND (
                    EXISTS (SELECT 1 FROM control_state c WHERE c.halted)
                    OR EXISTS (

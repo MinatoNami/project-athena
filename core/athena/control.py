@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 INVESTIGATION_KIND_PREFIX = "investigate."
+TRIAGE_KIND = "triage.finding"
 
 
 class Halted(RuntimeError):
@@ -102,13 +103,17 @@ def cancel_investigation(session: Session, finding_id: uuid.UUID) -> list[uuid.U
         text(
             """
             DELETE FROM job
-             WHERE kind LIKE :prefix
+             WHERE (kind LIKE :prefix OR kind = :triage_kind)
                AND payload->>'finding_id' = :fid
                AND finished_at IS NULL
                AND (lease_until IS NULL OR lease_until < now())
             RETURNING id
             """
         ),
-        {"prefix": f"{INVESTIGATION_KIND_PREFIX}%", "fid": str(finding_id)},
+        {
+            "prefix": f"{INVESTIGATION_KIND_PREFIX}%",
+            "triage_kind": TRIAGE_KIND,
+            "fid": str(finding_id),
+        },
     ).all()
     return [row.id for row in rows]

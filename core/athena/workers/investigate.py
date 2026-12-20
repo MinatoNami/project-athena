@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -502,6 +503,12 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
     context = _load_for_triage(finding_id)
     if context is None:
         return {"status": "skipped"}
+
+    from athena.control import Halted, is_investigation_blocked
+
+    with session_scope() as session:
+        if is_investigation_blocked(session, uuid.UUID(str(finding_id))):
+            raise Halted("investigation is halted or paused; triage waits for resume")
 
     outcome = triage(context["facts"])
 

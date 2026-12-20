@@ -412,14 +412,90 @@ def test_sweep_queues_no_investigation_while_halted(session, sweep_ready):
     assert _open_jobs(session, finding.id) == ["investigate.finding"]
 
 
-def test_sweep_still_queues_triage_for_a_held_finding_while_halted(session, sweep_ready):
+def test_sweep_queues_no_triage_for_a_held_finding_or_while_halted(session, sweep_ready):
     finding = sweep_ready
     pause_investigation(session, finding.id, actor="test")
+    session.commit()
+    _sweep(session)
+    assert _open_jobs(session, finding.id) == []
+
+    resume_investigation(session, finding.id)
     set_halt(session, halted=True, reason="drill", actor="test")
     session.commit()
+    _sweep(session)
+    assert _open_jobs(session, finding.id) == []
 
+    set_halt(session, halted=False, reason=None, actor="test")
+    session.commit()
     _sweep(session)
     assert _open_jobs(session, finding.id) == ["triage.finding"]
+
+
+def _triage_job(session, finding_id):
+    job = enqueue(
+        session,
+        kind="triage.finding",
+        key=str(finding_id),
+        payload={"finding_id": str(finding_id)},
+        priority=0,
+    )
+    assert job is not None
+    return job.id
+
+
+def test_a_queued_triage_is_not_claimed_while_halted_or_held_and_runs_after(session, finding):
+    triage_job = _triage_job(session, finding.id)
+    set_halt(session, halted=True, reason="drill", actor="test")
+    session.commit()
+    assert claim(session, kinds=["triage.finding"]) is None
+    assert _pending(session, triage_job)
+
+    set_halt(session, halted=False, reason=None, actor="test")
+    pause_investigation(session, finding.id, actor="test")
+    session.commit()
+    assert claim(session, kinds=["triage.finding"]) is None
+
+    resume_investigation(session, finding.id)
+    session.commit()
+    resumed = claim(session, kinds=["triage.finding"])
+    assert resumed is not None and resumed.id == triage_job
+    session.rollback()
+
+
+def test_cancel_removes_a_pending_triage_too(session, finding):
+    from athena.db.models import Job
+
+    triage_job = _triage_job(session, finding.id)
+    session.commit()
+    assert cancel_investigation(session, finding.id) == [triage_job]
+    session.commit()
+    assert session.get(Job, triage_job) is None
+
+
+def test_triage_halted_after_claim_writes_no_verdict_and_keeps_the_job(
+    session, sweep_ready, monkeypatch
+):
+    from athena.db.models import Finding, Job
+    from athena.workers import worker
+
+    finding = sweep_ready
+    triage_job = _triage_job(session, finding.id)
+    session.commit()
+    claimed = claim(session, kinds=["triage.finding"])
+    assert claimed is not None and claimed.id == triage_job
+    attempts = claimed.attempts
+    session.commit()
+
+    set_halt(session, halted=True, reason="drill", actor="test")
+    session.commit()
+    monkeypatch.setattr(worker, "claim", lambda _session: session.get(Job, triage_job))
+    worker._run_one()
+
+    session.expire_all()
+    job = session.get(Job, triage_job)
+    assert job.finished_at is None and job.lease_until is None
+    assert job.attempts == attempts - 1
+    assert session.get(Finding, finding.id).triage_disposition is None
 
 
 @pytest.fixture
@@ -445,26 +521,51 @@ def _run_triage(finding_id):
     return triage_finding({"finding_id": str(finding_id)})
 
 
-def test_triage_does_not_queue_an_investigation_for_a_held_finding(
+def test_triage_waits_for_a_held_finding_and_runs_after_resume(
     session, sweep_ready, triaged_to_investigate
 ):
+    from athena.control import Halted
+    from athena.db.models import Finding
+
     finding = triaged_to_investigate
     pause_investigation(session, finding.id, actor="test")
     session.commit()
 
-    assert _run_triage(finding.id)["disposition"] == "investigate"
+    with pytest.raises(Halted):
+        _run_triage(finding.id)
+    session.expire_all()
+    assert session.get(Finding, finding.id).triage_disposition is None
     assert _open_jobs(session, finding.id) == []
 
     resume_investigation(session, finding.id)
     session.commit()
-    _sweep(session)
+    assert _run_triage(finding.id)["disposition"] == "investigate"
     assert _open_jobs(session, finding.id) == ["investigate.finding"]
 
 
-def test_triage_does_not_queue_an_investigation_while_halted(session, triaged_to_investigate):
+def test_triage_waits_while_halted_and_writes_no_verdict(session, triaged_to_investigate):
+    from athena.control import Halted
+    from athena.db.models import Finding
+
     finding = triaged_to_investigate
     set_halt(session, halted=True, reason="drill", actor="test")
     session.commit()
 
-    assert _run_triage(finding.id)["disposition"] == "investigate"
+    with pytest.raises(Halted):
+        _run_triage(finding.id)
+    session.expire_all()
+    assert session.get(Finding, finding.id).triage_disposition is None
     assert _open_jobs(session, finding.id) == []
+
+
+def test_triage_gateway_halt_is_not_turned_into_a_fallback_verdict(session, monkeypatch):
+    from athena.control import Halted
+    from athena.investigation import triage as triage_module
+
+    def halted(**_kwargs):
+        raise Halted("halted")
+
+    monkeypatch.setattr(triage_module, "complete_json", halted)
+    monkeypatch.setattr(triage_module, "_hard_gates", lambda _facts: None)
+    with pytest.raises(Halted):
+        triage_module.triage({"advisory": {}, "asset": {}})

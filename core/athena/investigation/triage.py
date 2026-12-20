@@ -5,6 +5,7 @@ from typing import Any
 
 import structlog
 
+from athena.control import Halted
 from athena.investigation.priority import always_investigate
 from athena.llm import ModelUnavailable, complete_json
 
@@ -79,6 +80,8 @@ def triage(facts: dict[str, Any]) -> Triage:
             schema=TRIAGE_SCHEMA, system=SYSTEM_PROMPT, prompt=prompt,
             max_tokens=MAX_TOKENS, purpose="triage",
         )
+    except Halted:
+        raise
     except (ModelUnavailable, Exception) as exc:  # noqa: BLE001
         log.warning("triage.failed", error=str(exc))
         return Triage(
