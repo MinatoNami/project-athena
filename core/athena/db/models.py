@@ -435,6 +435,7 @@ class Vulnerability(Base):
     kev_forensic_triage: Mapped[bool | None] = mapped_column(Boolean)
     ssvc_cisa: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     ssvc_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    aliases_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cvss_scoring_vector: Mapped[str | None] = mapped_column(Text)
     malicious: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
@@ -486,6 +487,23 @@ class AdvisorySource(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     malicious: Mapped[bool | None] = mapped_column(Boolean)
+
+
+class VulnerabilityAlias(Base):
+    __tablename__ = "vulnerability_alias"
+
+    vulnerability_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("vulnerability.id", ondelete="CASCADE"), primary_key=True
+    )
+    alias: Mapped[str] = mapped_column(Text, primary_key=True)
+    source: Mapped[str] = mapped_column(String(32), primary_key=True)
+    namespace: Mapped[str] = mapped_column(String(16), nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class IntelSource(Base):

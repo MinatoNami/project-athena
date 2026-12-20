@@ -366,6 +366,84 @@ def enrich_vulnrichment(payload: dict[str, Any]) -> dict[str, Any]:
     return enrich_cisa_adp(payload)
 
 
+ALIAS_RECHECK_DAYS = 7
+ALIAS_BATCH = 100
+
+
+def aliases_due(session: Any, *, limit: int) -> list[str]:
+    from sqlalchemy import or_, select
+
+    from athena.intel.enrichment import eligible
+
+    cutoff = datetime.now(UTC) - timedelta(days=ALIAS_RECHECK_DAYS)
+    return list(
+        session.execute(
+            select(Vulnerability.id)
+            .where(
+                *eligible(),
+                or_(
+                    Vulnerability.aliases_checked_at.is_(None),
+                    Vulnerability.aliases_checked_at < cutoff,
+                ),
+            )
+            .order_by(Vulnerability.aliases_checked_at.asc().nulls_first(), Vulnerability.id)
+            .limit(limit)
+        ).scalars()
+    )
+
+
+@handler("intel.enrich.aliases")
+def enrich_aliases(payload: dict[str, Any]) -> dict[str, Any]:
+    from athena.intel import aliases
+
+    settings = get_settings()
+    if not settings.vulnerability_lookup_url.strip():
+        return {"status": "disabled"}
+    batch = int(payload.get("limit") or ALIAS_BATCH)
+    with session_scope() as session:
+        ids = aliases_due(session, limit=batch)
+
+    found = added = removed = failed = 0
+    errors: list[str] = []
+    try:
+        with feeds.http_client(timeout=30.0) as http:
+            client = aliases.VulnerabilityLookup(
+                http, settings.vulnerability_lookup_url,
+                api_key=settings.vulnerability_lookup_api_key,
+            )
+            for cve in ids:
+                try:
+                    result = client.aliases(cve)
+                except feeds.FeedError as exc:
+                    failed += 1
+                    errors.append(str(exc))
+                    continue
+                with session_scope() as session:
+                    if session.get(Vulnerability, cve) is None:
+                        continue
+                    new, gone = aliases.store(session, cve, result)
+                found += int(bool(result))
+                added += new
+                removed += gone
+    except feeds.FeedError as exc:
+        failed = len(ids)
+        errors.append(str(exc))
+
+    with session_scope() as session:
+        succeeded = not ids or failed < len(ids)
+        record_source_result(
+            session, name=aliases.SOURCE, succeeded=succeeded, advisories=added,
+            error="; ".join(errors[:3]) if errors else None,
+        )
+        if succeeded and errors:
+            source = session.get(IntelSource, aliases.SOURCE)
+            source.last_error = f"{failed} of {len(ids)} lookups failed: {errors[0]}"[:2000]
+    log.info("intel.aliases", checked=len(ids), with_aliases=found, added=added,
+             removed=removed, failed=failed)
+    return {"status": "ok" if succeeded else "failed", "checked": len(ids),
+            "with_aliases": found, "added": added, "removed": removed, "failed": failed}
+
+
 @handler("correlate.advisory")
 def correlate_one_advisory(payload: dict[str, Any]) -> dict[str, Any]:
     vulnerability_id = payload["vulnerability_id"]
