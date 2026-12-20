@@ -24,6 +24,7 @@ const items = computed(() => [
   { to: '/nodes', label: 'Nodes', glyph: 'nodes' },
   { to: '/code', label: 'Secrets & config', glyph: 'code' },
   { to: '/ai', label: 'AI assets', glyph: 'ai' },
+  { to: '/kind-findings', label: 'Other findings', glyph: 'kinds' },
   { to: '/intel', label: 'Intelligence', glyph: 'intel' },
   { to: '/metrics', label: 'Metrics', glyph: 'metrics' },
   { to: '/activity', label: 'Activity', glyph: 'activity' },
