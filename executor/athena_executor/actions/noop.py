@@ -15,7 +15,7 @@ class NoopAction(Action):
         return {"changed": 0}
 
     def verify(self, request: ActionRequest, plan: Any, applied: Any) -> bool:
-        return applied == {"changed": 0}
+        return applied is None or applied == {"changed": 0}
 
     def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None:
         return None

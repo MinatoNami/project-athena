@@ -4,13 +4,42 @@ import signal
 import threading
 
 import structlog
+from sqlalchemy import create_engine
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 from athena_executor.config import ExecutorSettings
 from athena_executor.grants import GrantVerifier
 from athena_executor.registry import default_registry
+from athena_executor.service import Executor, FinalizationLost
 
 log = structlog.get_logger(__name__)
 _stop = threading.Event()
+
+RETRYABLE = (OperationalError, DBAPIError, FinalizationLost)
+
+
+def serve(executor: Executor, *, poll_interval: float, stop: threading.Event) -> None:
+    recovered = False
+    while not stop.is_set():
+        try:
+            if not recovered:
+                outcomes = executor.recover()
+                recovered = True
+                log.info("executor.recovery_done", recovered=len(outcomes))
+            outcome = executor.run_once()
+        except RETRYABLE as exc:
+            log.warning("executor.retry", error=type(exc).__name__)
+            stop.wait(poll_interval)
+            continue
+        if outcome is None or outcome.result == "halted":
+            stop.wait(poll_interval)
+        else:
+            log.info(
+                "executor.grant_done",
+                grant_id=str(outcome.grant_id),
+                result=outcome.result,
+                record_state=outcome.record_state,
+            )
 
 
 def main() -> int:
@@ -25,15 +54,20 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle)
     signal.signal(signal.SIGINT, handle)
 
-    log.info(
-        "executor.start",
-        verifier_ready=verifier.ready,
-        actions=sorted(registry.names()),
-        note="grant claiming is not wired yet",
-    )
+    log.info("executor.start", verifier_ready=verifier.ready, actions=sorted(registry.names()))
+    if not verifier.ready:
+        log.error("executor.no_grant_key")
+        return 1
 
-    while not _stop.is_set():
-        _stop.wait(5)
+    engine = create_engine(settings.database_url(), pool_pre_ping=True, pool_size=2)
+    try:
+        serve(
+            Executor(engine, verifier, registry),
+            poll_interval=settings.poll_interval_seconds,
+            stop=_stop,
+        )
+    finally:
+        engine.dispose()
 
     log.info("executor.stopped")
     return 0
