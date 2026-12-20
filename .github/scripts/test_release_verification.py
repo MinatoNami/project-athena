@@ -60,6 +60,7 @@ class ShellCase(unittest.TestCase):
         self.manifest = self.dir / "manifest.txt"
         self.manifest.write_text(manifest())
         self.stub("ssh", "rsync", "logger")
+        self.hidden: set[str] = set()
 
     def tearDown(self):
         self._dir.cleanup()
@@ -70,12 +71,28 @@ class ShellCase(unittest.TestCase):
             path.write_text(STUB)
             path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
+    def hide(self, *names):
+        self.hidden.update(names)
+
+    def system_path(self):
+        if not self.hidden:
+            return "/usr/bin:/bin"
+        system = self.dir / "system"
+        system.mkdir(exist_ok=True)
+        for directory in (Path("/usr/bin"), Path("/bin")):
+            for entry in directory.iterdir():
+                target = system / entry.name
+                if entry.name in self.hidden or target.exists() or target.is_symlink():
+                    continue
+                target.symlink_to(entry)
+        return str(system)
+
     def calls(self):
         return self.log.read_text().splitlines()
 
     def env(self, **extra):
         env = {
-            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "PATH": f"{self.bin}:{self.system_path()}",
             "HOME": str(self.dir),
             "USER": "tester",
             "STUB_LOG": str(self.log),
@@ -294,6 +311,7 @@ class VerifyTests(ShellCase):
 
     def test_image_without_gh_fails_closed(self):
         self.stub("cosign")
+        self.hide("gh")
         _, result = self.image()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("'gh' is not installed", result.stderr)
