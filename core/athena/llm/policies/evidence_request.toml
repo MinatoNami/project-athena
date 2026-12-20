@@ -1,0 +1,52 @@
+policy = "evidence_request"
+version = "2026.12.0"
+
+[variables]
+query_id = "dyn"
+asset_id = "dyn"
+evidence_ids = "list<string>"
+asset_ids = "list<string>"
+evidence_requests = "int"
+max_evidence_requests = "int"
+mandate_id = "dyn"
+max_identifier_chars = "int"
+
+[constants]
+max_identifier_chars = 200
+
+[[rule]]
+name = "evidence_well_formed"
+expression = '''
+type(query_id) == string && type(asset_id) == string
+&& size(query_id) > 0 && size(query_id) <= max_identifier_chars
+&& size(asset_id) > 0 && size(asset_id) <= max_identifier_chars
+'''
+reason = '''
+"an evidence request names one query_id and one asset_id, each a non-empty string of at most "
+  + string(max_identifier_chars) + " characters"
+'''
+
+[[rule]]
+name = "evidence_allowed"
+expression = '''query_id in evidence_ids'''
+reason = '''
+size(evidence_ids) == 0
+  ? "this investigation may not request any evidence"
+  : "query_id='" + query_id + "' is not an evidence query this investigation may request. "
+    + "Allowed: " + evidence_ids.sort().join(", ")
+'''
+
+[[rule]]
+name = "evidence_asset_in_scope"
+expression = '''asset_id in asset_ids'''
+reason = '''
+"asset_id='" + asset_id + "' is outside this investigation's scope; only the "
+  + "identifiers given in the question may be passed"
+'''
+
+[[rule]]
+name = "evidence_budget"
+expression = '''evidence_requests < max_evidence_requests'''
+reason = '''
+"the investigation has used all " + string(max_evidence_requests) + " evidence requests"
+'''
