@@ -419,6 +419,25 @@ def test_maven_range_includes_a_release_candidate_of_the_fixed_version() -> None
     assert in_affected_range("maven", "2.15.0-rc1", introduced="2.0-beta9", fixed="2.15.0")
 
 
+def test_maven_zero_padding_agrees_with_direct_comparison_of_zero_tokens() -> None:
+    assert compare("maven", "1.0.alpha", "1") == -1
+    assert compare("maven", "1", "1-0.foo") == -1
+    assert compare("maven", "1.0.alpha", "1-0.foo") == -1
+    assert compare("maven", "1-0.foo", "1.0.alpha") == 1
+
+
+def test_maven_order_is_transitive_across_mixed_separators_and_qualifiers() -> None:
+    import itertools
+
+    parts = ["1", "1.0", "1-0", "1.0.alpha", "1-0.foo", "1-ga.1", "1-0.1", "1.0.1", "1-sp", "1-1"]
+    parts += ["1-0.0.foo", "1.alpha", "1-rc1", "1_0.sp", "1.0-0.beta"]
+    for a, b, c in itertools.product(parts, repeat=3):
+        if compare("maven", a, b) <= 0 and compare("maven", b, c) <= 0:
+            assert compare("maven", a, c) <= 0, f"{a} <= {b} <= {c} but {a} > {c}"
+    for a, b in itertools.product(parts, repeat=2):
+        assert compare("maven", a, b) == -compare("maven", b, a)
+
+
 def test_maven_rejects_an_empty_version() -> None:
     with pytest.raises(UncomparableVersions):
         compare("maven", "", "1.0")

@@ -96,8 +96,11 @@ def _sign(a: object, b: object) -> int:
 def _compare_tokens(a: _Token, b: _Token) -> int:
     if not a.numeric and not b.numeric:
         return _sign(_qualifier_rank(a.value), _qualifier_rank(b.value))
-    if a.separator == b.separator and a.numeric and b.numeric:
-        return _sign(a.value, b.value)
+    if a.numeric and b.numeric:
+        if a.value == b.value == 0:
+            return 0
+        if a.separator == b.separator:
+            return _sign(a.value, b.value)
     return _sign(_kind_rank(a), _kind_rank(b))
 
 
