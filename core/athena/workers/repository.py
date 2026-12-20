@@ -21,6 +21,7 @@ from athena.queue.registry import handler
 from athena.scanners import manifests, misconfig, secrets, startup_hooks, syft
 from athena.scanners.git import CheckoutError, clone, ensure_full_history, remove_checkout
 from athena.scanners.sandbox import SandboxError
+from athena.supplychain import agent_framework
 from athena.workers import content_scans
 
 log = structlog.get_logger(__name__)
@@ -84,6 +85,7 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
         count = record_components(session, asset=asset, run=run, components=components)
 
         status = "partial" if warnings else "succeeded"
+        malicious = agent_framework.evaluate(session, asset, complete=status == "succeeded")
         finish_scan(
             session,
             run,
@@ -98,6 +100,7 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
                 "warnings": len(warnings),
                 "warning_sample": warnings[:10],
                 "notes": sorted(set(notes))[:10],
+                "malicious_packages": malicious,
             },
             error=_gap_summary(warnings, gap_count=len(manifest_gaps)),
         )

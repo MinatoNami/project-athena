@@ -13,6 +13,7 @@ from athena.queue import publish
 from athena.queue.registry import handler
 from athena.scanners import layers, syft
 from athena.scanners.sandbox import SandboxError
+from athena.supplychain import agent_framework
 from athena.workers import content_scans
 
 log = structlog.get_logger(__name__)
@@ -78,6 +79,7 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
         )
         count = record_components(session, asset=asset, run=run, components=components)
         status = "partial" if warnings else "succeeded"
+        malicious = agent_framework.evaluate(session, asset, complete=status == "succeeded")
         finish_scan(
             session,
             run,
@@ -89,6 +91,7 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
                 "sandbox_run": str(result.egress_run) if result.egress_run else None,
                 "warnings": len(warnings),
                 "notes": sorted(set(notes))[:10],
+                "malicious_packages": malicious,
             },
             error=(
                 f"{len(warnings)} component(s) could not be fully resolved"
