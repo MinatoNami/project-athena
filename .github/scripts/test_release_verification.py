@@ -366,7 +366,7 @@ class InstallNodeTests(ShellCase):
 
 class DeployTests(ShellCase):
     def deploy(self, *args, **env):
-        return self.run_script(DEPLOY, "--host", "box.test", "--yes", "--dry-run", *args, **env)
+        return self.run_script(DEPLOY, "--host", "box.test", "--yes", "--dry-run", "--allow-dirty", *args, **env)
 
     def test_skip_verify_without_release_is_refused(self):
         result = self.deploy("--skip-verify", "x")
