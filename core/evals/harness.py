@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import statistics
 import sys
 import time
@@ -10,6 +11,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from sqlalchemy import text
 
@@ -501,6 +503,19 @@ def gate(summary: dict[str, Any]) -> int:
     return 0
 
 
+def database_from_test_url(environ: dict[str, str] | None = None) -> None:
+    env = os.environ if environ is None else environ
+    url = env.get("ATHENA_TEST_DB_URL")
+    if not url:
+        return
+    parts = urlsplit(url)
+    env.setdefault("ATHENA_DB_HOST", parts.hostname or "localhost")
+    env.setdefault("ATHENA_DB_PORT", str(parts.port or 5432))
+    env.setdefault("ATHENA_DB_NAME", parts.path.lstrip("/") or "athena")
+    env.setdefault("ATHENA_DB_USER", unquote(parts.username or "athena"))
+    env.setdefault("ATHENA_DB_PASSWORD", unquote(parts.password or ""))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -538,6 +553,7 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="emit the summary as JSON")
     args = parser.parse_args()
 
+    database_from_test_url()
     cases = load(args.case)
     mode = "deterministic" if args.deterministic_only else "full"
     repeats = 1 if mode == "deterministic" else (args.repeat or DEFAULT_REPEATS)
