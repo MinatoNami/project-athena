@@ -19,7 +19,7 @@ if [[ -f "$deploy_dir/.env" ]]; then
     fi
 
     for port in "${ATHENA_WEB_PORT:-8080}" "${ATHENA_API_PORT:-8000}"; do
-        ss -lnt 2>/dev/null | grep -q ":${port} " || continue
+        grep -q ":${port} " < <(ss -lnt 2>/dev/null) || continue
         grep -qx "$port" <<<"$ours" && continue
         busy="${busy}${busy:+,}${port}"
     done
