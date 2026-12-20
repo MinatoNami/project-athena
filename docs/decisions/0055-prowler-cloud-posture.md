@@ -59,5 +59,5 @@ This reading is narrower than the RFC, which governs authorization servers and c
 
 - Cloud findings use the general finding-kind API with per-kind fingerprints. No Prowler-specific table exists.
 - A resource that disappears from a later scan keeps its open finding until a PASS is observed. Being absent is not evidence of being fixed. Closing findings on deleted resources is open work.
-- **Placeholder digest:** the pinned digest is a placeholder made of zeros. No registry was reachable offline, so a scan fails closed when the image is pulled. The release must pin the real digest of `prowlercloud/prowler:5.53.0`, or of the newest 5.x, before cloud scans can run.
+- **Image digest:** `prowlercloud/prowler:5.53.0` is pinned to its OCI index digest `sha256:33c2e70cd610aa02d74df35f1db22f9e1f92d2a457599f01423e7ecd965a16dc`, read from the registry's manifest metadata on 21 December 2026 without pulling the image. The agent that built this first left a placeholder of zeros, and the phase lead replaced it.
 - Scans run only on demand (`POST /api/v1/cloud/accounts/{id}/scan`, operator). A scheduled sweep is open work.

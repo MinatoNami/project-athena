@@ -109,7 +109,7 @@ class Settings(BaseSettings):
     )
     prowler_image: str = (
         "prowlercloud/prowler:5.53.0"
-        "@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        "@sha256:33c2e70cd610aa02d74df35f1db22f9e1f92d2a457599f01423e7ecd965a16dc"
     )
 
     @field_validator(
