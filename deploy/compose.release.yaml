@@ -1,0 +1,13 @@
+services:
+  migrate:
+    image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
+  api:
+    image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
+  worker:
+    image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
+  scheduler:
+    image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
+  executor:
+    image: "${ATHENA_EXECUTOR_IMAGE:?deploy.sh --release sets ATHENA_EXECUTOR_IMAGE to a verified digest}"
+  web:
+    image: "${ATHENA_WEB_IMAGE:?deploy.sh --release sets ATHENA_WEB_IMAGE to a verified digest}"
