@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from athena_executor.actions.base import Action
+from athena_executor.actions.host import host_actions
 from athena_executor.actions.noop import NoopAction
 
 
@@ -35,4 +36,4 @@ class ActionRegistry:
 
 
 def default_registry() -> ActionRegistry:
-    return ActionRegistry([NoopAction()])
+    return ActionRegistry([NoopAction(), *host_actions()])

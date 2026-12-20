@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from athena.approvals.host_plans import HOST_ACTIONS, planner
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
 from athena.remediation.workspace import dry_run_plan as pull_request_plan
 
@@ -46,7 +47,11 @@ def _open_pull_request(target: str, parameters: Mapping[str, Any]) -> dict[str, 
     return pull_request_plan(repository=target, branch=branch, diff_sha256=diff_sha256)
 
 
-PLANNERS: dict[str, Planner] = {"noop": _noop, OPEN_PULL_REQUEST: _open_pull_request}
+PLANNERS: dict[str, Planner] = {
+    "noop": _noop,
+    OPEN_PULL_REQUEST: _open_pull_request,
+    **{action: planner(action) for action in sorted(HOST_ACTIONS)},
+}
 WORKSPACE_ACTIONS: frozenset[str] = frozenset({OPEN_PULL_REQUEST})
 
 

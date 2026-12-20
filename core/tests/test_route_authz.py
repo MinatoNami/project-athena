@@ -27,6 +27,8 @@ UNAUTHENTICATED_ROUTES = {
     ("POST", "/api/v1/nodes/enrol"),
     ("GET", "/api/v1/nodes/tasks"),
     ("POST", "/api/v1/nodes/results"),
+    ("POST", "/api/v1/nodes/grant-results"),
+    ("GET", "/api/v1/nodes/grant-revocations"),
 }
 
 STEP_UP_ROUTES = {

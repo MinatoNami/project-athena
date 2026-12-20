@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -40,6 +40,7 @@ class VerifiedGrant:
     issued_at: datetime
     expires_at: datetime
     payload: Mapping[str, Any]
+    signature: bytes = b""
 
 
 def key_fingerprint(public_key: bytes) -> str:
@@ -91,7 +92,7 @@ class GrantVerifier:
         verified = _parse(body)
         if not hmac.compare_digest(verified.key_id.encode(), self.key_id.encode()):
             raise GrantRejected("grant names a key this executor does not trust")
-        return verified
+        return replace(verified, signature=bytes(signature))
 
     def admit(
         self, grant: Mapping[str, Any], signature: bytes, *, remember_nonce: bool = True

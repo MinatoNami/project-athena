@@ -31,6 +31,9 @@ CAPABILITIES: dict[str, str] = {
 }
 
 EVIDENCE_CAPABILITY = "run_evidence_query"
+HELPER_CAPABILITY = "helper_grant"
+HELPER_OPS = ("apply", "verify", "rollback")
+HELPER_ARGS = frozenset({"op", "grant_id", "grant_payload", "grant_signature"})
 
 
 class ProtocolError(ValueError):
@@ -91,7 +94,9 @@ def build_task_envelope(
     *, task_id: str, capability: str, args: dict[str, Any], nonce: str,
     issued_at: datetime | None = None,
 ) -> dict[str, Any]:
-    if capability not in CAPABILITIES:
+    if capability == HELPER_CAPABILITY:
+        _check_helper_args(args)
+    elif capability not in CAPABILITIES:
         raise ProtocolError(f"Unknown capability {capability!r}")
     if capability == EVIDENCE_CAPABILITY:
         _check_evidence_args(args)
@@ -111,3 +116,10 @@ def _check_evidence_args(args: dict[str, Any]) -> None:
 
     if set(args) != {"query_id"} or args.get("query_id") not in EVIDENCE_QUERIES:
         raise ProtocolError("run_evidence_query takes only an allowlisted query_id")
+
+
+def _check_helper_args(args: dict[str, Any]) -> None:
+    if set(args) != HELPER_ARGS or args.get("op") not in HELPER_OPS:
+        raise ProtocolError("helper_grant carries exactly an op and a verbatim signed grant")
+    if not all(isinstance(args[key], str) and args[key] for key in HELPER_ARGS):
+        raise ProtocolError("helper_grant arguments must be non-empty strings")

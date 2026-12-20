@@ -51,7 +51,7 @@ class Runner:
         return DryRun(action=action_name, plan=plan, digest=plan_digest(plan))
 
     def _context(self, grant: VerifiedGrant) -> ApplyContext:
-        return self._contexts(str(grant.payload.get("grant_id", "")), grant.parameters)
+        return self._contexts(str(grant.payload.get("grant_id", "")), grant.parameters, grant)
 
     def run(self, grant: VerifiedGrant) -> RunResult:
         if not isinstance(grant, VerifiedGrant):
