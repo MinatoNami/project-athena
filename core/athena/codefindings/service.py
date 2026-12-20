@@ -45,6 +45,19 @@ GUIDANCE = {
             "If it was installed anywhere, treat that environment as compromised",
         ],
     },
+    "malicious_package": {
+        "summary": (
+            "A YARA-X rule shipped with Athena matched this file. A match is evidence of "
+            "known-malicious content, not proof: read the rule and the file before deciding, "
+            "and do not run anything from this source until then."
+        ),
+        "steps": [
+            "Read the matching rule's description and the file at this path",
+            "Find which commit, package or image layer added the file",
+            "If the match is real, remove the source and rebuild from a clean pin",
+            "Treat any environment that ran this code as compromised",
+        ],
+    },
 }
 
 

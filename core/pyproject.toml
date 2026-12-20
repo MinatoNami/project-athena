@@ -32,6 +32,7 @@ include = ["athena*"]
 
 [tool.setuptools.package-data]
 "athena.llm" = ["rules/*.toml"]
+"athena.scanners" = ["yara_rules/*.yar"]
 
 [tool.ruff]
 line-length = 100

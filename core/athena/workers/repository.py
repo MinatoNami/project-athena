@@ -20,6 +20,7 @@ from athena.queue.registry import handler
 from athena.scanners import manifests, misconfig, secrets, startup_hooks, syft
 from athena.scanners.git import CheckoutError, clone, remove_checkout
 from athena.scanners.sandbox import SandboxError
+from athena.workers import content_scans
 
 log = structlog.get_logger(__name__)
 
@@ -194,6 +195,7 @@ def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -
         log.info("repository.code_scanned", asset=asset_id, tool=tool, status=status,
                  **counts)
     _scan_startup_hooks(asset_id, checkout, commit=commit)
+    content_scans.scan_yara(asset_id, checkout, stats={"commit": commit[:12]})
 
 
 def _scan_startup_hooks(asset_id: str, checkout: str, *, commit: str) -> None:

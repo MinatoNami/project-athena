@@ -5,13 +5,15 @@ from typing import Any
 import structlog
 
 from athena.audit import record
+from athena.config import get_settings
 from athena.db.base import session_scope
 from athena.db.models import Asset
 from athena.inventory.service import finish_scan, record_components, start_scan
 from athena.queue import publish
 from athena.queue.registry import handler
-from athena.scanners import syft
+from athena.scanners import layers, syft
 from athena.scanners.sandbox import SandboxError
+from athena.workers import content_scans
 
 log = structlog.get_logger(__name__)
 
@@ -40,6 +42,12 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         _fail(asset_id, "Image has neither a usable tag nor a repository digest")
         return {"status": "failed", "reason": "unreferencable image"}
+
+    if get_settings().image_layer_scans_enabled:
+        try:
+            _scan_layers(asset_id, reference)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("image.layer_scan_aborted", asset=asset_id, error=str(exc))
 
     try:
         result, tool_version = syft.scan_image(reference)
@@ -105,6 +113,30 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
 
     log.info("image.scanned", image=display, components=count, status=status)
     return {"status": status, "components": count}
+
+
+def _scan_layers(asset_id: str, reference: str) -> None:
+    stats: dict[str, Any] = {"reference": reference}
+    try:
+        with layers.extracted(reference) as tree:
+            stats["extraction"] = {
+                key: tree.summary.get(key)
+                for key in ("layers", "files", "bytes", "symlinks", "special", "whiteouts",
+                            "archive_bytes")
+            }
+            if tree.summary.get("refused"):
+                stats["refused"] = tree.summary["refused"][:10]
+            incomplete = None if tree.complete else (tree.reason or "unknown reason")
+            content_scans.scan_startup_hooks(
+                asset_id, tree.local_root, stats=stats, incomplete=incomplete
+            )
+            content_scans.scan_yara(
+                asset_id, tree.path_in_volume, stats=stats, incomplete=incomplete
+            )
+    except (layers.ExtractionFailed, SandboxError, OSError) as exc:
+        content_scans.record_unscanned(
+            asset_id, f"image layers not extracted: {exc}", stats=stats
+        )
 
 
 def _fail(
