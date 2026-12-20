@@ -18,6 +18,7 @@ SIGNER = "athena_signer"
 EXECUTOR = "athena_executor"
 EGRESS_PROXY = "athena_egress_proxy"
 SANDBOX_RUNNER = "athena_sandbox_runner"
+EXECUTOR_EGRESS = "athena_executor_egress"
 
 SERVICE_ROLES: dict[str, str] = {
     "api": API,
@@ -27,6 +28,7 @@ SERVICE_ROLES: dict[str, str] = {
     "executor": EXECUTOR,
     "egress_proxy": EGRESS_PROXY,
     "sandbox_runner": SANDBOX_RUNNER,
+    "executor_egress": EXECUTOR_EGRESS,
 }
 
 AUDIT_TABLE = "audit_event"
