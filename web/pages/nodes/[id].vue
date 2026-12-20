@@ -149,6 +149,14 @@ function when(at: string | null | undefined) {
       </div>
     </div>
 
+    <p v-if="summary.node.user_paths?.length" class="scope">
+      Opted in to read {{ summary.node.user_paths.length }} per-user
+      {{ summary.node.user_paths.length === 1 ? 'file' : 'files' }}, recorded at enrolment:
+      <template v-for="(path, i) in summary.node.user_paths" :key="path">
+        <code><UntrustedText :text="path" /></code><template v-if="i < summary.node.user_paths.length - 1">, </template>
+      </template>
+    </p>
+
     <div class="tiles">
       <StatTile label="Processes" :value="summary.collections.processes ? summary.counts.processes : null" hint="never collected" />
       <StatTile label="Services" :value="summary.collections.services ? summary.counts.services : null" hint="never collected" />
@@ -356,4 +364,5 @@ td.mono { word-break: break-all; }
          margin-top: .6rem; font-size: .76rem; }
 .warn { color: var(--warn-ink); }
 .bad { color: var(--crit); }
+.scope { font-size: .76rem; color: var(--ink-2); margin: 0 0 .8rem; }
 </style>
