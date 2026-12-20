@@ -298,4 +298,108 @@ def fetch_eol_product(client: httpx.Client, product: str) -> dict[str, Any]:
         raise FeedError(f"endoflife.date {product}: not JSON") from exc
     if not isinstance(body, dict):
         raise FeedError(f"endoflife.date {product}: not a JSON object")
+
+
+NVD_CVES_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+NVD_DELAY_WITHOUT_KEY = 6.0
+NVD_DELAY_WITH_KEY = 0.6
+NVD_RETRY_STATUSES = (403, 429, 503)
+
+
+class NvdClient:
+    def __init__(
+        self,
+        client: httpx.Client,
+        *,
+        api_key: str | None = None,
+        url: str = NVD_CVES_URL,
+        sleep: Any = None,
+        clock: Any = None,
+        retries: int = 2,
+    ) -> None:
+        import time
+
+        self.client = client
+        self.api_key = api_key or None
+        self.url = url
+        self.sleep = sleep or time.sleep
+        self.clock = clock or time.monotonic
+        self.retries = retries
+        self.delay = NVD_DELAY_WITH_KEY if self.api_key else NVD_DELAY_WITHOUT_KEY
+        self._last: float | None = None
+        self.requests = 0
+
+    def _pace(self) -> None:
+        if self._last is not None:
+            wait = self.delay - (self.clock() - self._last)
+            if wait > 0:
+                self.sleep(wait)
+        self._last = self.clock()
+
+    def _get(self, params: dict[str, Any]) -> dict[str, Any]:
+        headers = {"apiKey": self.api_key} if self.api_key else {}
+        for attempt in range(self.retries + 1):
+            self._pace()
+            self.requests += 1
+            try:
+                response = self.client.get(self.url, params=params, headers=headers)
+            except httpx.HTTPError as exc:
+                raise FeedError(f"NVD: {exc}") from exc
+            if response.status_code in NVD_RETRY_STATUSES and attempt < self.retries:
+                self.sleep(_retry_after(response, default=30.0 * (attempt + 1)))
+                continue
+            if response.status_code != 200:
+                raise FeedError(f"NVD: HTTP {response.status_code}")
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise FeedError("NVD: not JSON") from exc
+            if not isinstance(body, dict):
+                raise FeedError("NVD: not a JSON object")
+            return body
+        raise FeedError("NVD: retries exhausted")
+
+    def window(
+        self, params: dict[str, str], *, page_size: int = 2000
+    ) -> Iterator[dict[str, Any]]:
+        start = 0
+        while True:
+            body = self._get({**params, "resultsPerPage": page_size, "startIndex": start})
+            items = body.get("vulnerabilities") or []
+            yield body
+            total = body.get("totalResults")
+            start += len(items)
+            if not items or not isinstance(total, int) or start >= total:
+                return
+
+
+def _retry_after(response: httpx.Response, *, default: float) -> float:
+    try:
+        return min(float(response.headers.get("Retry-After", default)), 120.0)
+    except ValueError:
+        return default
+
+
+CVE_SERVICES_URL = "https://cveawg.mitre.org/api/cve/{cve}"
+
+
+def fetch_cve_record(
+    client: httpx.Client, cve: str, *, url: str = CVE_SERVICES_URL
+) -> dict[str, Any] | None:
+    if not _CVE.match(cve or ""):
+        return None
+    try:
+        response = client.get(url.format(cve=cve))
+    except httpx.HTTPError as exc:
+        raise FeedError(f"CVE Services {cve}: {exc}") from exc
+    if response.status_code == 404:
+        return None
+    if response.status_code != 200:
+        raise FeedError(f"CVE Services {cve}: HTTP {response.status_code}")
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise FeedError(f"CVE Services {cve}: not JSON") from exc
+    if not isinstance(body, dict):
+        raise FeedError(f"CVE Services {cve}: not a JSON object")
     return body

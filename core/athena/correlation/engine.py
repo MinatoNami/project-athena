@@ -19,7 +19,13 @@ from athena.db.models import (
     Finding,
     Vulnerability,
 )
-from athena.intel.authority import Authority, is_authoritative, is_distro_ecosystem
+from athena.intel.authority import (
+    Authority,
+    is_authoritative,
+    is_distro_ecosystem,
+    is_partial,
+)
+from athena.intel.nvd import CPE_ECOSYSTEM, cpe_package
 from athena.inventory.purl import normalise_name
 from athena.versions import in_affected_range
 from athena.versions.compare import (
@@ -114,6 +120,11 @@ def evaluate(
         ranges = [r for r in ranges if _applies_to_release(r, distro_release, ecosystem)]
 
     authoritative = [r for r in ranges if is_authoritative(ecosystem, Authority(r.authority))]
+    if any(not is_partial(Authority(r.authority)) for r in authoritative):
+        authoritative = [r for r in authoritative if not is_partial(Authority(r.authority))]
+    only_partial = bool(authoritative) and all(
+        is_partial(Authority(r.authority)) for r in authoritative
+    )
     advisory_only = [r for r in ranges if r not in authoritative]
 
     for r in advisory_only:
@@ -183,6 +194,14 @@ def evaluate(
             conflicts,
         )
 
+    if only_partial:
+        conflicts.append(
+            {
+                "source": authoritative[0].source,
+                "says": "unknown",
+                "note": "partial source; it alone cannot clear the component",
+            }
+        )
     fixed_versions = sorted({r.fixed for r in authoritative if r.fixed})
     rationale = (
         f"{normalised} {version} is outside every authoritative affected range"
@@ -232,6 +251,16 @@ def _ranges_for(session: Session, ecosystem: str, package: str) -> dict[str, lis
     for row in rows:
         grouped.setdefault(row.vulnerability_id, []).append(row)
     return grouped
+
+
+def _installed_by_cpe(session: Session, package: str) -> list[tuple[Component, Any]]:
+    escaped = package.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = session.execute(
+        select(Component, AssetComponent.asset_id)
+        .join(AssetComponent, AssetComponent.component_id == Component.id)
+        .where(Component.cpe.ilike(f"cpe:2.3:_:{escaped}:%", escape="\\"))
+    ).all()
+    return [(c, a) for c, a in rows if cpe_package(c.cpe) == package]
 
 
 def _record(
@@ -405,6 +434,10 @@ def correlate_asset(session: Session, asset: Asset) -> dict[str, Any]:
     created = evaluated = matched = reopened = decided = 0
     for component in rows:
         grouped = _ranges_for(session, component.ecosystem, component.name)
+        cpe = cpe_package(component.cpe)
+        if cpe is not None:
+            for vuln_id, cpe_ranges in _ranges_for(session, CPE_ECOSYSTEM, cpe).items():
+                grouped.setdefault(vuln_id, cpe_ranges)
         for vuln_id, ranges in grouped.items():
             evaluated += 1
             vulnerability = session.get(Vulnerability, vuln_id)
@@ -471,18 +504,25 @@ def correlate_advisory(session: Session, vulnerability_id: str) -> dict[str, Any
     matched_pairs: set[tuple[Any, Any]] = set()
     undecided: set[tuple[Any, Any]] = set()
     for (ecosystem, package), package_ranges in by_package.items():
-        installed = session.execute(
-            select(Component, AssetComponent.asset_id)
-            .join(AssetComponent, AssetComponent.component_id == Component.id)
-            .where(Component.ecosystem == ecosystem, Component.name == package)
-        ).all()
+        if ecosystem == CPE_ECOSYSTEM:
+            installed = [
+                (component, asset_id)
+                for component, asset_id in _installed_by_cpe(session, package)
+                if (component.ecosystem, component.name) not in by_package
+            ]
+        else:
+            installed = session.execute(
+                select(Component, AssetComponent.asset_id)
+                .join(AssetComponent, AssetComponent.component_id == Component.id)
+                .where(Component.ecosystem == ecosystem, Component.name == package)
+            ).all()
 
         for component, asset_id in installed:
             candidates += 1
             asset = session.get(Asset, asset_id)
             affected, method, confidence, matched_range, rationale, conflicts = evaluate(
-                ecosystem=ecosystem,
-                package=package,
+                ecosystem=component.ecosystem,
+                package=component.name,
                 version=component.version,
                 ranges=package_ranges,
                 distro_release=release_of(asset) if asset else None,
