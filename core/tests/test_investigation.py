@@ -230,8 +230,8 @@ def test_the_new_registry_tools_answer_from_read_only_sources(read_only_call):
     assert [t["id"] for t in attack["techniques"]] == ["T1190", "T1059"]
     assert attack["known_exploited"] is True
     assert "The MITRE Corporation" in attack["source"]["attribution"]
-    for name in ("lookup_indicator", "query_events"):
+    for name, source in (("lookup_indicator", "intel.indicators"), ("query_events", "telemetry")):
         answer = read_only_call(name)
-        assert answer["source"] == "none"
+        assert answer["source"] == source
+        assert answer["complete"] is False
         assert answer["reason"]
-        assert "not evidence that there is nothing" in answer["meaning"]

@@ -1,0 +1,22 @@
+{
+  "apiVersion": "cilium.io/v1alpha1",
+  "kind": "TracingPolicyNamespaced",
+  "metadata": {"name": "watch-ptrace", "namespace": "payments"},
+  "spec": {
+    "kprobes": [
+      {
+        "call": "sys_ptrace",
+        "syscall": true,
+        "args": [{"index": 0, "type": "int"}],
+        "selectors": [
+          {
+            "matchArgs": [{"index": 0, "operator": "Equal", "values": ["16", "17"]}],
+            "matchBinaries": [{"operator": "NotIn", "values": ["/usr/bin/gdb"]}],
+            "matchNamespaces": [{"namespace": "Pid", "operator": "NotIn", "values": ["4026531836"]}],
+            "matchActions": [{"action": "Post"}]
+          }
+        ]
+      }
+    ]
+  }
+}

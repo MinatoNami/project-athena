@@ -209,6 +209,8 @@ def test_the_registry_refuses_duplicates_and_unknown_names():
             "host.container_isolate",
             "host.package_pin",
             "package.pin",
+            "sensor.policy_apply",
+            "sensor.policy_remove",
         }
     )
     with pytest.raises(ValueError, match="already"):

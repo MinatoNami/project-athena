@@ -2,7 +2,7 @@ mapping = "athena-cwe-attack"
 version = 1
 curated_by = "Athena maintainers"
 method = "Hand-curated. Each row links a CWE weakness class to the ATT&CK techniques an attacker most plausibly uses to exploit it. It is Athena's own judgement, not a MITRE CAPEC or ATT&CK mapping, and it is deliberately small: a CWE absent here has no mapping."
-technique_catalogue = "techniques.toml"
+technique_catalogue = "attack-enterprise-v20.json"
 
 [[weakness]]
 cwe = "CWE-77"

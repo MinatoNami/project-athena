@@ -620,6 +620,7 @@ const tabs = [
             <div class="evclaim"><UntrustedText :text="e.claim" /></div>
           </div>
         </div>
+        <CloseoutReport :finding-id="String(route.params.id)" />
       </div>
 
       <div v-else class="narrow">

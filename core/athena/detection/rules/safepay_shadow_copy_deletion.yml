@@ -1,0 +1,32 @@
+title: Shadow copies deleted before encryption
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a01
+status: test
+description: SafePay operators delete volume shadow copies before encrypting, so a restore from them fails. CISA AA26-293A lists shadow-copy deletion among SafePay TTPs.
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa26-293a
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.impact
+  - attack.t1490
+logsource:
+  category: process_creation
+detection:
+  vssadmin:
+    CommandLine|contains|all:
+      - vssadmin
+      - delete
+      - shadows
+  wmic:
+    CommandLine|contains|all:
+      - wmic
+      - shadowcopy
+      - delete
+  powershell:
+    CommandLine|contains|all:
+      - win32_shadowcopy
+      - delete
+  condition: vssadmin or wmic or powershell
+falsepositives:
+  - Backup software pruning its own snapshots
+level: high

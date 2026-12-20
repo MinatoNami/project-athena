@@ -15,6 +15,7 @@ from athena.investigation.sources import (
     use_event_source,
     use_indicator_source,
 )
+from athena.investigation.store_sources import IntelIndicatorSource, TelemetryEventSource
 from athena.investigation.tools import MAX_ROWS, TOOL_DESCRIPTIONS
 from athena.investigation.verdict import MODEL_SIGNAL_NAMES, SYSTEM_SIGNALS, parse_verdict
 from athena.risk.scoring import Band, Signals, score
@@ -27,10 +28,15 @@ def _reset_sources():
     use_event_source(None)
 
 
-def test_the_default_sources_answer_none_with_a_reason():
-    indicators = indicator_source().lookup(None, asset_id="a", vulnerability_id="v")
-    events = event_source().query(None, asset_id="a", vulnerability_id=None, limit=MAX_ROWS)
-    for answer, item in ((indicators, "5.3"), (events, "5.1")):
+def test_the_default_sources_are_the_phase_5_stores():
+    assert isinstance(indicator_source(), IntelIndicatorSource)
+    assert isinstance(event_source(), TelemetryEventSource)
+
+
+def test_the_explicit_no_source_answers_none_with_a_reason():
+    indicators = NoIndicatorSource().lookup(None, asset_id="a", vulnerability_id="v")
+    events = NoEventSource().query(None, asset_id="a", vulnerability_id=None, limit=MAX_ROWS)
+    for answer, item in ((indicators, "indicator store"), (events, "event store")):
         assert answer["source"] == NO_SOURCE
         assert item in answer["reason"]
         assert "not evidence that there is nothing" in answer["meaning"]

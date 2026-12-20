@@ -27,6 +27,7 @@ STALENESS: dict[str, timedelta] = {
     AssetKind.CONTAINER: timedelta(hours=24),
     AssetKind.SERVICE: timedelta(hours=24),
     AssetKind.NETWORK_HOST: timedelta(days=7),
+    AssetKind.CLOUD_RESOURCE: timedelta(days=2),
 }
 DEFAULT_STALENESS = timedelta(hours=24)
 

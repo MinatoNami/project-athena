@@ -1,12 +1,12 @@
-# Vendored ATT&CK data
+# ATT&CK data
 
-## `techniques.toml`
+## `attack-enterprise-v20.json`
 
-Technique identifiers, names and tactics from MITRE ATT&CK Enterprise, version 20.1,
-read from <https://attack.mitre.org/> on 21 December 2026. Only the techniques the
-mapping below names are included; the full catalogue arrives with plan item 5.3, which
-replaces this source through the `AttackCatalogue` interface in
-`athena/intel/attack.py`.
+A curated subset of MITRE ATT&CK Enterprise version 20: technique identifiers, names,
+tactics and deprecation or revocation state. `athena/intel/attack.py` pins the file by
+version, source URL and SHA-256 and refuses to load it if any of them differ. It holds
+every technique Athena's detection, indicator, closeout and investigation work names,
+including each technique the CWE table below maps to.
 
 © 2026 The MITRE Corporation. This work is reproduced and distributed with the
 permission of The MITRE Corporation.
@@ -28,8 +28,8 @@ the `lookup_attack_technique` tool says so rather than guessing.
 
 ## Updating
 
-Change `attack_version` and `retrieved` in `techniques.toml` whenever a technique is
-added or re-checked, confirm each name and tactic against the live technique page, and
-keep the copyright line current with MITRE's terms of use. The tests in
+Add or re-check a technique in `attack-enterprise-v20.json` against the live technique
+page, then update the SHA-256 in `PIN` in `athena/intel/attack.py`, and keep the
+copyright line current with MITRE's terms of use. The tests in
 `tests/test_attack_catalogue.py` refuse a mapping row that names a technique the
 catalogue does not hold.

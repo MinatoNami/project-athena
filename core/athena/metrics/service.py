@@ -21,6 +21,7 @@ from athena.db.models import (
 
 MIN_FOR_RATE = 20
 MIN_FOR_LATENCY = 5
+MIN_FOR_PERCENTILE = 10
 
 
 class Status(StrEnum):
@@ -45,6 +46,7 @@ class Metric:
     lower_is_better: bool = False
     status: Status = Status.UNKNOWN
     note: str = ""
+    p90: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out = asdict(self)
@@ -284,17 +286,100 @@ def investigation_quality(session: Session) -> Metric:
     return m
 
 
+def _percentile(values: list[float], p: float) -> float:
+    ordered = sorted(values)
+    rank = p * (len(ordered) - 1)
+    low = int(rank)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+def _durations(m: Metric, durations: list[float], *, still_open: int, what: str) -> Metric:
+    m.denominator = len(durations)
+    waiting = (
+        f" {still_open} episodes are still open and are not counted; an open finding "
+        "is not a fast one."
+        if still_open
+        else ""
+    )
+    if m.denominator < MIN_FOR_LATENCY:
+        m.note = (
+            f"Only {m.denominator} findings have been {what}. Too few to describe "
+            f"a duration.{waiting}"
+        )
+        return m
+    days = [d / 86400 for d in durations]
+    m.value = round(_percentile(days, 0.5), 2)
+    if m.denominator >= MIN_FOR_PERCENTILE:
+        m.p90 = round(_percentile(days, 0.9), 2)
+        spread = f"Median {m.value} days, p90 {m.p90} days."
+    else:
+        spread = (
+            f"Median {m.value} days. Only {m.denominator} durations, too few for a p90."
+        )
+    m.note = f"{spread}{waiting}"
+    return _grade(m)
+
+
 def mean_time_to_remediation(session: Session) -> Metric:
+    from athena.findings.history import all_episodes
+
     m = Metric(
         id="mttr",
-        label="Mean time to remediation",
-        description="Confirmed finding to verified resolution.",
+        label="Time to remediation",
+        description="Finding opened to verified resolution, median and p90.",
         unit="days",
         lower_is_better=True,
-        denominator_label="findings taken from confirmed to verified resolution",
-        status=Status.NOT_IMPLEMENTED,
+        denominator_label="findings taken from open to verified resolution",
     )
-    m.note = "Nothing can be remediated yet. Arrives with approval and execution in M5."
+    episodes = all_episodes(session)
+    durations = [
+        (e.resolved_at - e.opened_at).total_seconds()
+        for e in episodes
+        if e.resolved_at is not None
+    ]
+    m = _durations(
+        m,
+        durations,
+        still_open=sum(1 for e in episodes if e.open),
+        what="taken to a verified resolution",
+    )
+    m.note = (
+        f"{m.note} Verified means a passing verification run after a change, or a "
+        "complete rescan that no longer saw it. A resolution without either is not counted."
+    ).strip()
+    return m
+
+
+def time_to_mitigate(session: Session) -> Metric:
+    from athena.findings.history import all_episodes
+
+    m = Metric(
+        id="time_to_mitigate",
+        label="Time to mitigate",
+        description="Finding opened to mitigated or resolved, median and p90.",
+        unit="days",
+        lower_is_better=True,
+        denominator_label="findings taken from open to mitigated or resolved",
+    )
+    episodes = all_episodes(session)
+    durations = [
+        (e.mitigated_at - e.opened_at).total_seconds()
+        for e in episodes
+        if e.mitigated_at is not None
+    ]
+    m = _durations(
+        m,
+        durations,
+        still_open=sum(1 for e in episodes if e.open and e.mitigated_at is None),
+        what="mitigated or resolved",
+    )
+    m.note = (
+        f"{m.note} Mitigation is the first applied change or successful executor playbook "
+        "step against the finding, a mitigated state, or a resolution. A change that was "
+        "rolled back, failed or cancelled does not count, and dismissals as a false "
+        "positive or an accepted risk are not mitigation."
+    ).strip()
     return m
 
 
@@ -372,6 +457,7 @@ def all_metrics(session: Session) -> list[dict[str, Any]]:
             investigation_quality,
             false_positive_rate,
             mean_time_to_remediation,
+            time_to_mitigate,
             patch_success_rate,
             suppression_durability,
             notification_precision,

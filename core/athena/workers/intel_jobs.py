@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -635,3 +636,229 @@ def correlate_stale(payload: dict[str, Any]) -> dict[str, Any]:
                 priority=4,
             )
     return {"status": "ok", "requeued": len(advisory_ids)}
+
+
+INDICATOR_PAGE = 500
+MISP_INITIAL_LOOKBACK_DAYS = 90
+STIX_MAX_BYTES = 64 << 20
+
+
+def _indicator_refused(source: str, reason: str) -> dict[str, Any]:
+    log.warning("intel.indicators_refused", source=source, reason=reason)
+    return {"status": "refused", "source": source, "reason": reason}
+
+
+def _sync_records(records: list[Any], counts: Counter[str], summary: Any) -> None:
+    from athena.intel.indicators import sync_record
+
+    with session_scope() as session:
+        for item in records:
+            summary.add(item)
+            if item.rejected:
+                counts.update(
+                    sync_record(
+                        session, item.source, item.source_ref, [],
+                        withdrawn_reason=f"no longer a supported indicator ({item.rejected})",
+                    )
+                )
+                continue
+            counts.update(
+                sync_record(
+                    session, item.source, item.source_ref, item.indicators,
+                    withdrawn_reason=item.withdrawn_reason,
+                )
+            )
+
+
+def _finish_indicator_poll(
+    name: str,
+    *,
+    counts: Counter[str],
+    summary: Any,
+    error: str | None,
+    cursor: str | None,
+    partial: bool = False,
+) -> dict[str, Any]:
+    with session_scope() as session:
+        record_source_result(
+            session, name=name, succeeded=error is None, advisories=counts["new"],
+            cursor=cursor, error=error,
+        )
+        if error is None and (summary.rejected or partial):
+            source = session.get(IntelSource, name)
+            notes = []
+            if partial:
+                notes.append("stopped at the per-poll limit; the rest follows next poll")
+            if summary.rejected:
+                rejected = sorted(summary.rejected.items())
+                notes.append("rejected: " + ", ".join(f"{k}={v}" for k, v in rejected))
+            source.last_error = "; ".join(notes)[:2000]
+    out = {
+        "status": "failed" if error else ("partial" if partial else "ok"),
+        "source": name,
+        **dict(counts),
+        "rejected": dict(summary.rejected),
+        "unknown_attack_ids": dict(summary.unknown_attack_ids),
+    }
+    if error:
+        out["error"] = error
+    log.info("intel.indicators", **{k: v for k, v in out.items() if k != "status"},
+             outcome=out["status"])
+    return out
+
+
+@handler("intel.poll.misp")
+def poll_misp(payload: dict[str, Any]) -> dict[str, Any]:
+    from datetime import timedelta
+
+    from athena.intel.indicator_sources import MISP, ParseSummary, parse_misp_attribute
+
+    settings = get_settings()
+    if not settings.misp_url or not settings.misp_api_key:
+        return _indicator_refused(MISP, "MISP is not configured")
+    if not settings.misp_url.lower().startswith("https://"):
+        return _indicator_refused(MISP, "the MISP URL must use https")
+    budget = int(payload.get("limit") or settings.misp_attributes_per_poll)
+
+    with session_scope() as session:
+        source = session.get(IntelSource, MISP)
+        cursor = source.cursor if source else None
+    initial = datetime.now(UTC) - timedelta(days=MISP_INITIAL_LOOKBACK_DAYS)
+    since = int(cursor) if cursor and cursor.isdigit() else int(initial.timestamp())
+
+    counts: Counter[str] = Counter()
+    summary = ParseSummary()
+    newest = since
+    seen = 0
+    error: str | None = None
+    drained = False
+    try:
+        with feeds.http_client(timeout=60.0) as client:
+            feeds.misp_version(client, settings.misp_url, settings.misp_api_key)
+            page = 1
+            while seen < budget:
+                attributes = feeds.fetch_misp_attributes(
+                    client, settings.misp_url, settings.misp_api_key,
+                    since=since, page=page, limit=INDICATOR_PAGE,
+                )
+                records = [parse_misp_attribute(a) for a in attributes]
+                _sync_records(records, counts, summary)
+                seen += len(attributes)
+                for item in records:
+                    if item.asserted_at:
+                        newest = max(newest, int(item.asserted_at.timestamp()))
+                if len(attributes) < INDICATOR_PAGE:
+                    drained = True
+                    break
+                page += 1
+    except feeds.FeedError as exc:
+        error = str(exc)
+
+    return _finish_indicator_poll(
+        MISP, counts=counts, summary=summary, error=error,
+        cursor=str(newest) if drained and error is None else None,
+        partial=error is None and not drained,
+    )
+
+
+@handler("intel.poll.opencti")
+def poll_opencti(payload: dict[str, Any]) -> dict[str, Any]:
+    from athena.intel.indicator_sources import OPENCTI, ParseSummary, parse_opencti_node
+
+    settings = get_settings()
+    if not settings.opencti_url or not settings.opencti_token:
+        return _indicator_refused(OPENCTI, "OpenCTI is not configured")
+    if not settings.opencti_url.lower().startswith("https://"):
+        return _indicator_refused(OPENCTI, "the OpenCTI URL must use https")
+    budget = int(payload.get("limit") or settings.opencti_indicators_per_poll)
+
+    with session_scope() as session:
+        source = session.get(IntelSource, OPENCTI)
+        since = source.cursor if source else None
+
+    counts: Counter[str] = Counter()
+    summary = ParseSummary()
+    newest = since
+    seen = 0
+    error: str | None = None
+    has_next = False
+    try:
+        with feeds.http_client(timeout=60.0) as client:
+            after = None
+            while True:
+                nodes, after, has_next = feeds.fetch_opencti_indicators(
+                    client, settings.opencti_url, settings.opencti_token,
+                    since=since, after=after, first=min(INDICATOR_PAGE, budget - seen),
+                )
+                records = [parse_opencti_node(n) for n in nodes]
+                _sync_records(records, counts, summary)
+                seen += len(nodes)
+                for node in nodes:
+                    stamp = node.get("updated_at")
+                    if isinstance(stamp, str) and (newest is None or stamp > newest):
+                        newest = stamp
+                if not has_next or seen >= budget or not nodes:
+                    break
+    except feeds.FeedError as exc:
+        error = str(exc)
+
+    return _finish_indicator_poll(
+        OPENCTI, counts=counts, summary=summary, error=error,
+        cursor=newest if error is None else None,
+        partial=error is None and has_next,
+    )
+
+
+@handler("intel.import.cisa_stix")
+def import_cisa_stix(payload: dict[str, Any]) -> dict[str, Any]:
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from athena.intel.indicator_sources import IndicatorRecord, ParseSummary
+    from athena.intel.stix import StixPatternError, parse_bundle
+
+    name = "cisa_stix"
+    settings = get_settings()
+    if not settings.stix_import_dir:
+        return _indicator_refused(name, "no STIX import directory is configured")
+    root = Path(settings.stix_import_dir).resolve()
+    requested = str(payload.get("file") or "")
+    target = (root / requested).resolve()
+    if not requested or not target.is_relative_to(root) or not target.is_file():
+        return _indicator_refused(name, "the file is not in the STIX import directory")
+    if target.stat().st_size > STIX_MAX_BYTES:
+        return _indicator_refused(name, f"the file is larger than {STIX_MAX_BYTES} bytes")
+
+    raw = target.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    counts: Counter[str] = Counter()
+    summary = ParseSummary()
+    try:
+        bundle = parse_bundle(json.loads(raw), source=name)
+    except (ValueError, StixPatternError) as exc:
+        return _finish_indicator_poll(
+            name, counts=counts, summary=summary, error=f"{target.name}: {exc}"[:500],
+            cursor=None,
+        )
+    summary.rejected.update(bundle.rejected)
+    summary.unknown_attack_ids.update(bundle.unknown_attack_ids)
+    records = [
+        IndicatorRecord(
+            source=name, source_ref=ref, indicators=items,
+            withdrawn_reason=bundle.withdrawn.get(ref),
+        )
+        for ref, items in bundle.records.items()
+    ]
+    for start in range(0, len(records), INDICATOR_PAGE):
+        _sync_records(records[start : start + INDICATOR_PAGE], counts, ParseSummary())
+    result = _finish_indicator_poll(
+        name, counts=counts, summary=summary, error=None, cursor=f"{target.name}@{digest[:16]}",
+    )
+    with session_scope() as session:
+        record(
+            session, actor="system:worker", action="INDICATORS_IMPORTED",
+            subject=f"stix:{target.name}",
+            detail={"sha256": digest, **{k: v for k, v in result.items() if k != "source"}},
+        )
+    return result

@@ -1,0 +1,2034 @@
+{
+ "name": "MITRE ATT&CK Enterprise",
+ "version": "20",
+ "source_url": "https://github.com/mitre-attack/attack-stix-data/raw/master/enterprise-attack/enterprise-attack-20.0.json",
+ "curated": true,
+ "note": "Curated subset of the ATT&CK v20 Enterprise catalogue covering the techniques Athena's detection, indicator and closeout work references, plus related breadth. A full refresh from the upstream STIX bundle replaces this file.",
+ "techniques": [
+  {
+   "id": "T1003",
+   "name": "OS Credential Dumping",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1003.001",
+   "name": "LSASS Memory",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1003.002",
+   "name": "Security Account Manager",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1003.003",
+   "name": "NTDS",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1003.004",
+   "name": "LSA Secrets",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1003.005",
+   "name": "Cached Domain Credentials",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1003.006",
+   "name": "DCSync",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1003.007",
+   "name": "Proc Filesystem",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1003.008",
+   "name": "/etc/passwd and /etc/shadow",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1005",
+   "name": "Data from Local System",
+   "tactics": [
+    "collection"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1014",
+   "name": "Rootkit",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1018",
+   "name": "Remote System Discovery",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1020",
+   "name": "Automated Exfiltration",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021",
+   "name": "Remote Services",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021.001",
+   "name": "Remote Desktop Protocol",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021.002",
+   "name": "SMB/Windows Admin Shares",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021.003",
+   "name": "Distributed Component Object Model",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021.004",
+   "name": "SSH",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021.005",
+   "name": "VNC",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021.006",
+   "name": "Windows Remote Management",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021.007",
+   "name": "Cloud Services",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1021.008",
+   "name": "Direct Cloud VM Connections",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027",
+   "name": "Obfuscated Files or Information",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.001",
+   "name": "Binary Padding",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.002",
+   "name": "Software Packing",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.003",
+   "name": "Steganography",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.004",
+   "name": "Compile After Delivery",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.005",
+   "name": "Indicator Removal from Tools",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.006",
+   "name": "HTML Smuggling",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.007",
+   "name": "Dynamic API Resolution",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.008",
+   "name": "Stripped Payloads",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.009",
+   "name": "Embedded Payloads",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.010",
+   "name": "Command Obfuscation",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.011",
+   "name": "Fileless Storage",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.012",
+   "name": "LNK Icon Smuggling",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1027.013",
+   "name": "Encrypted/Encoded File",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1036",
+   "name": "Masquerading",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1040",
+   "name": "Network Sniffing",
+   "tactics": [
+    "credential-access",
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1041",
+   "name": "Exfiltration Over C2 Channel",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1043",
+   "name": "Commonly Used Port",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": true,
+   "revoked": false
+  },
+  {
+   "id": "T1046",
+   "name": "Network Service Discovery",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1048",
+   "name": "Exfiltration Over Alternative Protocol",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1048.001",
+   "name": "Exfiltration Over Symmetric Encrypted Non-C2 Protocol",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1048.002",
+   "name": "Exfiltration Over Asymmetric Encrypted Non-C2 Protocol",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1048.003",
+   "name": "Exfiltration Over Unencrypted Non-C2 Protocol",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1053",
+   "name": "Scheduled Task/Job",
+   "tactics": [
+    "execution",
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1053.002",
+   "name": "At",
+   "tactics": [
+    "execution",
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1053.003",
+   "name": "Cron",
+   "tactics": [
+    "execution",
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1053.005",
+   "name": "Scheduled Task",
+   "tactics": [
+    "execution",
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1053.006",
+   "name": "Systemd Timers",
+   "tactics": [
+    "execution",
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1053.007",
+   "name": "Container Orchestration Job",
+   "tactics": [
+    "execution",
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1055",
+   "name": "Process Injection",
+   "tactics": [
+    "defense-evasion",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1057",
+   "name": "Process Discovery",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059",
+   "name": "Command and Scripting Interpreter",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.001",
+   "name": "PowerShell",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.002",
+   "name": "AppleScript",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.003",
+   "name": "Windows Command Shell",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.004",
+   "name": "Unix Shell",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.005",
+   "name": "Visual Basic",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.006",
+   "name": "Python",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.007",
+   "name": "JavaScript",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.008",
+   "name": "Network Device CLI",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.009",
+   "name": "Cloud API",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.010",
+   "name": "AutoHotKey & AutoIT",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.011",
+   "name": "Lua",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1059.012",
+   "name": "Hypervisor CLI",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1064",
+   "name": "Scripting",
+   "tactics": [
+    "defense-evasion",
+    "execution"
+   ],
+   "deprecated": true,
+   "revoked": false
+  },
+  {
+   "id": "T1068",
+   "name": "Exploitation for Privilege Escalation",
+   "tactics": [
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1070",
+   "name": "Indicator Removal",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1070.001",
+   "name": "Clear Windows Event Logs",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1070.002",
+   "name": "Clear Linux or Mac System Logs",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1070.003",
+   "name": "Clear Command History",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1070.004",
+   "name": "File Deletion",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1070.006",
+   "name": "Timestomp",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1071",
+   "name": "Application Layer Protocol",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1071.001",
+   "name": "Web Protocols",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1071.002",
+   "name": "File Transfer Protocols",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1071.003",
+   "name": "Mail Protocols",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1071.004",
+   "name": "DNS",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1071.005",
+   "name": "Publish/Subscribe Protocols",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1072",
+   "name": "Software Deployment Tools",
+   "tactics": [
+    "execution",
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1074",
+   "name": "Data Staged",
+   "tactics": [
+    "collection"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1078",
+   "name": "Valid Accounts",
+   "tactics": [
+    "defense-evasion",
+    "persistence",
+    "privilege-escalation",
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1078.001",
+   "name": "Default Accounts",
+   "tactics": [
+    "defense-evasion",
+    "persistence",
+    "privilege-escalation",
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1078.002",
+   "name": "Domain Accounts",
+   "tactics": [
+    "defense-evasion",
+    "persistence",
+    "privilege-escalation",
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1078.003",
+   "name": "Local Accounts",
+   "tactics": [
+    "defense-evasion",
+    "persistence",
+    "privilege-escalation",
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1078.004",
+   "name": "Cloud Accounts",
+   "tactics": [
+    "defense-evasion",
+    "persistence",
+    "privilege-escalation",
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1082",
+   "name": "System Information Discovery",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1083",
+   "name": "File and Directory Discovery",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1086",
+   "name": "PowerShell",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": true,
+   "revoked_by": "T1059.001"
+  },
+  {
+   "id": "T1087",
+   "name": "Account Discovery",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1090",
+   "name": "Proxy",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1095",
+   "name": "Non-Application Layer Protocol",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1098",
+   "name": "Account Manipulation",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1098.001",
+   "name": "Additional Cloud Credentials",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1098.002",
+   "name": "Additional Email Delegate Permissions",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1098.003",
+   "name": "Additional Cloud Roles",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1098.004",
+   "name": "SSH Authorized Keys",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1098.005",
+   "name": "Device Registration",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1098.006",
+   "name": "Additional Container Cluster Roles",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1098.007",
+   "name": "Additional Local or Domain Groups",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1102",
+   "name": "Web Service",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1105",
+   "name": "Ingress Tool Transfer",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1106",
+   "name": "Native API",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1110",
+   "name": "Brute Force",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1110.001",
+   "name": "Password Guessing",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1110.002",
+   "name": "Password Cracking",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1110.003",
+   "name": "Password Spraying",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1110.004",
+   "name": "Credential Stuffing",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1112",
+   "name": "Modify Registry",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1129",
+   "name": "Shared Modules",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1133",
+   "name": "External Remote Services",
+   "tactics": [
+    "persistence",
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1136",
+   "name": "Create Account",
+   "tactics": [
+    "persistence"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1136.001",
+   "name": "Local Account",
+   "tactics": [
+    "persistence"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1136.002",
+   "name": "Domain Account",
+   "tactics": [
+    "persistence"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1136.003",
+   "name": "Cloud Account",
+   "tactics": [
+    "persistence"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1140",
+   "name": "Deobfuscate/Decode Files or Information",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1189",
+   "name": "Drive-by Compromise",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1190",
+   "name": "Exploit Public-Facing Application",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1193",
+   "name": "Spearphishing Attachment",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": true,
+   "revoked_by": "T1566.001"
+  },
+  {
+   "id": "T1195",
+   "name": "Supply Chain Compromise",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1195.001",
+   "name": "Compromise Software Dependencies and Development Tools",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1195.002",
+   "name": "Compromise Software Supply Chain",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1195.003",
+   "name": "Compromise Hardware Supply Chain",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1199",
+   "name": "Trusted Relationship",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1203",
+   "name": "Exploitation for Client Execution",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1204",
+   "name": "User Execution",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1204.001",
+   "name": "Malicious Link",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1204.002",
+   "name": "Malicious File",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1204.003",
+   "name": "Malicious Image",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1210",
+   "name": "Exploitation of Remote Services",
+   "tactics": [
+    "lateral-movement"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1212",
+   "name": "Exploitation for Credential Access",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1218",
+   "name": "System Binary Proxy Execution",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1219",
+   "name": "Remote Access Tools",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1219.001",
+   "name": "IDE Tunneling",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1219.002",
+   "name": "Remote Desktop Software",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1219.003",
+   "name": "Remote Access Hardware",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1485",
+   "name": "Data Destruction",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1486",
+   "name": "Data Encrypted for Impact",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1489",
+   "name": "Service Stop",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1490",
+   "name": "Inhibit System Recovery",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1496",
+   "name": "Resource Hijacking",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1497",
+   "name": "Virtualization/Sandbox Evasion",
+   "tactics": [
+    "defense-evasion",
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1499",
+   "name": "Endpoint Denial of Service",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1499.004",
+   "name": "Application or System Exploitation",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1505",
+   "name": "Server Software Component",
+   "tactics": [
+    "persistence"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1505.003",
+   "name": "Web Shell",
+   "tactics": [
+    "persistence"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1525",
+   "name": "Implant Internal Image",
+   "tactics": [
+    "persistence"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1528",
+   "name": "Steal Application Access Token",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1530",
+   "name": "Data from Cloud Storage",
+   "tactics": [
+    "collection"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1531",
+   "name": "Account Access Removal",
+   "tactics": [
+    "impact"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1537",
+   "name": "Transfer Data to Cloud Account",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1538",
+   "name": "Cloud Service Dashboard",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1539",
+   "name": "Steal Web Session Cookie",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1543",
+   "name": "Create or Modify System Process",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1543.001",
+   "name": "Launch Agent",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1543.002",
+   "name": "Systemd Service",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1543.003",
+   "name": "Windows Service",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1543.004",
+   "name": "Launch Daemon",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1543.005",
+   "name": "Container Service",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1546",
+   "name": "Event Triggered Execution",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1546.004",
+   "name": "Unix Shell Configuration Modification",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1547",
+   "name": "Boot or Logon Autostart Execution",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1547.001",
+   "name": "Registry Run Keys / Startup Folder",
+   "tactics": [
+    "persistence",
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1548",
+   "name": "Abuse Elevation Control Mechanism",
+   "tactics": [
+    "privilege-escalation",
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1548.003",
+   "name": "Sudo and Sudo Caching",
+   "tactics": [
+    "privilege-escalation",
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552",
+   "name": "Unsecured Credentials",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552.001",
+   "name": "Credentials In Files",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552.002",
+   "name": "Credentials in Registry",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552.003",
+   "name": "Shell History",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552.004",
+   "name": "Private Keys",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552.005",
+   "name": "Cloud Instance Metadata API",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552.006",
+   "name": "Group Policy Preferences",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552.007",
+   "name": "Container API",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1552.008",
+   "name": "Chat Messages",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1555",
+   "name": "Credentials from Password Stores",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1556",
+   "name": "Modify Authentication Process",
+   "tactics": [
+    "credential-access",
+    "defense-evasion",
+    "persistence"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1557",
+   "name": "Adversary-in-the-Middle",
+   "tactics": [
+    "credential-access",
+    "collection"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1558",
+   "name": "Steal or Forge Kerberos Tickets",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1560",
+   "name": "Archive Collected Data",
+   "tactics": [
+    "collection"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562",
+   "name": "Impair Defenses",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.001",
+   "name": "Disable or Modify Tools",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.002",
+   "name": "Disable Windows Event Logging",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.003",
+   "name": "Impair Command History Logging",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.004",
+   "name": "Disable or Modify System Firewall",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.006",
+   "name": "Indicator Blocking",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.007",
+   "name": "Disable or Modify Cloud Firewall",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.008",
+   "name": "Disable or Modify Cloud Logs",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.009",
+   "name": "Safe Mode Boot",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.010",
+   "name": "Downgrade Attack",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.011",
+   "name": "Spoof Security Alerting",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1562.012",
+   "name": "Disable or Modify Linux Audit System",
+   "tactics": [
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1566",
+   "name": "Phishing",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1566.001",
+   "name": "Spearphishing Attachment",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1566.002",
+   "name": "Spearphishing Link",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1566.003",
+   "name": "Spearphishing via Service",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1566.004",
+   "name": "Spearphishing Voice",
+   "tactics": [
+    "initial-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1567",
+   "name": "Exfiltration Over Web Service",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1567.001",
+   "name": "Exfiltration to Code Repository",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1567.002",
+   "name": "Exfiltration to Cloud Storage",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1567.003",
+   "name": "Exfiltration to Text Storage Sites",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1567.004",
+   "name": "Exfiltration Over Webhook",
+   "tactics": [
+    "exfiltration"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1568",
+   "name": "Dynamic Resolution",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1572",
+   "name": "Protocol Tunneling",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1573",
+   "name": "Encrypted Channel",
+   "tactics": [
+    "command-and-control"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1574",
+   "name": "Hijack Execution Flow",
+   "tactics": [
+    "persistence",
+    "privilege-escalation",
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1574.006",
+   "name": "Dynamic Linker Hijacking",
+   "tactics": [
+    "persistence",
+    "privilege-escalation",
+    "defense-evasion"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1580",
+   "name": "Cloud Infrastructure Discovery",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1588",
+   "name": "Obtain Capabilities",
+   "tactics": [
+    "resource-development"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1595",
+   "name": "Active Scanning",
+   "tactics": [
+    "reconnaissance"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1606",
+   "name": "Forge Web Credentials",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1609",
+   "name": "Container Administration Command",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1610",
+   "name": "Deploy Container",
+   "tactics": [
+    "defense-evasion",
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1611",
+   "name": "Escape to Host",
+   "tactics": [
+    "privilege-escalation"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1613",
+   "name": "Container and Resource Discovery",
+   "tactics": [
+    "discovery"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1648",
+   "name": "Serverless Execution",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1649",
+   "name": "Steal or Forge Authentication Certificates",
+   "tactics": [
+    "credential-access"
+   ],
+   "deprecated": false,
+   "revoked": false
+  },
+  {
+   "id": "T1651",
+   "name": "Cloud Administration Command",
+   "tactics": [
+    "execution"
+   ],
+   "deprecated": false,
+   "revoked": false
+  }
+ ]
+}

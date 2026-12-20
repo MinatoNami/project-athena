@@ -9,6 +9,8 @@ from sqlalchemy import select
 from athena.db.models import Asset, Finding, IntelSource, Vulnerability
 from athena.metrics import all_metrics, sla_report
 from athena.metrics.service import (
+    MIN_FOR_LATENCY,
+    MIN_FOR_PERCENTILE,
     MIN_FOR_RATE,
     Status,
     detection_latency,
@@ -16,6 +18,7 @@ from athena.metrics.service import (
     investigation_quality,
     mean_time_to_remediation,
     patch_success_rate,
+    time_to_mitigate,
 )
 
 pytestmark = pytest.mark.usefixtures("engine")
@@ -26,7 +29,7 @@ def _by_id(session):
 
 
 def test_unbuilt_features_report_as_unimplemented_never_as_zero(session):
-    for metric in (mean_time_to_remediation(session), patch_success_rate(session)):
+    for metric in (patch_success_rate(session),):
         assert metric.status is Status.NOT_IMPLEMENTED
         assert metric.value is None, "an unbuilt feature must not report a number"
         assert metric.note, "it must say why"
@@ -205,3 +208,156 @@ def test_a_withdrawn_advisory_is_not_late(session):
     session.flush()
     after = next(b for b in sla_report(session)["bands"] if b["band"] == "critical")
     assert (after["open"], after["late"]) == (before["open"], before["late"])
+
+
+def _closed_episode(session, *, days_open: float, mitigate: bool = False):
+    from athena.audit import record
+    from athena.findings.kinds import FindingSpec, Subject, record_finding, resolve_absent
+
+    asset = Asset(
+        kind="host", identity_key=f"m:{uuid.uuid4()}", display_name="mttr-host",
+        tier="production", exposure="internal", last_inventoried_at=datetime.now(UTC),
+    )
+    session.add(asset)
+    session.flush()
+    subject = Subject(asset_id=asset.id)
+    finding, _ = record_finding(
+        session,
+        FindingSpec(kind="misconfiguration", subject=subject, key="r", title="t", severity="high"),
+    )
+    finding.first_seen = datetime.now(UTC) - timedelta(days=days_open)
+    session.flush()
+    if mitigate:
+        record(
+            session, actor="system:test", action="FINDING_MITIGATED",
+            subject=f"finding:{finding.id}", detail={},
+        )
+    else:
+        resolve_absent(
+            session, kind="misconfiguration", subject=subject, present=set(), complete=True
+        )
+    return finding
+
+
+def test_mttr_refuses_a_number_over_too_few_resolutions(session):
+    before = mean_time_to_remediation(session).denominator
+    _closed_episode(session, days_open=3)
+    m = mean_time_to_remediation(session)
+    assert m.denominator == before + 1
+    if m.denominator < MIN_FOR_LATENCY:
+        assert m.value is None
+        assert m.status is Status.UNKNOWN
+        assert "Too few" in m.note
+
+
+def test_mttr_reports_median_and_p90_once_there_is_enough_data(session):
+    for days in range(1, MIN_FOR_PERCENTILE + 1):
+        _closed_episode(session, days_open=days)
+    m = mean_time_to_remediation(session)
+    assert m.denominator >= MIN_FOR_PERCENTILE
+    assert m.value is not None and m.value > 0
+    assert m.p90 is not None and m.p90 >= m.value
+    assert m.status is Status.NO_TARGET
+    assert "p90" in m.note
+
+
+def test_an_open_finding_is_not_counted_as_a_fast_one(session):
+    before = mean_time_to_remediation(session).denominator
+    from athena.findings.kinds import FindingSpec, Subject, record_finding
+
+    asset = Asset(
+        kind="host", identity_key=f"m:{uuid.uuid4()}", display_name="open-host",
+        tier="production", exposure="internal", last_inventoried_at=datetime.now(UTC),
+    )
+    session.add(asset)
+    session.flush()
+    record_finding(
+        session,
+        FindingSpec(
+            kind="exposure", subject=Subject(asset_id=asset.id), key="k", title="t",
+            severity="low",
+        ),
+    )
+    assert mean_time_to_remediation(session).denominator == before
+
+
+def test_time_to_mitigate_counts_mitigation_and_resolution_but_not_dismissal(session):
+    from athena.audit import record
+    from athena.findings.kinds import FindingSpec, Subject, record_finding
+
+    before = time_to_mitigate(session).denominator
+    before_mttr = mean_time_to_remediation(session).denominator
+    _closed_episode(session, days_open=2, mitigate=True)
+    _closed_episode(session, days_open=4)
+    asset = Asset(
+        kind="host", identity_key=f"m:{uuid.uuid4()}", display_name="fp-host",
+        tier="production", exposure="internal", last_inventoried_at=datetime.now(UTC),
+    )
+    session.add(asset)
+    session.flush()
+    dismissed, _ = record_finding(
+        session,
+        FindingSpec(
+            kind="exposure", subject=Subject(asset_id=asset.id), key="k", title="t",
+            severity="low",
+        ),
+    )
+    record(
+        session, actor="system:test", action="FINDING_STATE_CHANGED",
+        subject=f"finding:{dismissed.id}", detail={"to_state": "false_positive"},
+    )
+    m = time_to_mitigate(session)
+    assert m.denominator == before + 2
+    assert mean_time_to_remediation(session).denominator == before_mttr + 1
+    if m.denominator < MIN_FOR_LATENCY:
+        assert m.value is None
+
+
+def test_episode_arithmetic_handles_regression_and_dismissal():
+    from athena.findings.history import Transition, episodes
+
+    fid = uuid.uuid4()
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def at(days, state, *, verified=False, action="X"):
+        return Transition(fid, days, t0 + timedelta(days=days), action, state, verified)
+
+    history = [
+        at(1, "mitigated"),
+        at(2, "resolved", verified=True, action="FINDING_RESOLVED"),
+        at(5, "regressed"),
+        at(6, "resolved", verified=False),
+        at(7, "false_positive"),
+        at(9, "regressed"),
+    ]
+    out = episodes(t0, fid, history)
+    assert [(e.opened_at - t0).days for e in out] == [0, 5, 9]
+    assert (out[0].mitigated_at - t0).days == 1
+    assert (out[0].resolved_at - t0).days == 2
+    assert out[1].resolved_at is None and out[1].dismissed_at is not None
+    assert (out[1].mitigated_at - t0).days == 6
+    assert out[2].open
+
+
+def test_an_unverified_resolution_is_not_a_remediation():
+    from athena.findings.history import Transition, episodes
+
+    fid = uuid.uuid4()
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    out = episodes(t0, fid, [Transition(fid, 1, t0 + timedelta(days=1), "X", "resolved", False)])
+    assert len(out) == 1
+    assert out[0].open
+    assert out[0].mitigated_at is not None
+
+
+def test_percentiles_interpolate_like_postgres():
+    from athena.metrics.service import _percentile
+
+    assert _percentile([1.0], 0.9) == 1.0
+    assert _percentile([1.0, 2.0, 3.0, 4.0], 0.5) == 2.5
+    assert round(_percentile([float(i) for i in range(1, 11)], 0.9), 2) == 9.1
+
+
+def test_the_metrics_list_includes_remediation_speed(session):
+    ids = set(_by_id(session))
+    assert {"mttr", "time_to_mitigate"} <= ids

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from athena.approvals.connector_plans import FINDING_TABLES, OBSERVED_ACTIONS
 from athena.approvals.controls import STALE_REVISION, staleness
 from athena.approvals.host_plans import PIN_PACKAGE, HostPlanError
-from athena.approvals.plans import WORKSPACE_ACTIONS
+from athena.approvals.plans import RUNTIME_POLICY_ACTIONS, WORKSPACE_ACTIONS
 from athena.approvals.records import as_dict as record_dict
 from athena.approvals.records import create_change_record
 from athena.db.models import Finding, PatchWorkspace
@@ -217,6 +217,8 @@ def propose_from_plan(
 ) -> uuid.UUID:
     if action in WORKSPACE_ACTIONS:
         raise ValueError(f"{action} is proposed from its patch workspace")
+    if action in RUNTIME_POLICY_ACTIONS:
+        raise ValueError(f"{action} is requested from its runtime policy")
     if rollout_stage not in ROLLOUT_STAGES:
         raise ValueError("rollout_stage is single, canary or fleet")
     if (rollout_stage == "single") != (rollout_group is None):
@@ -251,6 +253,48 @@ def propose_from_plan(
         diff=None,
         rollout_group=rollout_group,
         rollout_stage=rollout_stage,
+        requested_by=requested_by,
+    )
+
+
+def propose_from_runtime_policy(
+    session: Session,
+    *,
+    action: str,
+    target: str,
+    parameters: Mapping[str, Any],
+    finding_id: uuid.UUID | None,
+    requester_id: uuid.UUID,
+    requested_by: str,
+    evidence: list[dict[str, Any]],
+) -> uuid.UUID:
+    if action not in RUNTIME_POLICY_ACTIONS:
+        raise ValueError(f"{action} is not a runtime policy action")
+    finding = session.get(Finding, finding_id) if finding_id is not None else None
+    created = create_change_record(
+        session,
+        action=action,
+        target=target,
+        parameters=parameters,
+        requester_id=requester_id,
+        finding_id=finding.id if finding is not None else None,
+        advisory_revision=finding.advisory_revision if finding is not None else None,
+    )
+    return _insert(
+        session,
+        record_id=created["id"],
+        source="planner",
+        workspace_id=None,
+        summary=f"{action} {parameters['policy_name']} v{parameters['policy_version']} "
+        f"({parameters['mode']}) on {target}",
+        evidence=[
+            *_finding_evidence(finding),
+            *evidence,
+            {"kind": "dry_run", "digest": created["dry_run_digest"], "planner": action},
+        ],
+        diff=None,
+        rollout_group=None,
+        rollout_stage="single",
         requested_by=requested_by,
     )
 
