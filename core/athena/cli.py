@@ -403,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
             "    athena worker      queue consumer\n"
             "    athena scheduler   periodic work (leader-elected)\n"
             "    athena egress-proxy allowlisting proxy for networked scanner sandboxes\n"
+            "    athena sandbox-runner the only service that launches scanner sandboxes\n"
             "    athena migrate     apply database migrations\n"
             "    athena bootstrap   mint a single-use admin bootstrap token\n"
             "    athena node-token  mint a single-use node enrolment token\n"
@@ -414,7 +415,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
     for name in (
-        "serve", "worker", "scheduler", "egress-proxy", "migrate", "bootstrap", "doctor", "keygen"
+        "serve",
+        "worker",
+        "scheduler",
+        "egress-proxy",
+        "sandbox-runner",
+        "migrate",
+        "bootstrap",
+        "doctor",
+        "keygen",
     ):
         sub.add_parser(name)
     node_token = sub.add_parser("node-token")
@@ -452,6 +461,12 @@ def main(argv: list[str] | None = None) -> int:
         from athena.scanners.egress_proxy import run as run_egress_proxy
 
         run_egress_proxy()
+        return 0
+
+    if args.command == "sandbox-runner":
+        from athena.scanners.sandbox_runner import run as run_sandbox_runner
+
+        run_sandbox_runner()
         return 0
 
     if args.command == "node-token":
