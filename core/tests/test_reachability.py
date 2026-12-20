@@ -321,3 +321,28 @@ def test_not_reachable_analysis_is_not_established_as_a_fact(worker_session):
     after = _load(str(finding.id))
     assert "reachable_in_code" not in after["established"]
     assert before["fingerprint"] != after["fingerprint"]
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("order", [(REACHABLE, NOT_REACHABLE), (NOT_REACHABLE, REACHABLE)])
+def test_two_manifests_with_conflicting_analyses_stay_reachable_in_either_order(session, order):
+    asset, component, vulnerability, finding = _estate(session)
+    observations = [
+        ReachabilityObservation(
+            ecosystem="golang",
+            package=component.name,
+            version=component.version,
+            ids=(vulnerability.id,),
+            status=status,
+            source="osv-scanner",
+            analysed=(vulnerability.id,),
+            source_path=f"/src/{i}/go.mod",
+        )
+        for i, status in enumerate(order)
+    ]
+    record_reachability(session, asset=asset, observations=observations)
+    answer = reachability_for(
+        session, asset_id=asset.id, component_id=component.id, vulnerability_id=vulnerability.id
+    )
+    assert answer["status"] == REACHABLE
+    assert len(answer["analyses"]) == 2

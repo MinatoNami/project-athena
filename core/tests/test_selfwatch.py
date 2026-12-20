@@ -460,6 +460,54 @@ def test_the_scheduled_run_seeds_first_then_alerts_once_on_new_buckets(session, 
     assert baseline.version == 3
 
 
+def test_a_record_committed_after_its_bucket_was_evaluated_is_reconciled_once(session, clean):
+    from athena.db.models import EgressLog
+
+    epoch = _epoch()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3))
+    session.add(
+        EgressLog(
+            at=epoch - timedelta(minutes=30),
+            purpose="investigation",
+            endpoint="https://llm.internal/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    run(session, now=epoch + timedelta(minutes=1), config=config)
+    session.commit()
+    evaluated = run(session, now=epoch + timedelta(hours=1, minutes=1), config=config)
+    session.commit()
+    assert evaluated["evaluated"] == 1 and evaluated["drift"] == 0
+
+    session.add(
+        EgressLog(
+            at=epoch + timedelta(minutes=10),
+            purpose="investigation",
+            endpoint="https://late.example/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    reconciled = run(session, now=epoch + timedelta(hours=1, minutes=20), config=config)
+    session.commit()
+    assert reconciled["buckets"] == 0 and reconciled["drift"] == 1 and reconciled["high"] == 1
+
+    again = run(session, now=epoch + timedelta(hours=1, minutes=40), config=config)
+    session.commit()
+    assert again["drift"] == 0
+    count = session.execute(
+        text("SELECT count(*) FROM selfwatch_drift WHERE kind = :k"), {"k": NEW_DESTINATION}
+    ).scalar_one()
+    assert count == 1
+
+
 def test_the_selfwatch_job_is_registered_scheduled_and_not_user_enqueueable():
     import athena.workers.worker  # noqa: F401
     from athena.api.routers.jobs import USER_ENQUEUEABLE

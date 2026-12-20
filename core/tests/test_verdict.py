@@ -197,3 +197,36 @@ def test_the_established_facts_cannot_themselves_justify_dismissal():
         established={"component_present": True, "version_in_range": True},
     )
     assert verdict.verdict == "uncertain"
+
+
+def _evidence_reply(signal: str, value: bool):
+    return _reply(
+        verdict="not_applicable",
+        signals={signal: {"value": value, "confidence": 0.9, "evidence": ["evidence:q1"]}},
+    )
+
+
+def test_a_truncated_evidence_result_cannot_support_an_absence_dismissal():
+    verdict = parse_verdict(
+        _evidence_reply("vulnerable_feature_enabled", False),
+        tools_called={"evidence:q1"},
+        incomplete_evidence=frozenset({"evidence:q1"}),
+    )
+    assert verdict.verdict == "uncertain"
+
+
+def test_a_complete_evidence_result_still_supports_an_absence_dismissal():
+    verdict = parse_verdict(
+        _evidence_reply("vulnerable_feature_enabled", False),
+        tools_called={"evidence:q1"},
+    )
+    assert verdict.verdict == "not_applicable"
+
+
+def test_a_positive_observation_from_a_partial_result_stays_usable():
+    verdict = parse_verdict(
+        _evidence_reply("compensating_controls", True),
+        tools_called={"evidence:q1"},
+        incomplete_evidence=frozenset({"evidence:q1"}),
+    )
+    assert verdict.verdict == "not_applicable"

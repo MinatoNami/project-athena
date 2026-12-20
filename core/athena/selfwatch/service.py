@@ -33,6 +33,7 @@ FEATURE_SPIKE = "feature_spike"
 NEW_DESTINATION = "new_destination"
 GRANT_REQUEST = "grant_request"
 UNREGISTERED_TOOL = "unregistered_tool"
+RECONCILE = 2 * BUCKET
 
 
 @dataclass(frozen=True)
@@ -364,16 +365,17 @@ def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, An
     )
     hours = int(config.window / BUCKET)
     pending = [b for b in (start + i * BUCKET for i in range(hours)) if b not in computed]
+    recheck = sorted(b for b in computed if b >= end - RECONCILE)
     raised: list[Drift] = []
     evaluated = 0
-    if pending:
-        observed = collect(session, pending[0], end)
+    if pending or recheck:
+        observed = collect(session, min([*pending, *recheck]), end)
         evaluate_from = end - config.lookback
-        for bucket in pending:
+        for bucket in [*pending, *recheck]:
             observation = observed.get(bucket) or Observation()
             if seeded and bucket >= evaluate_from:
                 raised.extend(evaluate_bucket(session, bucket, observation, config))
-                evaluated += 1
+                evaluated += bucket in pending
             else:
                 seed_bucket(session, bucket, observation)
     store_baselines(
@@ -391,6 +393,7 @@ def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, An
         "buckets": len(pending),
         "evaluated": evaluated,
         "seeded_only": len(pending) - evaluated,
+        "reconciled": len(recheck),
         "drift": len(raised),
         "high": sum(1 for d in raised if d.severity == HIGH),
     }

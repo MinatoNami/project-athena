@@ -105,6 +105,7 @@ def parse_verdict(
     tools_called: set[str],
     established: dict[str, Any] | None = None,
     advisory_describes_flaw: bool = True,
+    incomplete_evidence: frozenset[str] = frozenset(),
 ) -> Verdict:
     established = established or {}
     if not isinstance(payload, dict):
@@ -185,7 +186,7 @@ def parse_verdict(
         )
         verdict, verdict_confidence = "uncertain", min(verdict_confidence, 0.3)
 
-    if verdict == "not_applicable" and not _supports_dismissal(signals):
+    if verdict == "not_applicable" and not _supports_dismissal(signals, incomplete_evidence):
         corrections.append(
             "verdict was not_applicable, but no signal survived that establishes it — "
             "forced to uncertain"
@@ -212,10 +213,18 @@ def _system_signal(established: dict[str, Any], name: str) -> Signal:
     return Signal(value=established[name], confidence=1.0, evidence=["system of record"])
 
 
-def _supports_dismissal(signals: dict[str, Signal]) -> bool:
+def _supports_dismissal(
+    signals: dict[str, Signal], incomplete_evidence: frozenset[str] = frozenset()
+) -> bool:
+    def complete_support(signal: Signal) -> bool:
+        if signal.value is not False:
+            return True
+        return any(cite not in incomplete_evidence for cite in signal.evidence)
+
     return any(
         (signal := signals.get(name)) is not None
         and signal.confidence > 0.0
         and signal.value in accepted
+        and complete_support(signal)
         for name, accepted in DISMISSING.items()
     )

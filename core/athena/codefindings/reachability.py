@@ -235,17 +235,22 @@ def record_reachability(
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
         .where(Finding.asset_id == asset.id, Finding.kind == VULNERABILITY)
     ).all()
+    by_finding: dict[Any, tuple[Finding, list[ReachabilityObservation]]] = {}
     for observation in observations:
         targets = [f for f, c, v in rows if _matches(observation, c, v)]
         if not targets:
             counts["unmatched"] += 1
             continue
         for finding in targets:
+            by_finding.setdefault(finding.id, (finding, []))[1].append(observation)
+    for finding, matched in by_finding.values():
+        for source in {o.source for o in matched}:
             session.query(Evidence).filter(
                 Evidence.finding_id == finding.id,
                 Evidence.kind == EVIDENCE_KIND,
-                Evidence.source_ref == observation.source,
+                Evidence.source_ref == source,
             ).delete(synchronize_session=False)
+        for observation in matched:
             session.add(_evidence(finding, observation, tool_version=tool_version))
             counts["matched"] += 1
             counts[observation.status] += 1

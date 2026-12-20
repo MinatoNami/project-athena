@@ -300,6 +300,7 @@ def investigate(
     started = time.monotonic()
     result = Investigation(verdict=None)
     tools_called: set[str] = set()
+    incomplete_evidence: frozenset[str] = frozenset()
     transcript: list[str] = []
     if scope is None:
         scope = InvestigationScope.for_finding(
@@ -353,6 +354,11 @@ def investigate(
             f"evidence:{r.get('query_id')}"
             for r in evidence_results
             if r.get("status") in ("ok", "incomplete") and isinstance(r.get("query_id"), str)
+        )
+        incomplete_evidence = frozenset(
+            f"evidence:{r.get('query_id')}"
+            for r in evidence_results
+            if r.get("status") == "incomplete" and isinstance(r.get("query_id"), str)
         )
     result.prompt_hash = hashlib.sha256(
         (SYSTEM_PROMPT + question).encode("utf-8")
@@ -429,7 +435,7 @@ def investigate(
                 observation = f"{name} failed: {exc}"
             result.tool_calls.append(
                 {"step": step, "tool": name, "arguments": arguments,
-                 "ok": name in tools_called}
+                 "ok": name in tools_called, "policy": decision.audit_detail()}
             )
             transcript.append(f"Called {name}:\n{observation}")
             continue
@@ -443,6 +449,7 @@ def investigate(
                     "untrusted_instructions": result.untrusted_instructions(),
                 },
                 advisory_describes_flaw=advisory_describes_flaw,
+                incomplete_evidence=incomplete_evidence,
             )
             result.stopped_because = "verdict produced"
             break

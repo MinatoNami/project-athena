@@ -8,13 +8,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, text
+from sqlalchemy import column, delete, exists, select, table, text
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, administer_with_step_up, can_operate, can_read, db
 from athena.api.idempotency import withhold_from_replay
 from athena.audit import record, record_isolated
-from athena.db.models import Node, NodeEnrolmentToken, NodeNonce, NodeTask
+from athena.db.models import EvidenceRequestRecord, Node, NodeEnrolmentToken, NodeNonce, NodeTask
 from athena.nodes.keys import task_signing_key, task_signing_public_key
 from athena.nodes.protocol import (
     CAPABILITIES,
@@ -29,6 +30,8 @@ from athena.nodes.protocol import (
 )
 
 router = APIRouter(prefix="/nodes", tags=["nodes"])
+
+investigation_hold = table("investigation_hold", column("finding_id", PG_UUID(as_uuid=True)))
 
 ENROLMENT_TTL = timedelta(minutes=15)
 MAX_NODE_REQUEST_BYTES = 32 * 1024 * 1024
@@ -260,22 +263,28 @@ async def authenticated_node(
 @router.get("/tasks")
 def poll_tasks(node: Node = Depends(authenticated_node), session: Session = Depends(db)) -> dict:
     now = datetime.now(UTC)
-    pending = session.execute(
-        select(NodeTask)
-        .where(
-            NodeTask.node_id == node.id,
-            NodeTask.completed_at.is_(None),
-            NodeTask.expires_at > now,
+    from athena.control import is_halted
+
+    query = select(NodeTask).where(
+        NodeTask.node_id == node.id,
+        NodeTask.completed_at.is_(None),
+        NodeTask.expires_at > now,
+    )
+    if is_halted(session):
+        query = query.where(NodeTask.capability != EVIDENCE_CAPABILITY)
+    else:
+        query = query.where(
+            ~exists(
+                select(1)
+                .select_from(EvidenceRequestRecord)
+                .join(
+                    investigation_hold,
+                    investigation_hold.c.finding_id == EvidenceRequestRecord.finding_id,
+                )
+                .where(EvidenceRequestRecord.node_task_id == NodeTask.id)
+            )
         )
-        .order_by(NodeTask.issued_at)
-        .limit(10)
-    ).scalars().all()
-
-    if any(task.capability == EVIDENCE_CAPABILITY for task in pending):
-        from athena.control import is_halted
-
-        if is_halted(session):
-            pending = [task for task in pending if task.capability != EVIDENCE_CAPABILITY]
+    pending = session.execute(query.order_by(NodeTask.issued_at).limit(10)).scalars().all()
 
     key = task_signing_key()
     envelopes = []

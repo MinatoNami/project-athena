@@ -341,6 +341,26 @@ def test_a_paused_investigation_holds_its_requests(estate):
     assert _tasks(estate) == []
 
 
+@pytestmark_db
+def test_a_task_created_before_a_finding_pause_is_withheld_until_resume(estate, monkeypatch):
+    from athena.api.routers import nodes
+    from athena.control import pause_investigation, resume_investigation
+    from athena.nodes.dispatch import enqueue_collection
+
+    assert _file(estate).status == "dispatched"
+    enqueue_collection(estate.session, estate.node, capabilities=["get_system_info"])
+    estate.session.flush()
+    monkeypatch.setattr(nodes, "task_signing_key", Ed25519PrivateKey.generate)
+
+    pause_investigation(estate.session, estate.finding.id, actor="test")
+    envelopes = nodes.poll_tasks(node=estate.node, session=estate.session)["tasks"]
+    assert [e["capability"] for e in envelopes] == ["get_system_info"]
+
+    resume_investigation(estate.session, estate.finding.id)
+    envelopes = nodes.poll_tasks(node=estate.node, session=estate.session)["tasks"]
+    assert EVIDENCE_CAPABILITY in [e["capability"] for e in envelopes]
+
+
 @pytest.fixture
 def ingest_session(estate, monkeypatch):
     import athena.workers.investigate as investigate
