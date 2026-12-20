@@ -107,9 +107,14 @@ class Settings(BaseSettings):
         "alpine/git:v2.54.1"
         "@sha256:29cff25811f790b9f72fc266bf8009a5a911714c0e03c31c47339c50909d9aef"
     )
+    prowler_image: str = (
+        "prowlercloud/prowler:5.53.0"
+        "@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    )
 
     @field_validator(
-        "gitleaks_image", "trivy_image", "syft_image", "git_image", mode="before"
+        "gitleaks_image", "trivy_image", "syft_image", "git_image", "prowler_image",
+        mode="before",
     )
     @classmethod
     def _blank_image_means_default(cls, value: Any, info: Any) -> Any:
