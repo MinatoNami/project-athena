@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from athena_executor.config import ExecutorSettings
+from athena_executor.credentials import SealedCredentialStore, context_factory
 from athena_executor.grants import GrantVerifier
 from athena_executor.registry import default_registry
 from athena_executor.service import Executor, FinalizationLost
@@ -56,15 +57,24 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle)
     signal.signal(signal.SIGINT, handle)
 
-    log.info("executor.start", verifier_ready=verifier.ready, actions=sorted(registry.names()))
+    credential_key = settings.credential_key()
+    log.info(
+        "executor.start",
+        verifier_ready=verifier.ready,
+        actions=sorted(registry.names()),
+        sealed_credentials=credential_key is not None,
+        egress=bool(settings.egress_proxy),
+    )
     if not verifier.ready:
         log.error("executor.no_grant_key")
         return 1
 
     engine = create_engine(settings.database_url(), pool_pre_ping=True, pool_size=2)
+    store = SealedCredentialStore(engine, credential_key) if credential_key else None
+    contexts = context_factory(store, settings.egress_proxy)
     try:
         serve(
-            Executor(engine, verifier, registry),
+            Executor(engine, verifier, registry, contexts=contexts),
             poll_interval=settings.poll_interval_seconds,
             stop=_stop,
         )

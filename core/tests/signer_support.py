@@ -14,6 +14,9 @@ from athena_signer import cbor
 from athena_signer.canonical import b64url_encode, sha256_hex
 from athena_signer.webauthn import EDDSA, ES256, RelyingParty
 
+API_SECRET = b"a" * 48
+WORKER_SECRET = b"w" * 48
+
 RP_ID = "athena.test"
 ORIGIN = "https://athena.test"
 RELYING_PARTY = RelyingParty(rp_id=RP_ID, origins=frozenset({ORIGIN}))
@@ -163,6 +166,61 @@ def wipe_signer_state(connection) -> None:
     connection.execute(text("DELETE FROM signer_challenge"))
     connection.execute(text("DELETE FROM approver_credential"))
     connection.execute(text("DELETE FROM change_record"))
+    connection.execute(text("TRUNCATE signed_mandate"))
+
+
+def caller_authenticator(**overrides):
+    from athena_signer.auth import CallerAuthenticator
+
+    return CallerAuthenticator({"api": API_SECRET, "worker": WORKER_SECRET}, **overrides)
+
+
+def drop_finding(engine, made: tuple[uuid.UUID, uuid.UUID, uuid.UUID]) -> None:
+    finding_id, asset_id, component_id = made
+    with engine.begin() as connection:
+        vulnerability = connection.execute(
+            text("SELECT vulnerability_id FROM finding WHERE id = :id"), {"id": finding_id}
+        ).scalar_one_or_none()
+        connection.execute(text("DELETE FROM finding WHERE id = :id"), {"id": finding_id})
+        connection.execute(text("DELETE FROM asset WHERE id = :id"), {"id": asset_id})
+        connection.execute(text("DELETE FROM component WHERE id = :id"), {"id": component_id})
+        connection.execute(text("DELETE FROM vulnerability WHERE id = :id"), {"id": vulnerability})
+
+
+def make_finding(engine) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    from sqlalchemy.orm import Session
+
+    from athena.db.models import Asset, Component, Finding, Vulnerability
+
+    with Session(engine) as session:
+        vid = f"CVE-2098-{uuid.uuid4().int % 10**9}"
+        session.add(Vulnerability(id=vid, content_hash=f"h{vid}", revision=1, cvss_score=7.5))
+        asset = Asset(
+            kind="host",
+            identity_key=f"h-{uuid.uuid4().hex}",
+            display_name="h",
+            tier="production",
+            exposure="internet",
+        )
+        component = Component(ecosystem="pypi", name=f"p-{uuid.uuid4().hex[:6]}", version="1.0")
+        session.add_all([asset, component])
+        session.flush()
+        now = datetime.now(UTC)
+        finding = Finding(
+            group_key=vid,
+            vulnerability_id=vid,
+            asset_id=asset.id,
+            component_id=component.id,
+            state="discovered",
+            match_method="purl_exact_range",
+            match_confidence=0.95,
+            advisory_revision=1,
+            first_seen=now,
+            state_changed_at=now,
+        )
+        session.add(finding)
+        session.commit()
+        return finding.id, asset.id, component.id
 
 
 class MovableClock:

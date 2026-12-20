@@ -1,18 +1,16 @@
 from __future__ import annotations
 
+import base64
 import http.client
-import ipaddress
-import socket
 import ssl
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 DEFAULT_MAX_REPLY_BYTES = 8 * 1024 * 1024
 
-Resolver = Callable[[str, int], list[str]]
-Connector = Callable[[str, str, int, float], Any]
+Connector = Callable[["ProxyRoute", str, int, float], Any]
 
 
 class EgressRefused(RuntimeError):
@@ -29,63 +27,47 @@ class Response:
     data: bytes
 
 
-def vet_address(raw: str) -> str:
+@dataclass(frozen=True)
+class ProxyRoute:
+    host: str
+    port: int
+    authorization: str
+
+
+def proxy_route(proxy_url: str) -> ProxyRoute:
+    parts = urlsplit(proxy_url)
+    if parts.scheme != "http" or not parts.hostname or not parts.username:
+        raise EgressRefused("the egress proxy url must be http://<grant>:@host:port")
     try:
-        address = ipaddress.ip_address(raw.split("%", 1)[0])
+        port = parts.port or 3129
     except ValueError:
-        raise EgressRefused("the host resolved to something that is not an address") from None
-    candidates = [address]
-    if isinstance(address, ipaddress.IPv6Address):
-        for embedded in (address.ipv4_mapped, address.sixtofour):
-            if embedded is not None:
-                candidates.append(embedded)
-        if address.teredo is not None:
-            candidates.extend(address.teredo)
-    for candidate in candidates:
-        if not candidate.is_global or candidate.is_multicast:
-            raise EgressRefused(
-                "the host resolves to a private, loopback, link-local or metadata address"
-            )
-    return str(address)
+        raise EgressRefused("the egress proxy url carries an invalid port") from None
+    token = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
+    authorization = "Basic " + base64.b64encode(token.encode("ascii")).decode("ascii")
+    return ProxyRoute(host=parts.hostname, port=port, authorization=authorization)
 
 
-def system_resolver(host: str, port: int) -> list[str]:
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    return [str(info[4][0]) for info in infos]
-
-
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(
-        self, host: str, *, address: str, port: int, timeout: float, context: ssl.SSLContext
-    ) -> None:
-        super().__init__(host, port=port, timeout=timeout, context=context)
-        self._address = address
-        self._tls = context
-
-    def connect(self) -> None:
-        sock = socket.create_connection((self._address, self.port), self.timeout)
-        self.sock = self._tls.wrap_socket(sock, server_hostname=self.host)
-
-
-def https_connector(address: str, host: str, port: int, timeout: float) -> Any:
-    return _PinnedHTTPSConnection(
-        host, address=address, port=port, timeout=timeout, context=ssl.create_default_context()
+def tunnel_connector(route: ProxyRoute, host: str, port: int, timeout: float) -> Any:
+    connection = http.client.HTTPSConnection(
+        route.host, route.port, timeout=timeout, context=ssl.create_default_context()
     )
+    connection.set_tunnel(host, port, headers={"Proxy-Authorization": route.authorization})
+    return connection
 
 
-class PinnedHttps:
+class ProxiedHttps:
     def __init__(
         self,
         allowed_hosts: Iterable[str],
+        proxy_url: str,
         *,
-        resolver: Resolver | None = None,
         connector: Connector | None = None,
         timeout: float = 20.0,
         max_reply_bytes: int = DEFAULT_MAX_REPLY_BYTES,
     ) -> None:
         self._allowed = frozenset(h.lower() for h in allowed_hosts)
-        self._resolve = resolver or system_resolver
-        self._connect = connector or https_connector
+        self._route = proxy_route(proxy_url)
+        self._connect = connector or tunnel_connector
         self._timeout = timeout
         self._max_reply = max_reply_bytes
 
@@ -108,16 +90,9 @@ class PinnedHttps:
             port = parts.port or 443
         except ValueError:
             raise EgressRefused("the url carries an invalid port") from None
-        try:
-            addresses = self._resolve(host, port)
-        except OSError:
-            raise EgressFailed("the host did not resolve") from None
-        if not addresses:
-            raise EgressFailed("the host did not resolve")
-        address = [vet_address(a) for a in addresses][0]
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         try:
-            connection = self._connect(address, host, port, self._timeout)
+            connection = self._connect(self._route, host, port, self._timeout)
             try:
                 connection.request(method, target, body=body, headers=headers)
                 response = connection.getresponse()

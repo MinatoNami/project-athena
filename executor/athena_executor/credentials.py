@@ -1,58 +1,137 @@
 from __future__ import annotations
 
-import os
-from collections.abc import Mapping
-from pathlib import Path
-from typing import Protocol
+import re
+from collections.abc import Callable, Mapping
+from typing import Any, Protocol
 
-FORGE_TOKEN = "forge_token"  # noqa: S105
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from sqlalchemy import Engine, text
 
-FILE_VARIABLES: dict[str, str] = {FORGE_TOKEN: "ATHENA_EXECUTOR_FORGE_TOKEN_FILE"}
+from athena_executor.sealed import SealedCredentialError, open_sealed
 
-MAX_CREDENTIAL_BYTES = 8192
+NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
+LATEST = text(
+    "SELECT sealed FROM executor_credential WHERE name = :name ORDER BY id DESC LIMIT 1"
+)
 
 
-class CredentialUnavailable(RuntimeError):
+class CredentialUnavailable(Exception):
     pass
 
 
-class CredentialStore(Protocol):
-    def load_credential(self, name: str) -> str: ...
+class EgressUnavailable(Exception):
+    pass
 
 
-class FileCredentialStore:
-    def __init__(self, environ: Mapping[str, str] | None = None) -> None:
-        self._environ = os.environ if environ is None else environ
+class Credential:
+    __slots__ = ("_name", "_value")
 
-    def load_credential(self, name: str) -> str:
-        variable = FILE_VARIABLES.get(name)
-        if variable is None:
-            raise CredentialUnavailable(f"no credential named {name} is defined")
-        location = self._environ.get(variable)
-        if not location:
-            raise CredentialUnavailable(f"{variable} is not set")
+    def __init__(self, name: str, value: bytes) -> None:
+        self._name = name
+        self._value = value
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def reveal(self) -> bytes:
+        return self._value
+
+    def __repr__(self) -> str:
+        return f"Credential({self._name!r}, <sealed>)"
+
+    __str__ = __repr__
+
+    def __reduce__(self):
+        raise TypeError("a credential cannot be serialized")
+
+
+class CredentialSource(Protocol):
+    def open(self, name: str) -> bytes: ...
+
+
+class SealedCredentialStore:
+    def __init__(self, engine: Engine, private_key: X25519PrivateKey) -> None:
+        self._engine = engine
+        self._private_key = private_key
+
+    def open(self, name: str) -> bytes:
+        with self._engine.connect() as connection:
+            sealed = connection.execute(LATEST, {"name": name}).scalar_one_or_none()
+        if sealed is None:
+            raise CredentialUnavailable(f"no credential named {name} has been submitted")
         try:
-            raw = Path(location).read_bytes()
-        except OSError:
-            raise CredentialUnavailable(f"the {name} credential file is unreadable") from None
-        if len(raw) > MAX_CREDENTIAL_BYTES:
-            raise CredentialUnavailable(f"the {name} credential file is too large")
-        try:
-            value = raw.decode("utf-8").strip()
-        except UnicodeDecodeError:
-            raise CredentialUnavailable(f"the {name} credential is not text") from None
-        if not value or any(ch in value for ch in "\r\n\0 \t"):
-            raise CredentialUnavailable(f"the {name} credential is empty or malformed")
-        return value
+            return open_sealed(self._private_key, name, bytes(sealed))
+        except SealedCredentialError as exc:
+            raise CredentialUnavailable(f"credential {name} cannot be opened: {exc}") from None
 
 
-_store: CredentialStore = FileCredentialStore()
+def declared_names(parameters: Mapping[str, Any], key: str) -> tuple[str, ...]:
+    value = parameters.get(key)
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        return ()
+    return tuple(value)
 
 
-def load_credential(name: str) -> str:
-    return _store.load_credential(name)
+class ApplyContext:
+    def __init__(
+        self,
+        grant_id: str,
+        parameters: Mapping[str, Any],
+        *,
+        credentials: CredentialSource | None = None,
+        egress_proxy: str | None = None,
+    ) -> None:
+        self._grant_id = grant_id
+        self._allowed = frozenset(declared_names(parameters, "credentials"))
+        self._egress = declared_names(parameters, "egress")
+        self._credentials = credentials
+        self._egress_proxy = egress_proxy
+        self._open = True
+        self.opened: list[str] = []
+
+    @property
+    def active(self) -> bool:
+        return self._open
+
+    def close(self) -> None:
+        self._open = False
+
+    def credential(self, name: str) -> Credential:
+        if not self._open:
+            raise CredentialUnavailable("credentials are only available while applying a grant")
+        if not NAME.fullmatch(name or ""):
+            raise CredentialUnavailable("not a credential name")
+        if name not in self._allowed:
+            raise CredentialUnavailable(f"the grant does not name credential {name}")
+        if self._credentials is None:
+            raise CredentialUnavailable("the executor has no sealed credential store")
+        value = self._credentials.open(name)
+        if name not in self.opened:
+            self.opened.append(name)
+        return Credential(name, value)
+
+    def egress_proxy_url(self) -> str:
+        if not self._open:
+            raise EgressUnavailable("egress is only available while applying a grant")
+        if not self._egress:
+            raise EgressUnavailable("the grant names no egress allowlist")
+        if not self._egress_proxy:
+            raise EgressUnavailable("the executor has no egress proxy configured")
+        return f"http://{self._grant_id}:@{self._egress_proxy}"
 
 
-def set_credential_store(store: CredentialStore | None) -> None:
-    global _store
-    _store = store if store is not None else FileCredentialStore()
+ContextFactory = Callable[[str, Mapping[str, Any]], ApplyContext]
+
+
+def context_factory(
+    credentials: CredentialSource | None = None, egress_proxy: str | None = None
+) -> ContextFactory:
+    def make(grant_id: str, parameters: Mapping[str, Any]) -> ApplyContext:
+        return ApplyContext(
+            grant_id, parameters, credentials=credentials, egress_proxy=egress_proxy
+        )
+
+    return make

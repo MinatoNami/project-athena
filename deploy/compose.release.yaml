@@ -1,4 +1,6 @@
 services:
+  db-bootstrap:
+    image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
   migrate:
     image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
   api:

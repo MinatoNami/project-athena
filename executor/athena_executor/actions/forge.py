@@ -12,8 +12,7 @@ from urllib.parse import quote, urlencode
 
 from athena_executor.actions.base import Action, ActionRequest
 from athena_executor.canonical import sha256_hex
-from athena_executor.credentials import FORGE_TOKEN, load_credential
-from athena_executor.egress import PinnedHttps
+from athena_executor.egress import ProxiedHttps
 from athena_executor.patch import FilePatch, apply_patch, git_blob_sha, parse_diff
 
 ACTION = "forge.open_pull_request"
@@ -22,7 +21,17 @@ GITLAB = "gitlab"
 PUBLIC_GITHUB = "github.com"
 
 PARAMETERS = frozenset(
-    {"branch", "base", "base_commit", "diff", "diff_sha256", "title", "body", "egress"}
+    {
+        "branch",
+        "base",
+        "base_commit",
+        "diff",
+        "diff_sha256",
+        "title",
+        "body",
+        "egress",
+        "credentials",
+    }
 )
 MAX_DIFF_BYTES = 1_000_000
 MAX_TITLE = 256
@@ -35,6 +44,7 @@ _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOST = re.compile(rf"^{_LABEL}(?:\.{_LABEL})+$")
+_CREDENTIAL = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
@@ -143,6 +153,14 @@ def check_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
         or not all(isinstance(h, str) and _HOST.match(h) for h in egress)
     ):
         raise ValueError("egress must list between one and eight lowercase host names")
+    credentials = parameters["credentials"]
+    if (
+        not isinstance(credentials, list)
+        or len(credentials) != 1
+        or not isinstance(credentials[0], str)
+        or not _CREDENTIAL.match(credentials[0])
+    ):
+        raise ValueError("credentials must name exactly one forge credential")
     return {
         "branch": branch,
         "base": base,
@@ -152,19 +170,23 @@ def check_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
         "title": title,
         "body": body,
         "egress": list(egress),
+        "credentials": list(credentials),
     }
+
+
+def credential_name(host: str) -> str:
+    return f"forge.{host.lower()}"
 
 
 def pull_request_plan(*, repository: str, branch: str, diff_sha256: str) -> dict[str, str]:
     return {"action": ACTION, "target": repository, "branch": branch, "diff_sha256": diff_sha256}
 
 
-HttpFactory = Callable[[frozenset[str]], PinnedHttps]
-Credentials = Callable[[str], str]
+HttpFactory = Callable[[frozenset[str], str], ProxiedHttps]
 
 
 class GitHub:
-    def __init__(self, http: PinnedHttps, location: ForgeLocation, token: str) -> None:
+    def __init__(self, http: ProxiedHttps, location: ForgeLocation, token: str) -> None:
         self._http = http
         self._location = location
         self._token = token
@@ -330,14 +352,14 @@ class OpenPullRequest(Action):
         *,
         forge_hosts: str | Mapping[str, str] = "github.com=github",
         http_factory: HttpFactory | None = None,
-        credentials: Credentials = load_credential,
         timeout: float = 20.0,
     ) -> None:
         self._hosts = (
             parse_forge_hosts(forge_hosts) if isinstance(forge_hosts, str) else dict(forge_hosts)
         )
-        self._http_factory = http_factory or (lambda hosts: PinnedHttps(hosts, timeout=timeout))
-        self._credentials = credentials
+        self._http_factory = http_factory or (
+            lambda hosts, proxy: ProxiedHttps(hosts, proxy, timeout=timeout)
+        )
 
     def _checked(self, request: ActionRequest) -> tuple[dict[str, Any], ForgeLocation]:
         parameters = check_parameters(request.parameters)
@@ -346,6 +368,8 @@ class OpenPullRequest(Action):
             raise ValueError("the executor opens pull requests on GitHub forges only")
         if location.api_host not in parameters["egress"]:
             raise ValueError(f"{location.api_host} is not in the grant's egress list")
+        if parameters["credentials"] != [credential_name(location.host)]:
+            raise ValueError(f"the grant must name the {credential_name(location.host)} credential")
         return parameters, location
 
     def plan(self, request: ActionRequest) -> dict[str, str]:
@@ -359,11 +383,21 @@ class OpenPullRequest(Action):
 
     def _client(self, request: ActionRequest) -> tuple[GitHub, dict[str, Any]]:
         parameters, location = self._checked(request)
-        http = self._http_factory(frozenset({location.api_host}))
+        context = request.context
+        if context is None or not context.active:
+            raise ForgeError("the forge is reached only while a grant is applying")
+        http = self._http_factory(frozenset({location.api_host}), context.egress_proxy_url())
         unexpected = http.allowed_hosts - set(parameters["egress"])
         if unexpected:
             raise ValueError("the egress client allows hosts the grant does not")
-        return GitHub(http, location, self._credentials(FORGE_TOKEN)), parameters
+        secret = context.credential(credential_name(location.host)).reveal()
+        try:
+            token = secret.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            raise ForgeError("the forge credential is not text") from None
+        if not token or any(ch in token for ch in "\r\n\0 \t"):
+            raise ForgeError("the forge credential is malformed")
+        return GitHub(http, location, token), parameters
 
     def _prepare(self, forge: GitHub, parameters: dict[str, Any], plan: Any) -> Prepared:
         base_commit = parameters["base_commit"]

@@ -18,6 +18,9 @@ SIGNER = "athena_signer"
 EXECUTOR = "athena_executor"
 EGRESS_PROXY = "athena_egress_proxy"
 SANDBOX_RUNNER = "athena_sandbox_runner"
+MIGRATE = "athena_migrate"
+MIGRATE_PASSWORD_FILE = "migrate_db_password"  # noqa: S105
+EXECUTOR_EGRESS = "athena_executor_egress"
 
 SERVICE_ROLES: dict[str, str] = {
     "api": API,
@@ -27,6 +30,7 @@ SERVICE_ROLES: dict[str, str] = {
     "executor": EXECUTOR,
     "egress_proxy": EGRESS_PROXY,
     "sandbox_runner": SANDBOX_RUNNER,
+    "executor_egress": EXECUTOR_EGRESS,
 }
 
 AUDIT_TABLE = "audit_event"
@@ -182,16 +186,140 @@ def scram_sha256(password: str, *, salt: bytes | None = None) -> str:
 _VERIFIER = re.compile(r"^SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$")
 
 
-def enable_login(bind: Connection, role: str, password: str) -> None:
+def _verifier(role: str, password: str) -> str:
     if not password:
         raise ValueError(f"empty password for {role}")
     verifier = scram_sha256(password)
     if not _VERIFIER.match(verifier):
         raise ValueError("malformed SCRAM verifier")
-    bind.exec_driver_sql(
-        f"ALTER ROLE {_identifier(role)} WITH LOGIN NOSUPERUSER NOCREATEDB "
-        f"NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{verifier}'"
+    return verifier
+
+
+def _is_superuser(bind: Connection) -> bool:
+    return bool(
+        bind.execute(
+            text("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+        ).scalar_one()
     )
+
+
+def enable_login(bind: Connection, role: str, password: str) -> None:
+    verifier = _verifier(role, password)
+    if _is_superuser(bind):
+        bind.exec_driver_sql(
+            f"ALTER ROLE {_identifier(role)} WITH LOGIN NOSUPERUSER NOCREATEDB "
+            f"NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{verifier}'"
+        )
+        return
+    bind.exec_driver_sql(f"ALTER ROLE {_identifier(role)} WITH LOGIN PASSWORD '{verifier}'")
+    escalated = bind.execute(
+        text(
+            "SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls "
+            "FROM pg_roles WHERE rolname = :role"
+        ),
+        {"role": role},
+    ).scalar_one()
+    if escalated:
+        raise ValueError(
+            f"{role} holds a privileged attribute that only a superuser can remove; "
+            "run `athena db-bootstrap`"
+        )
+
+
+def _owned_objects(bind: Connection) -> list[str]:
+    relations = bind.execute(
+        text(
+            "SELECT c.relkind, quote_ident(c.relname) AS name FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') "
+            "AND pg_get_userbyid(c.relowner) <> :owner "
+            "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass "
+            "AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e')) "
+            "ORDER BY c.relname"
+        ),
+        {"owner": MIGRATE},
+    ).all()
+    kinds = {"r": "TABLE", "p": "TABLE", "v": "VIEW", "m": "MATERIALIZED VIEW"}
+    kinds |= {"S": "SEQUENCE", "f": "FOREIGN TABLE"}
+    statements = [f"ALTER {kinds[row.relkind]} public.{row.name}" for row in relations]
+    routines = bind.execute(
+        text(
+            "SELECT p.oid::regprocedure::text AS signature FROM pg_proc p "
+            "JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname = 'public' AND pg_get_userbyid(p.proowner) <> :owner "
+            "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass "
+            "AND d.objid = p.oid AND d.deptype = 'e') ORDER BY 1"
+        ),
+        {"owner": MIGRATE},
+    ).scalars()
+    statements.extend(f"ALTER ROUTINE {signature}" for signature in routines)
+    types = bind.execute(
+        text(
+            "SELECT format('%I.%I', n.nspname, t.typname) FROM pg_type t "
+            "JOIN pg_namespace n ON n.oid = t.typnamespace "
+            "WHERE n.nspname = 'public' AND t.typtype IN ('e', 'd', 'r', 'm') "
+            "AND pg_get_userbyid(t.typowner) <> :owner "
+            "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass "
+            "AND d.objid = t.oid AND d.deptype = 'e') ORDER BY 1"
+        ),
+        {"owner": MIGRATE},
+    ).scalars()
+    statements.extend(f"ALTER TYPE {name}" for name in types)
+    return statements
+
+
+def bootstrap_migrate_role(bind: Connection, password: str) -> dict[str, object]:
+    if not _is_superuser(bind):
+        raise PermissionError("db-bootstrap must connect as the Postgres bootstrap superuser")
+    verifier = _verifier(MIGRATE, password)
+    quoted = _identifier(MIGRATE)
+    attributes = (
+        "LOGIN NOSUPERUSER CREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS NOINHERIT "
+        f"PASSWORD '{verifier}'"
+    )
+    created = not _role_exists(bind, MIGRATE)
+    verb = "CREATE" if created else "ALTER"
+    bind.exec_driver_sql(f"{verb} ROLE {quoted} WITH {attributes}")
+    database = bind.execute(text("SELECT current_database()")).scalar_one()
+    bind.exec_driver_sql(
+        f"GRANT CONNECT, CREATE, TEMPORARY ON DATABASE {_quote_any(database)} TO {quoted}"
+    )
+    bind.exec_driver_sql(f"ALTER SCHEMA public OWNER TO {quoted}")
+    transferred = _owned_objects(bind)
+    for statement in transferred:
+        bind.exec_driver_sql(f"{statement} OWNER TO {quoted}")
+    administered = []
+    for role in SERVICE_ROLES.values():
+        if _role_exists(bind, role):
+            bind.exec_driver_sql(
+                f"GRANT {_identifier(role)} TO {quoted} WITH ADMIN OPTION, INHERIT FALSE, SET FALSE"
+            )
+            administered.append(role)
+    return {
+        "role": MIGRATE,
+        "created": created,
+        "transferred": len(transferred),
+        "administers": sorted(administered),
+    }
+
+
+def _quote_any(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def migration_owner_status(bind: Connection) -> dict[str, object]:
+    rows = bind.execute(
+        text(
+            "SELECT DISTINCT r.rolname, r.rolsuper FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "JOIN pg_roles r ON r.oid = c.relowner "
+            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') ORDER BY r.rolname"
+        )
+    ).all()
+    return {
+        "owners": [row.rolname for row in rows],
+        "superuser_owners": [row.rolname for row in rows if row.rolsuper],
+    }
 
 
 def role_password_files(directory: str | Path) -> dict[str, Path]:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
@@ -11,19 +12,23 @@ from athena_executor.actions.base import ActionRequest
 from athena_executor.actions.forge import (
     ACTION,
     BranchTaken,
+    ForgeError,
     OpenPullRequest,
     check_parameters,
     locate,
     parse_forge_hosts,
 )
 from athena_executor.canonical import sha256_hex
-from athena_executor.credentials import FORGE_TOKEN
+from athena_executor.credentials import ApplyContext, CredentialUnavailable, context_factory
 from athena_executor.egress import EgressRefused
 from athena_executor.grants import VerifiedGrant
 from athena_executor.registry import ActionRegistry
 from athena_executor.runner import Runner, RunStatus
 
 TARGET = "github.com/acme/app"
+GRANT_ID = "6f1c1b8e-6d55-4b7c-9d0a-1f7e9a0c2b11"
+PROXY = "executor-egress:3129"
+CREDENTIAL = "forge.github.com"
 PACKAGE = b'{\n  "name": "app",\n  "dependencies": {\n    "lodash": "^4.17.20"\n  }\n}\n'
 UPGRADED = b'{\n  "name": "app",\n  "dependencies": {\n    "lodash": "^4.17.21"\n  }\n}\n'
 LOCK = b'{\n  "lockfileVersion": 3,\n  "lodash": "4.17.20"\n}\n'
@@ -59,24 +64,35 @@ def parameters(github: FakeGitHub, **override) -> dict:
         "title": "Update lodash from 4.17.20 to 4.17.21",
         "body": "Athena upgrades `lodash`.",
         "egress": ["api.github.com"],
+        "credentials": [CREDENTIAL],
     }
     values.update(override)
     return values
 
 
-def action(github: FakeGitHub, tokens: list[str] | None = None) -> OpenPullRequest:
-    def credentials(name: str) -> str:
-        assert name == FORGE_TOKEN
-        if tokens is not None:
-            tokens.append(name)
-        return TOKEN
+class Vault:
+    def __init__(self) -> None:
+        self.opened: list[str] = []
 
-    return OpenPullRequest(http_factory=github.http, credentials=credentials)
+    def open(self, name: str) -> bytes:
+        self.opened.append(name)
+        if name != CREDENTIAL:
+            raise CredentialUnavailable(name)
+        return TOKEN.encode()
+
+
+def action(github: FakeGitHub) -> OpenPullRequest:
+    return OpenPullRequest(http_factory=github.http)
+
+
+def applying(params: dict, vault: Vault | None = None) -> ActionRequest:
+    context = ApplyContext(GRANT_ID, params, credentials=vault or Vault(), egress_proxy=PROXY)
+    return ActionRequest(TARGET, params, context=context)
 
 
 def grant(params: dict, dry_run_hash: str) -> VerifiedGrant:
     now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
-    payload = {"action": ACTION, "target": TARGET, "parameters": params}
+    payload = {"action": ACTION, "target": TARGET, "parameters": params, "grant_id": GRANT_ID}
     return VerifiedGrant(
         action=ACTION,
         target=TARGET,
@@ -137,7 +153,7 @@ def test_plan_refuses_a_forge_host_outside_the_grants_egress(github):
 def test_plan_refuses_unconfigured_hosts_and_gitlab_targets(github):
     with pytest.raises(ValueError, match="not a configured forge"):
         action(github).plan(ActionRequest("example.org/acme/app", parameters(github)))
-    gitlab = OpenPullRequest(forge_hosts="gitlab.com=gitlab", credentials=lambda n: TOKEN)
+    gitlab = OpenPullRequest(forge_hosts="gitlab.com=gitlab")
     with pytest.raises(ValueError, match="GitHub forges only"):
         gitlab.plan(ActionRequest("gitlab.com/acme/app", parameters(github)))
 
@@ -158,7 +174,7 @@ def test_forge_locations():
 def test_apply_pushes_the_diff_and_opens_the_pull_request(github):
     params = parameters(github)
     forge = action(github)
-    request = ActionRequest(TARGET, params)
+    request = applying(params)
     plan = forge.plan(request)
     applied = forge.apply(request, plan)
 
@@ -183,7 +199,7 @@ def test_apply_pushes_the_diff_and_opens_the_pull_request(github):
 def test_apply_is_idempotent_on_retry(github):
     params = parameters(github)
     forge = action(github)
-    request = ActionRequest(TARGET, params)
+    request = applying(params)
     plan = forge.plan(request)
     first = forge.apply(request, plan)
     second = forge.apply(request, plan)
@@ -195,7 +211,7 @@ def test_apply_is_idempotent_on_retry(github):
 def test_retry_after_the_branch_was_pushed_reuses_it_and_opens_one_pull(github):
     params = parameters(github)
     forge = action(github)
-    request = ActionRequest(TARGET, params)
+    request = applying(params)
     plan = forge.plan(request)
     github.failures[("POST", "/pulls")] = 502
     with pytest.raises(Exception, match="502"):
@@ -211,7 +227,7 @@ def test_apply_refuses_a_branch_holding_other_content(github):
     params = parameters(github)
     github.refs[params["branch"]] = github.base_commit
     forge = action(github)
-    request = ActionRequest(TARGET, params)
+    request = applying(params)
     plan = forge.plan(request)
     with pytest.raises(BranchTaken):
         forge.apply(request, plan)
@@ -224,7 +240,7 @@ def test_apply_refuses_when_the_base_file_differs_from_the_diff(github):
     other = make_diff({"package.json": (b"{}\n", UPGRADED)})
     params = parameters(github, diff=other)
     forge = action(github)
-    request = ActionRequest(TARGET, params)
+    request = applying(params)
     plan = forge.plan(request)
     with pytest.raises(Exception, match="not the diffed file"):
         forge.apply(request, plan)
@@ -234,7 +250,7 @@ def test_apply_refuses_when_the_base_file_differs_from_the_diff(github):
 def test_rollback_closes_the_pull_request_and_deletes_the_branch(github):
     params = parameters(github)
     forge = action(github)
-    request = ActionRequest(TARGET, params)
+    request = applying(params)
     plan = forge.plan(request)
     applied = forge.apply(request, plan)
     forge.rollback(request, plan, applied)
@@ -249,35 +265,58 @@ def test_rollback_closes_the_pull_request_and_deletes_the_branch(github):
 def test_verify_fails_when_the_pull_request_was_closed(github):
     params = parameters(github)
     forge = action(github)
-    request = ActionRequest(TARGET, params)
+    request = applying(params)
     plan = forge.plan(request)
     applied = forge.apply(request, plan)
     github.pulls[0]["state"] = "closed"
     assert forge.verify(request, plan, applied) is False
 
 
-def test_the_token_is_loaded_only_when_the_forge_is_contacted(github):
-    tokens: list[str] = []
-    forge = action(github, tokens)
-    request = ActionRequest(TARGET, parameters(github))
+def test_the_token_and_proxy_are_used_only_while_applying(github):
+    vault = Vault()
+    params = parameters(github)
+    request = applying(params, vault)
+    forge = action(github)
     plan = forge.plan(request)
-    assert tokens == []
+    assert vault.opened == []
     forge.apply(request, plan)
-    assert tokens and set(tokens) == {FORGE_TOKEN}
+    assert set(vault.opened) == {CREDENTIAL}
+    route, host, port = github.tunnels[0]
+    assert (route.host, route.port, host, port) == ("executor-egress", 3129, "api.github.com", 443)
+    assert base64.b64decode(route.authorization.split()[1]).decode() == f"{GRANT_ID}:"
+    request.context.close()
+    with pytest.raises(ForgeError, match="only while a grant is applying"):
+        forge.verify(request, plan, None)
+    with pytest.raises(ForgeError):
+        forge.apply(ActionRequest(TARGET, params), plan)
+
+
+def test_the_grant_must_name_the_forge_credential(github):
+    params = parameters(github, credentials=["forge.gitlab.com"])
+    with pytest.raises(ValueError, match="forge.github.com"):
+        action(github).plan(ActionRequest(TARGET, params))
+    for bad in ([], ["a", "b"], "forge.github.com"):
+        with pytest.raises(ValueError):
+            check_parameters(parameters(github, credentials=bad))
 
 
 def test_the_egress_client_refuses_hosts_outside_the_grant(github):
-    http = github.http(frozenset({"api.github.com"}))
+    http = github.http(frozenset({"api.github.com"}), f"http://{GRANT_ID}:@{PROXY}")
     with pytest.raises(EgressRefused):
         http.request("GET", "https://evil.example.com/x", body=None, headers={})
     with pytest.raises(EgressRefused):
         http.request("GET", "http://api.github.com/x", body=None, headers={})
+    with pytest.raises(EgressRefused):
+        http.request("GET", "https://u:p@api.github.com/x", body=None, headers={})
+    with pytest.raises(EgressRefused):
+        github.http(frozenset({"api.github.com"}), "http://executor-egress:3129")
+    assert github.tunnels == []
 
 
 def test_runner_round_trip_verifies_and_a_wrong_digest_is_refused(github):
     params = parameters(github)
     forge = action(github)
-    runner = Runner(ActionRegistry([forge]))
+    runner = Runner(ActionRegistry([forge]), context_factory(Vault(), PROXY))
     plan = forge.plan(ActionRequest(TARGET, params))
 
     refused = runner.run(grant(params, "0" * 64))
@@ -293,7 +332,7 @@ def test_runner_rolls_back_when_verify_fails(github):
     params = parameters(github, base=None)
     github.default_branch = "main"
     forge = action(github)
-    runner = Runner(ActionRegistry([forge]))
+    runner = Runner(ActionRegistry([forge]), context_factory(Vault(), PROXY))
     plan = forge.plan(ActionRequest(TARGET, params))
     github.failures[("GET", "/pulls")] = 500
     result = runner.run(grant(params, sha256_hex(plan)))
@@ -307,16 +346,16 @@ def test_runner_rolls_back_when_verify_fails(github):
 def test_recovery_after_a_completed_apply_verifies(github):
     params = parameters(github)
     forge = action(github)
-    runner = Runner(ActionRegistry([forge]))
+    runner = Runner(ActionRegistry([forge]), context_factory(Vault(), PROXY))
     plan = forge.plan(ActionRequest(TARGET, params))
-    forge.apply(ActionRequest(TARGET, params), plan)
+    forge.apply(applying(params), plan)
     recovered = runner.recover(grant(params, sha256_hex(plan)), plan)
     assert recovered.status == RunStatus.VERIFIED
 
 
 def test_a_runner_refuses_a_grant_whose_host_is_not_allowed(github):
     params = parameters(github, egress=["github.com"])
-    runner = Runner(ActionRegistry([action(github)]))
+    runner = Runner(ActionRegistry([action(github)]), context_factory(Vault(), PROXY))
     result = runner.run(grant(params, "0" * 64))
     assert result.status == RunStatus.REFUSED
     assert result.reason == "plan failed: ValueError"

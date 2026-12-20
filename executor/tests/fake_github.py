@@ -12,11 +12,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from athena_executor.egress import PinnedHttps
+from athena_executor.egress import ProxiedHttps, ProxyRoute
 from athena_executor.patch import ZERO_SHA, git_blob_sha
 
 TOKEN = "fake-forge-token"  # noqa: S105
-PUBLIC_ADDRESS = "140.82.112.5"
 
 
 def make_diff(files: dict[str, tuple[bytes | None, bytes | None]]) -> str:
@@ -58,6 +57,7 @@ class FakeGitHub:
         self.refs: dict[str, str] = {}
         self.pulls: list[dict[str, Any]] = []
         self.requests: list[tuple[str, str]] = []
+        self.tunnels: list[tuple[ProxyRoute, str, int]] = []
         self.failures: dict[tuple[str, str], int] = {}
         self.default_branch = "main"
         self._counter = itertools.count(1)
@@ -74,14 +74,14 @@ class FakeGitHub:
         self.server.shutdown()
         self.server.server_close()
 
-    def http(self, hosts: frozenset[str]) -> PinnedHttps:
+    def http(self, hosts: frozenset[str], proxy_url: str) -> ProxiedHttps:
         port = self.server.server_address[1]
 
-        def connector(address: str, host: str, _port: int, timeout: float):
-            assert address == PUBLIC_ADDRESS
+        def connector(route: ProxyRoute, host: str, _port: int, timeout: float):
+            self.tunnels.append((route, host, _port))
             return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
 
-        return PinnedHttps(hosts, resolver=lambda h, p: [PUBLIC_ADDRESS], connector=connector)
+        return ProxiedHttps(hosts, proxy_url, connector=connector)
 
     def _blob(self, data: bytes) -> str:
         sha = git_blob_sha(data)

@@ -1,6 +1,6 @@
 # 0011 — Signer service, approver proofs and grants
 
-**Status:** Accepted · **Date:** 21 December 2026
+**Status:** Accepted, network trust superseded by [0013](0013-signer-caller-auth-and-migrate-owner.md) · **Date:** 21 December 2026
 **Related:** [Security Agent Implementation Plan](../SECURITY_AGENT_PLAN.md) items 0.4, 0.6, 0.7, 1.4 and 3.5
 
 ---
@@ -22,5 +22,5 @@ Plan item 0.4 needs a service that issues signed grants only when an approver pr
 
 ## Consequences
 
-- The private network is the signer's only access control for its HTTP API. That is acceptable for grants and enrolment, which need assertions, but any private-network caller can obtain a mandate signature. Phase 3 should bind mandate requests to state the signer can check itself.
-- Grant revocation, level 2 standing approvals and the approvals UI remain Phase 1 work.
+- Superseded by ADR 0013: callers now authenticate per service with HMAC, and mandates are checked against the database before signing.
+- Level 2 standing approvals and the approvals UI remain Phase 1 work; signer-side grant revocation landed with ADR 0013.

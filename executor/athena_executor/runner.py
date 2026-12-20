@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hmac
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
 from athena_executor.actions.base import Action, ActionRequest
 from athena_executor.canonical import sha256_hex
+from athena_executor.credentials import ApplyContext, ContextFactory, context_factory
 from athena_executor.grants import VerifiedGrant
 from athena_executor.registry import ActionRegistry, UnknownAction
 
@@ -26,6 +27,7 @@ class RunResult:
     steps: tuple[str, ...]
     plan_digest: str | None = None
     reason: str | None = None
+    credentials: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -40,12 +42,16 @@ def plan_digest(plan: Any) -> str:
 
 
 class Runner:
-    def __init__(self, registry: ActionRegistry) -> None:
+    def __init__(self, registry: ActionRegistry, contexts: ContextFactory | None = None) -> None:
         self._registry = registry
+        self._contexts = contexts or context_factory()
 
     def dry_run(self, action_name: str, request: ActionRequest) -> DryRun:
-        plan = self._registry.get(action_name).plan(request)
+        plan = self._registry.get(action_name).plan(replace(request, context=None))
         return DryRun(action=action_name, plan=plan, digest=plan_digest(plan))
+
+    def _context(self, grant: VerifiedGrant) -> ApplyContext:
+        return self._contexts(str(grant.payload.get("grant_id", "")), grant.parameters)
 
     def run(self, grant: VerifiedGrant) -> RunResult:
         if not isinstance(grant, VerifiedGrant):
@@ -53,9 +59,11 @@ class Runner:
 
         steps: list[str] = []
         digest: str | None = None
+        context: ApplyContext | None = None
 
         def result(status: RunStatus, reason: str | None = None) -> RunResult:
-            return RunResult(status, grant.action, tuple(steps), digest, reason)
+            opened = tuple(context.opened) if context is not None else ()
+            return RunResult(status, grant.action, tuple(steps), digest, reason, opened)
 
         try:
             action = self._registry.get(grant.action)
@@ -74,21 +82,28 @@ class Runner:
         if not hmac.compare_digest(digest.encode(), grant.dry_run_hash.encode()):
             return result(RunStatus.REFUSED, "plan does not match the approved dry run")
 
-        steps.append("apply")
+        context = self._context(grant)
+        applying = replace(request, context=context)
         try:
-            applied = action.apply(request, plan)
-        except Exception as exc:
-            reason = f"apply failed: {type(exc).__name__}"
-            if not action.reversible:
-                return result(RunStatus.NEEDS_HUMAN, reason)
-            return self._compensate(action, request, plan, None, steps, result, reason)
+            steps.append("apply")
+            try:
+                applied = action.apply(applying, plan)
+            except Exception as exc:
+                reason = f"apply failed: {type(exc).__name__}"
+                if not action.reversible:
+                    return result(RunStatus.NEEDS_HUMAN, reason)
+                return self._compensate(action, applying, plan, None, steps, result, reason)
 
-        steps.append("verify")
-        if _verified(action, request, plan, applied):
-            return result(RunStatus.VERIFIED)
-        if not action.reversible:
-            return result(RunStatus.NEEDS_HUMAN, "verify failed")
-        return self._compensate(action, request, plan, applied, steps, result, "verify failed")
+            steps.append("verify")
+            if _verified(action, applying, plan, applied):
+                return result(RunStatus.VERIFIED)
+            if not action.reversible:
+                return result(RunStatus.NEEDS_HUMAN, "verify failed")
+            return self._compensate(
+                action, applying, plan, applied, steps, result, "verify failed"
+            )
+        finally:
+            context.close()
 
     def recover(self, grant: VerifiedGrant, approved_plan: Any) -> RunResult:
         if not isinstance(grant, VerifiedGrant):
@@ -96,9 +111,11 @@ class Runner:
 
         steps: list[str] = []
         digest = plan_digest(approved_plan)
+        context: ApplyContext | None = None
 
         def result(status: RunStatus, reason: str | None = None) -> RunResult:
-            return RunResult(status, grant.action, tuple(steps), digest, reason)
+            opened = tuple(context.opened) if context is not None else ()
+            return RunResult(status, grant.action, tuple(steps), digest, reason, opened)
 
         if not hmac.compare_digest(digest.encode(), grant.dry_run_hash.encode()):
             return result(RunStatus.NEEDS_HUMAN, "the stored plan does not match the grant")
@@ -109,13 +126,17 @@ class Runner:
         if not action.reversible:
             return result(RunStatus.NEEDS_HUMAN, "an irreversible apply was interrupted")
 
-        request = ActionRequest(target=grant.target, parameters=grant.parameters)
-        steps.append("verify")
-        if _verified(action, request, approved_plan, None):
-            return result(RunStatus.VERIFIED, "the interrupted apply had completed")
-        return self._compensate(
-            action, request, approved_plan, None, steps, result, "an apply was interrupted"
-        )
+        context = self._context(grant)
+        request = ActionRequest(target=grant.target, parameters=grant.parameters, context=context)
+        try:
+            steps.append("verify")
+            if _verified(action, request, approved_plan, None):
+                return result(RunStatus.VERIFIED, "the interrupted apply had completed")
+            return self._compensate(
+                action, request, approved_plan, None, steps, result, "an apply was interrupted"
+            )
+        finally:
+            context.close()
 
     @staticmethod
     def _compensate(
