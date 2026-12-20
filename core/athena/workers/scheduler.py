@@ -220,13 +220,19 @@ def _sweep_compromise_assessments(session, last_run: dict[str, float], now: floa
     last_run["compromise-sweep"] = now
 
     from athena.correlation.engine import OPEN_STATES
-    from athena.investigation.compromise import open_compromise_assessments
+    from athena.investigation.compromise import (
+        enqueue_automated_assessments,
+        open_compromise_assessments,
+    )
 
     opened = open_compromise_assessments(
         session, states=OPEN_STATES, limit=COMPROMISE_SWEEP_BATCH
     )
     if opened:
         log.info("scheduler.compromise_assessments_opened", opened=opened)
+    queued = enqueue_automated_assessments(session, limit=COMPROMISE_SWEEP_BATCH)
+    if queued:
+        log.info("scheduler.automated_compromise_assessments_queued", queued=queued)
 
 
 def _sweep_nonces(session, last_run: dict[str, float], now: float) -> None:

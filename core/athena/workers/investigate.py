@@ -373,6 +373,7 @@ def _apply(
         finding.last_evaluated_at = datetime.now(UTC)
 
         _attach(session, finding, verdict, risk, model=model)
+        _queue_compromise_assessment(session, finding)
 
         record(
             session,
@@ -397,6 +398,13 @@ def _apply(
             "score": risk.value,
             "corrections": len(verdict.corrections),
         }
+
+
+def _queue_compromise_assessment(session: Any, finding: Finding) -> None:
+    from athena.investigation.compromise import enqueue_automated_assessments
+
+    session.flush()
+    enqueue_automated_assessments(session, finding_id=finding.id)
 
 
 def _discard(
