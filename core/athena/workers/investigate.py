@@ -10,6 +10,7 @@ import structlog
 from sqlalchemy import select, text
 
 from athena.audit import record
+from athena.codefindings.reachability import reachability_for, reachable_in_code
 from athena.db.base import session_scope
 from athena.db.models import (
     VULNERABILITY,
@@ -23,6 +24,15 @@ from athena.db.models import (
     Vulnerability,
 )
 from athena.investigation.loop import context_fingerprint, investigate
+from athena.investigation.sources import (
+    FOUND,
+    NOT_FOUND,
+    UNKNOWN,
+    event_source,
+    indicator_source,
+    outcome,
+)
+from athena.investigation.tools import MAX_ROWS
 from athena.investigation.verdict import Signal, Verdict
 from athena.queue import publish
 from athena.queue.registry import handler
@@ -131,6 +141,14 @@ def _load(finding_id: str) -> dict[str, Any] | None:
         established: dict[str, Any] = {"component_present": True}
         if finding.match_confidence >= MATCH_FLOOR:
             established["version_in_range"] = True
+        system = system_facts(
+            session, asset_id=asset.id, component_id=component.id,
+            vulnerability_id=vulnerability.id,
+        )
+        if (reach := reachable_in_code(system["reachability"])) is not None:
+            established["reachable_in_code"] = reach
+        established["indicator_match"] = system["indicator_match"]
+        established["exploitation_events"] = system["exploitation_events"]
 
         return {
             "asset_id": str(asset.id),
@@ -176,6 +194,7 @@ def _load(finding_id: str) -> dict[str, Any] | None:
                     "release": asset.attributes.get("distro_release"),
                     "fixed_in": finding.fixed_version,
                     "established": sorted(established),
+                    "system_facts": system,
                     "advisory_describes_flaw": bool(
                         vulnerability.cvss_score is not None
                         or vulnerability.severity
@@ -451,7 +470,34 @@ def signals_for(session, finding: Finding, verdict: Verdict) -> Signals:
         fix_requires_entitlement=(finding.fix_channel or "standard") != "standard",
         malicious=bool(vulnerability and vulnerability.malicious),
         untrusted_instructions=verdict.signal_value("untrusted_instructions") is True,
+        indicator_match=_telemetry(verdict.signal_value("indicator_match")),
+        exploitation_events=_telemetry(verdict.signal_value("exploitation_events")),
     )
+
+
+def system_facts(
+    session, *, asset_id: Any, component_id: Any, vulnerability_id: str
+) -> dict[str, str]:
+    reachability = reachability_for(
+        session, asset_id=asset_id, component_id=component_id,
+        vulnerability_id=vulnerability_id,
+    )
+    indicators = indicator_source().lookup(
+        session, asset_id=str(asset_id), vulnerability_id=vulnerability_id
+    )
+    events = event_source().query(
+        session, asset_id=str(asset_id), vulnerability_id=vulnerability_id,
+        limit=MAX_ROWS,
+    )
+    return {
+        "reachability": reachability["status"],
+        "indicator_match": outcome(indicators, key="sightings"),
+        "exploitation_events": outcome(events, key="events"),
+    }
+
+
+def _telemetry(value: Any) -> str:
+    return value if value in (FOUND, NOT_FOUND) else UNKNOWN
 
 
 def _listening(session, *, asset_id: Any, name: str) -> bool:

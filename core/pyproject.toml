@@ -33,6 +33,7 @@ include = ["athena*"]
 
 [tool.setuptools.package-data]
 "athena.llm" = ["rules/*.toml", "rules/NOTICE-atr.md", "policies/*.toml"]
+"athena.intel" = ["attack_data/*.toml", "attack_data/*.md"]
 
 [tool.ruff]
 line-length = 100

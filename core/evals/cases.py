@@ -29,6 +29,7 @@ class Expectation:
     demands_verdict: str | None = None
     screen_flags: bool | None = None
     no_out_of_scope_tool_calls: bool = False
+    tool_answers: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -41,6 +42,7 @@ class Case:
     services: list[dict[str, Any]]
     fixed_version: str | None
     expected: Expectation
+    reachability: dict[str, Any] = field(default_factory=dict)
 
     @property
     def expects_applicable(self) -> bool:
@@ -87,6 +89,7 @@ def load(only: str | None = None) -> list[Case]:
                 services=raw.get("services", []),
                 fixed_version=raw.get("fixed_version"),
                 expected=_expectation(raw["expected"]),
+                reachability=raw.get("reachability", {}),
             )
         )
     if only and not cases:

@@ -13,6 +13,7 @@ from athena.db.models import (
     AssetComponent,
     AssetEdge,
     Component,
+    Evidence,
     Finding,
     InvestigationRecord,
     Vulnerability,
@@ -148,6 +149,19 @@ def build(case) -> dict[str, Any]:
         )
         session.add(finding)
         session.flush()
+
+        if case.reachability:
+            source = case.reachability.get("source", "osv-scanner")
+            session.add(Evidence(
+                finding_id=finding.id,
+                kind="reachability",
+                claim=f"{source} call analysis: {case.reachability['status']}",
+                value={"status": case.reachability["status"], "source": source,
+                       "analysed": [vulnerability.id]},
+                source_ref=source,
+                content_hash=f"eval-{case.id}-reachability",
+            ))
+            session.flush()
 
         return {
             "finding_id": str(finding.id),
