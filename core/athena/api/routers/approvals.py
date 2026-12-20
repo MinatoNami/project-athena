@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from athena.api.deps import (
@@ -15,9 +17,12 @@ from athena.api.deps import (
     db,
     operate_with_step_up,
 )
-from athena.approvals.plans import UnplannableAction
-from athena.approvals.records import create_change_record, get_change_record
+from athena.approvals.controls import approval_refusal
+from athena.approvals.plans import WORKSPACE_ACTIONS, UnplannableAction
+from athena.approvals.proposals import mark_stale, proposal_for_record
+from athena.approvals.records import create_change_record, get_change_record, load_change_record
 from athena.audit import record, record_isolated
+from athena.db.base import session_scope
 from athena.db.models import Finding
 from athena.signing.client import SignerClient, SignerError
 
@@ -62,12 +67,72 @@ def _refused(principal: Principal, action: str, subject: str, error: SignerError
     raise HTTPException(error.status, error.detail)
 
 
+SELF_APPROVAL = "the requester cannot approve their own change"
+
+
+def _deny(
+    principal: Principal, action: str, subject: str, status_code: int, reason: str, code: str
+) -> NoReturn:
+    record_isolated(
+        actor=principal.actor,
+        action=action,
+        subject=subject,
+        detail={"status": status_code, "reason": reason, "code": code, "checked_by": "core"},
+    )
+    raise HTTPException(status_code, reason)
+
+
+def _persist_stale(principal: Principal, record_id: uuid.UUID, reason: str) -> None:
+    with session_scope() as isolated:
+        if mark_stale(isolated, record_id, reason):
+            record(
+                isolated,
+                actor=principal.actor,
+                action="PROPOSAL_STALE",
+                subject=f"change_record:{record_id}",
+                detail={"reason": reason},
+            )
+
+
+def separation_of_duties(change: Any, principal: Principal) -> str | None:
+    if change.requester_id == principal.user.id:
+        return SELF_APPROVAL
+    return None
+
+
+def gate_approval(
+    session: Session, principal: Principal, record_id: uuid.UUID, denied_action: str
+) -> None:
+    subject = f"change_record:{record_id}"
+    change = load_change_record(session, record_id)
+    if change is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Change record not found")
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": f"approval:{change.action}"}
+    )
+    duty = separation_of_duties(change, principal)
+    if duty is not None:
+        _deny(principal, denied_action, subject, status.HTTP_403_FORBIDDEN, duty, "self_approval")
+    proposal = proposal_for_record(session, record_id)
+    refusal = approval_refusal(session, change, proposal, now=datetime.now(UTC))
+    if refusal is None:
+        return
+    if refusal.code == "stale":
+        _persist_stale(principal, record_id, refusal.reason)
+    _deny(principal, denied_action, subject, refusal.status, refusal.reason, refusal.code)
+
+
 @router.post("/change-records", status_code=status.HTTP_201_CREATED)
 def create(
     body: ChangeRecordCreate,
     principal: Principal = Depends(operate_with_step_up),
     session: Session = Depends(db),
 ) -> dict[str, Any]:
+    if body.action in WORKSPACE_ACTIONS:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"{body.action} is proposed from its patch workspace",
+        )
     advisory_revision = None
     if body.finding_id is not None:
         finding = session.get(Finding, body.finding_id)
@@ -126,6 +191,7 @@ def approval_challenge(
     signer: SignerClient = Depends(signer_client),
 ) -> dict[str, Any]:
     subject = f"change_record:{record_id}"
+    gate_approval(session, principal, record_id, "APPROVAL_CHALLENGE_DENIED")
     try:
         issued = signer.request_approval_challenge(record_id, principal.user.id)
     except SignerError as error:
@@ -149,6 +215,7 @@ def submit_approval(
     signer: SignerClient = Depends(signer_client),
 ) -> dict[str, Any]:
     subject = f"change_record:{record_id}"
+    gate_approval(session, principal, record_id, "APPROVAL_DENIED")
     try:
         granted = signer.submit_approval(body.challenge_id, record_id, body.credential)
     except SignerError as error:
