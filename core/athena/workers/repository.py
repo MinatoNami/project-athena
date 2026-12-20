@@ -20,6 +20,7 @@ from athena.inventory.service import (
 )
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
+from athena.remediation.forge import forge_reader_from_settings, repository_on_forge
 from athena.scanners import manifests, misconfig, osv, secrets, startup_hooks, syft
 from athena.scanners.git import (
     CheckoutError,
@@ -30,6 +31,7 @@ from athena.scanners.git import (
 )
 from athena.scanners.sandbox import SandboxError
 from athena.supplychain import agent_framework, wfx
+from athena.supplychain import forge as supply_forge
 from athena.workers import content_scans
 from athena.workers.intel_jobs import correlate_one_asset
 
@@ -417,6 +419,36 @@ def _scan_supply_chain(
             }
         publish(session, topic="assets", subject_id=str(asset_id))
     log.info("repository.code_scanned", asset=asset_id, tool=wfx.TOOL, status=status, **counts)
+    _scan_forge(asset_id, url)
+
+
+def _scan_forge(asset_id: str, url: str) -> None:
+    repo = repository_on_forge(url)
+    if repo is None:
+        log.info("repository.forge_checks_skipped", asset=asset_id, reason="not a configured forge")
+        return
+    reader = forge_reader_from_settings()
+    if reader is None:
+        log.info("repository.forge_checks_skipped", asset=asset_id, reason="no forge read token")
+        return
+    try:
+        result = supply_forge.check(reader, repo)
+    except Exception as exc:  # noqa: BLE001
+        result = supply_forge.ForgeCheck(problems=[f"forge: {type(exc).__name__}: {exc}"[:300]])
+    status = "succeeded" if result.complete else "partial"
+    with session_scope() as session:
+        asset = session.get(Asset, asset_id)
+        if asset is None:
+            return
+        counts = record_code_scan(
+            session, asset=asset, kind=wfx.KIND, tool=supply_forge.TOOL,
+            tool_version=supply_forge.TOOL_VERSION, status=status,
+            observations=result.observations, error="; ".join(result.problems)[:500] or None,
+            stats={"repository": repo, **result.stats},
+        )
+        publish(session, topic="assets", subject_id=str(asset_id))
+    log.info("repository.code_scanned", asset=asset_id, tool=supply_forge.TOOL, status=status,
+             **counts)
 
 
 def _gap_summary(warnings: list[str], *, gap_count: int) -> str | None:

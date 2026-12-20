@@ -7,19 +7,18 @@ from datetime import datetime
 from typing import Protocol
 
 from athena.codefindings.model import CodeObservation
+from athena.remediation.dedupe import ForgeUnavailable
 from athena.supplychain.wfx import KIND, fingerprint, printable, provenance
 
 PROBE_TITLE = "docs: dependency audit notes"
 PROBE_BRANCH = "wfx-docs"
 RULE_RUN_GAP = "wfx-run-number-gap"
 RULE_PROBE_PR = "wfx-probe-pull-request"
+TOOL = "athena-wfx-forge"
+TOOL_VERSION = "1"
 MAX_GAPS = 50
 
 _SPACE = re.compile(r"\s+")
-
-
-class ForgeUnavailable(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
