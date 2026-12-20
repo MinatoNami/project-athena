@@ -434,6 +434,8 @@ Extension patterns used below:
 - **Touch:** `node/internal/agent/agent.go`, `node/internal/client/client.go`, a new helper command under `node/cmd/`, `deploy/node/`, `core/athena/nodes/protocol.py`, `core/athena/nodes/keys.py`.
 - **Tests:** Go tests for replay, wrong `node_id`, expiry, revocation and wrong key; the node-task key cannot sign a grant; the CI no-shell grep extends to the helper.
 
+**Status, 21 December 2026:** **Done:** d874e58, d68543c, 8799d28. The executor writes the verbatim signed grant to `node_grant_task` (migration 0070), and core serves it once to the node; core holds no grant key and cannot forge one, and a halt withholds apply. The agent relays the grant over a unix socket to `athena-helper`, an opt-in, separately installed systemd unit with its own capabilities, which verifies the pinned grant key, its own node id, lifetime, expiry, a persisted nonce cache and the revocation list served by `GET /nodes/grant-revocations` before running one fixed verb per action and its inverse. Results come back signed with the node's enrolment key. The helper refuses to start if its grant key equals the node-task key, and the CI no-shell check covers it. ADR 0060. Open: building and signing `athena-helper` in the release workflow, and shellcheck on the installer.
+
 **4.2 First executor actions.**
 
 | Action | Runs via | Precondition | Snapshot | Verify | Rollback |
@@ -445,10 +447,14 @@ Extension patterns used below:
 | Revoke federated credentials, rotate a secret, validate a secret live | Executor through a provider connector and the egress proxy | Owner confirmed | Metadata only | Old credential rejected | None: irreversible, level 0 or 1 only |
 | Pin a package to a clean version | Patch workspace (1.2), or node helper for OS packages | Clean version known | Installed version | Version present | Reinstall previous, unless malicious |
 
+**Status, 21 December 2026:** **Partial:** ce3a86d, deb8f60, d68543c, 0e4c0f7. Host firewall block, service stop or disable, container isolation (capped at autonomy level 1, decision 6.3) and OS package pins run through the node helper with a snapshot, verify and inverse, refusing Athena's own management path, a protected unit list and Athena's own containers. `indicator.block` drives the firewall verb end to end. `secret.validate`, `credential.revoke` and `secret.rotate` cover GitHub, GitLab, Slack and AWS through the executor-egress proxy with sealed credentials and hand-written SigV4; revoke and rotate are irreversible, limited to levels 0 and 1, and verified by the provider rejecting the old credential. `package.pin` opens its pull request through `forge.open_pull_request` and never reinstalls a malicious version. Core planners are byte-identical copies of the executor's, checked by tests. ADR 0061. Open: verify does not yet probe that a blocked connection is refused, sensor-policy blocking waits for 5.5, and Azure federated credentials wait for 5.4.
+
 **4.3 Playbooks in CACAO v2.** Playbooks are CACAO v2.0 data. Each step maps to a registered executor action or a human task, tagged with D3FEND. Tracecat is an optional external SOAR, reached over its API. Migration `0032_playbooks`. The first playbooks:
 
 - **Malicious package:** assess, rotate exposed secrets, pin the clean version, hunt for `.pth` hooks.
 - **KEV compromise:** assess, then contain.
+
+**Status, 21 December 2026:** **Done:** a563963, ce93f07, bf8900f, c96662e, 5945b07, 9eb8af4. CACAO v2.0 playbooks are validated (required properties, step types, cycles, reachability, parallel branches) and every action step maps to a catalogued executor action or a human task, tagged with a pinned D3FEND 1.6.0 id. Runs live in migrations 0072 and 0074; executor steps become proposals through the approval path and never execute directly, conditions are CEL, and a scheduler sweep advances runs when their change records settle. The malicious-package and KEV-compromise playbooks ship. Tracecat export is off by default. The Playbooks page starts runs and completes human tasks. ADR 0062. Open: a form on the page for supplying step parameters (the API exists).
 
 **4.4 Reporting timers and CSAF VEX export.**
 
@@ -458,6 +464,8 @@ Extension patterns used below:
 - **Athena's role:** it drafts and a human submits. The report destination is configurable, because the EU Digital Omnibus (unverified) may change routing. This is workflow support, not legal advice.
 - **Export:** add a CSAF VEX export next to `core/athena/export/openvex.py`, with 2.0 as the default and 2.1 opt-in.
 - **Touch:** migration `0033_regulatory_reports`.
+
+**Status, 21 December 2026:** **Done:** 4075029, 551e7f5, 3207788, dcfb603. CRA Article 14 timers (only for products the operator declares it manufactures) and NIS2 incident timers, both off by default, live in migration 0073 with deterministic drafts, reminders before each deadline and when overdue, and submission marked only by a human approver with step-up; the Reports page and `docs/REPORTING.md` say this is workflow support, not legal advice. `GET /export/csaf-vex` returns CSAF 2.0 VEX by default and 2.1 on request, validated against the vendored OASIS schemas. ADR 0063. Open: intermediate reports, a model-drafted summary, and re-pinning the 2.1 schema once OASIS publishes it.
 
 ### Phase 5: Runtime telemetry and detection (after decision 6.1 and Phase 1)
 
