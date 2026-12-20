@@ -208,6 +208,10 @@ def docker_arguments(
     return args
 
 
+NO_NATIVE_MANIFEST = "no matching manifest"
+EMULATED_PLATFORM = "linux/amd64"
+
+
 def ensure_image(image: str, *, timeout: int = 600) -> None:
     inspect = subprocess.run(  # noqa: S603
         ["docker", "image", "inspect", image],  # noqa: S607
@@ -216,15 +220,25 @@ def ensure_image(image: str, *, timeout: int = 600) -> None:
     if inspect.returncode == 0:
         return
     log.info("sandbox.pull", image=image)
-    pull = subprocess.run(  # noqa: S603
-        ["docker", "pull", "--quiet", image],  # noqa: S607
-        capture_output=True, timeout=timeout, check=False,
-    )
+    pull = _pull(image, None, timeout)
+    if pull.returncode != 0 and NO_NATIVE_MANIFEST in pull.stderr.decode("utf-8", "replace"):
+        log.info("sandbox.pull_emulated", image=image, platform=EMULATED_PLATFORM)
+        pull = _pull(image, EMULATED_PLATFORM, timeout)
     if pull.returncode != 0:
         raise SandboxError(
             f"Could not pull scanner image {image}: "
             f"{pull.stderr.decode('utf-8', 'replace').strip()[-300:]}"
         )
+
+
+def _pull(image: str, platform: str | None, timeout: int) -> subprocess.CompletedProcess:
+    command = ["docker", "pull", "--quiet"]
+    if platform is not None:
+        command += ["--platform", platform]
+    return subprocess.run(  # noqa: S603
+        [*command, image],
+        capture_output=True, timeout=timeout, check=False,
+    )
 
 
 def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> SandboxResult:
