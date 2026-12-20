@@ -190,6 +190,19 @@ def _finding_evidence(finding: Finding | None) -> list[dict[str, Any]]:
     ]
 
 
+def _leaked_in(action: str, target: str, finding_id: uuid.UUID | None) -> uuid.UUID:
+    table, _, value = target.partition(":")
+    if table not in FINDING_TABLES:
+        raise ValueError(f"{action} targets the finding the credential leaked in")
+    try:
+        named = uuid.UUID(value)
+    except ValueError:
+        raise ValueError(f"{action} targets the finding the credential leaked in") from None
+    if finding_id is not None and finding_id != named:
+        raise ValueError(f"{action} names the same finding as its target")
+    return named
+
+
 def propose_from_plan(
     session: Session,
     *,
@@ -209,11 +222,7 @@ def propose_from_plan(
     if (rollout_stage == "single") != (rollout_group is None):
         raise ValueError("a canary or fleet proposal names its rollout group, a single one none")
     if action in OBSERVED_ACTIONS:
-        table, _, value = target.partition(":")
-        if table not in FINDING_TABLES:
-            raise ValueError(f"{action} targets the finding the credential leaked in")
-        if table == "finding" and str(finding_id) != value:
-            raise ValueError(f"{action} names the same finding as its target")
+        finding_id = _leaked_in(action, target, finding_id)
     finding = None
     if finding_id is not None:
         finding = session.get(Finding, finding_id)

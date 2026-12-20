@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, can_read, db
 from athena.api.routers.exports import is_uuid
+from athena.approvals.secret_validation import validation_request
 from athena.codefindings import GUIDANCE
 from athena.db.models import VULNERABILITY, Asset, AuditEvent, Finding, Node
 from athena.findings.kinds import CLASS_UID, CLOSED_STATES, RECORDABLE_KINDS, SEVERITIES
@@ -70,6 +71,12 @@ def _serialise(finding: Finding, asset: Asset | None, node: Node | None) -> dict
             else {"origin": detail.get("source")}
         ),
         "detail": detail,
+        "validation": validation_request(
+            str(finding.id),
+            finding.kind,
+            code.get("rule_id") if isinstance(code, dict) else None,
+            detail,
+        ),
     }
 
 
