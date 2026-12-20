@@ -1,4 +1,4 @@
-# 0002 — CEL as the investigation policy language
+# 0040 — CEL as the investigation policy language
 
 **Status:** Accepted · **Date:** 21 December 2026
 **Related:** [Security Agent Implementation Plan](../SECURITY_AGENT_PLAN.md), decision 6.6 and item 3.4 · [Policy files](../../core/athena/llm/policies/README.md)
@@ -39,6 +39,16 @@ Both candidates were checked on PyPI and GitHub on 21 December 2026.
 | Errors | Returned as an `ERROR` value from evaluation (checked locally) | Mapped to `EvalError` |
 
 Both licences are compatible with the project, and neither is AGPL.
+
+### Why 0.1.4 is mature enough
+
+The version number understates the maturity of what runs. The judgement rests on three points:
+
+- **Maintainer.** The package is published by the `cel-expr` organisation, which also owns `cel-spec`, `cel-go` and `cel-cpp`: the CEL project itself, led by Google, not a third party. Its evaluation engine is cel-cpp, which is in production use behind Google Cloud IAM conditions and Envoy, so the binding is the only new code.
+- **Release history.** Four releases in 2026 (February, June twice, November), each tracking a cel-cpp update, with no yanked releases. The Python surface Athena uses (compile with declared variables, evaluate, inspect the result type) has been stable across all four.
+- **Conformance.** Semantics come from cel-cpp, which runs the cel-spec conformance suite in its own CI; the binding's repository carries a conformance runner over the same suite. `cel-python` states no conformance coverage at all.
+
+The residual risk is the binding layer. Athena contains it by using a small surface, pinning the exact version, type-checking every rule at load, failing closed on any error or non-boolean result, bounding every input, and keeping a differential test against the previous Python predicates. If those checks fail on an upgrade, the pin stays; if the binding stalls, `cel-python` can evaluate the same files.
 
 ## Decision
 

@@ -3,7 +3,7 @@
 These files are the deterministic policy the investigation loop checks before it runs a
 tool call or files an evidence request. They are written in
 [CEL](https://cel.dev) and evaluated by `athena/llm/cel_policy.py` with
-`cel-expr-python` (decision record [0002](../../../../docs/decisions/0002-cel-policy-language.md)).
+`cel-expr-python` (decision record [0040](../../../../docs/decisions/0040-cel-policy-language.md)).
 
 | File | Checked by | Before |
 |---|---|---|
