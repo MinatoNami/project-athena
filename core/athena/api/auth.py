@@ -213,6 +213,10 @@ def single_use_credential_expired(
     return issued_within_ttl is None
 
 
+def lock_user(session: Session, user: User) -> None:
+    session.refresh(user, with_for_update=True)
+
+
 def verify_totp(session: Session, user: User, code: str | None) -> bool:
     if not user.mfa_secret or not code:
         return False

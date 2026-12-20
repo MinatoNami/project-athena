@@ -248,6 +248,82 @@ def test_confirm_locks_out_totp_after_repeated_failures(client, session, account
     assert _actions(session, account)[-1] == "MFA_LOCKED_OUT"
 
 
+def test_concurrent_wrong_codes_never_exceed_the_lockout_threshold(
+    client, session, account, clock, monkeypatch
+):
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    secret = _enrol(client, account, clock)
+    threshold = get_settings().mfa_lockout_failures
+    extra = 4
+    calls = []
+    real = A.verify_totp
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(A, "verify_totp", counting)
+    wrong = _wrong_code(secret, clock[0])
+    statuses = []
+
+    def attempt():
+        other = TestClient(client.app, base_url="https://testserver")
+        statuses.append(_login(other, account.email, wrong).status_code)
+
+    threads = [threading.Thread(target=attempt) for _ in range(threshold + extra)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(calls) == threshold
+    assert sorted(statuses) == [401] * threshold + [429] * extra
+
+
+def test_a_login_that_checked_the_old_password_leaves_no_session_after_a_reset(
+    client, session, account, engine
+):
+    import threading
+    import time
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+
+    from athena.db.models import Session_
+
+    factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
+    resetter = factory()
+    outcome = {}
+
+    def attempt():
+        other = TestClient(client.app, base_url="https://testserver")
+        outcome["response"] = _login(other, account.email)
+
+    try:
+        locked = resetter.execute(
+            select(User).where(User.id == account.id).with_for_update()
+        ).scalar_one()
+        thread = threading.Thread(target=attempt)
+        thread.start()
+        time.sleep(1.0)
+        locked.password_hash = A.hash_password("a-replacement-credential-1")
+        locked.password_change_required = True
+        resetter.commit()
+        thread.join()
+    finally:
+        resetter.close()
+
+    assert outcome["response"].status_code == 401
+    session.expire_all()
+    remaining = (
+        session.execute(select(Session_).where(Session_.user_id == account.id)).scalars().all()
+    )
+    assert remaining == []
+
+
 def test_totp_lockout_ends_once_the_failures_age_out_of_the_window(
     client, session, account, clock
 ):

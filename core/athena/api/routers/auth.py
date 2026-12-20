@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from athena.api import auth as A
 from athena.api import totp
 from athena.api.deps import Principal, can_read, current_principal, db, read_with_step_up
+from athena.api.idempotency import withhold_from_replay
 from athena.api.types import AccountEmail
 from athena.audit import record, record_isolated
 from athena.config import get_settings
@@ -39,6 +40,7 @@ class MfaCodeRequest(BaseModel):
 def _refuse_while_mfa_locked(
     session: Session, user: User, *, actor: str, stage: str, request: Request | None = None
 ) -> None:
+    A.lock_user(session, user)
     retry_after = A.mfa_lockout_retry_after(session, user)
     if retry_after is None:
         return
@@ -119,6 +121,13 @@ def login(
     ok = user is not None and user.disabled_at is None and A.verify_password(
         user.password_hash, body.password
     )
+    if ok:
+        assert user is not None
+        seen_hash = user.password_hash
+        A.lock_user(session, user)
+        ok = user.disabled_at is None and (
+            user.password_hash == seen_hash or A.verify_password(user.password_hash, body.password)
+        )
     if not ok:
         record_isolated(
             actor="anonymous",
@@ -256,9 +265,11 @@ def step_up(
 
 @router.post("/mfa/enrol")
 def mfa_enrol(
+    response: Response,
     principal: Principal = Depends(read_with_step_up),
     session: Session = Depends(db),
 ) -> dict:
+    withhold_from_replay(response)
     user = principal.user
     if user.mfa_enabled:
         raise HTTPException(status.HTTP_409_CONFLICT, "MFA is already active; reset it first")
@@ -282,6 +293,7 @@ def mfa_confirm(
     session: Session = Depends(db),
 ) -> dict:
     user = principal.user
+    A.lock_user(session, user)
     if user.mfa_enabled or not user.mfa_secret:
         raise HTTPException(status.HTTP_409_CONFLICT, "No pending MFA enrolment")
 
