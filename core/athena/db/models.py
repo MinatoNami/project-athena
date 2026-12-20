@@ -18,6 +18,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, ENUM, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -427,24 +428,45 @@ FINDING_STATES = (
 )
 finding_state_enum = ENUM(*FINDING_STATES, name="finding_state", create_type=False)
 
+VULNERABILITY = "vulnerability"
+FINDING_KINDS = (
+    VULNERABILITY, "misconfiguration", "exposure", "secret", "malicious_package", "ai_asset",
+    "detection", "incident",
+)
+
 
 class Finding(Base):
     __tablename__ = "finding"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     group_key: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(
+        String(24), nullable=False, default=VULNERABILITY, server_default=VULNERABILITY
+    )
+    class_uid: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2002, server_default="2002"
+    )
     vulnerability_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("vulnerability.id", ondelete="CASCADE"), nullable=False
+        Text, ForeignKey("vulnerability.id", ondelete="CASCADE"), nullable=True
     )
     asset_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), nullable=True
     )
     component_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("component.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("component.id", ondelete="CASCADE"), nullable=True
     )
+    node_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("node.id", ondelete="CASCADE")
+    )
+    cloud_resource_ref: Mapped[str | None] = mapped_column(Text)
+    identity_ref: Mapped[str | None] = mapped_column(Text)
+    fingerprint: Mapped[str | None] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(Text)
+    severity: Mapped[str | None] = mapped_column(String(16))
+    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     state: Mapped[str] = mapped_column(finding_state_enum, nullable=False, default="discovered")
-    match_method: Mapped[str] = mapped_column(String(32), nullable=False)
-    match_confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    match_method: Mapped[str] = mapped_column(String(32), nullable=True)
+    match_confidence: Mapped[float] = mapped_column(Float, nullable=True)
     matched_range_id: Mapped[int | None] = mapped_column(BigInteger)
     matched_source: Mapped[str | None] = mapped_column(String(32))
     matched_release: Mapped[str | None] = mapped_column(String(32))
@@ -458,7 +480,7 @@ class Finding(Base):
     risk_score: Mapped[int | None] = mapped_column(SmallInteger)
     risk_band: Mapped[str | None] = mapped_column(String(16))
     confidence: Mapped[float | None] = mapped_column(Float)
-    advisory_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    advisory_revision: Mapped[int] = mapped_column(Integer, nullable=True)
     first_seen: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -473,6 +495,10 @@ class Finding(Base):
     __table_args__ = (
         UniqueConstraint(
             "vulnerability_id", "asset_id", "component_id", name="finding_instance_uniq"
+        ),
+        Index(
+            "finding_fingerprint_uniq", "kind", "fingerprint", unique=True,
+            postgresql_where=text("kind <> 'vulnerability'"),
         ),
     )
 

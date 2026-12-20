@@ -8,6 +8,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from athena.db.models import (
+    VULNERABILITY,
     Asset,
     AssetComponent,
     AssetEdge,
@@ -123,7 +124,8 @@ def count_affected_assets(session: Session, *, vulnerability_id: str) -> dict[st
         text(
             "SELECT a.tier, count(*) AS n FROM finding f "
             "  JOIN asset a ON a.id = f.asset_id "
-            " WHERE f.vulnerability_id = :v AND f.state <> 'unmatched' GROUP BY a.tier"
+            " WHERE f.kind = 'vulnerability' AND f.vulnerability_id = :v"
+            "   AND f.state <> 'unmatched' GROUP BY a.tier"
         ),
         {"v": vulnerability_id},
     ).all()
@@ -133,7 +135,7 @@ def count_affected_assets(session: Session, *, vulnerability_id: str) -> dict[st
 def get_related_findings(session: Session, *, asset_id: str) -> dict[str, Any]:
     rows = session.execute(
         select(Finding.vulnerability_id, Finding.state, Finding.risk_band)
-        .where(Finding.asset_id == asset_id)
+        .where(Finding.asset_id == asset_id, Finding.kind == VULNERABILITY)
         .limit(MAX_ROWS)
     ).all()
     return {

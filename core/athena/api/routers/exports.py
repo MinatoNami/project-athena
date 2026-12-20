@@ -9,8 +9,8 @@ from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, can_operate, db
 from athena.audit import record
-from athena.db.models import Asset
-from athena.export import sbom_for, vex_document
+from athena.db.models import FINDING_KINDS, Asset
+from athena.export import ocsf_findings, sbom_for, vex_document
 
 router = APIRouter(tags=["exports"])
 
@@ -23,7 +23,7 @@ def is_uuid(value: str) -> bool:
     return True
 
 
-def _download(document: dict[str, Any], filename: str, media_type: str) -> JSONResponse:
+def _download(document: dict[str, Any] | list[Any], filename: str, media_type: str) -> JSONResponse:
     return JSONResponse(
         content=document,
         media_type=media_type,
@@ -75,3 +75,28 @@ def export_openvex(
         detail={"statements": counts, "vulnerability_id": vulnerability_id},
     )
     return _download(document, "athena.openvex.json", "application/json")
+
+
+@router.get("/export/ocsf")
+def export_ocsf(
+    asset_id: str | None = None,
+    kind: str | None = None,
+    principal: Principal = Depends(can_operate),
+    session: Session = Depends(db),
+) -> JSONResponse:
+    if asset_id is not None and (not is_uuid(asset_id) or session.get(Asset, asset_id) is None):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such asset")
+    if kind is not None and kind not in FINDING_KINDS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unknown finding kind")
+    events = ocsf_findings(session, asset_id=asset_id, kind=kind)
+    counts: dict[str, int] = {}
+    for event in events:
+        counts[event["class_name"]] = counts.get(event["class_name"], 0) + 1
+    record(
+        session,
+        actor=principal.actor,
+        action="OCSF_EXPORTED",
+        subject=f"asset:{asset_id}" if asset_id else "estate",
+        detail={"events": counts, "kind": kind},
+    )
+    return _download(events, "athena.ocsf.json", "application/json")

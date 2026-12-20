@@ -116,6 +116,7 @@ def _sweep_triage(session, last_run: dict[str, float], now: float) -> None:
               JOIN vulnerability v ON v.id = f.vulnerability_id
               JOIN asset a ON a.id = f.asset_id
              WHERE f.state = 'discovered'
+               AND f.kind = 'vulnerability'
                AND f.investigation_id IS NULL
                -- Retracted reports are out of the list, so they are out of the
                -- budget too: a withdrawn malware record would otherwise sort first.

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from athena import __version__
 from athena.db.models import (
+    VULNERABILITY,
     Asset,
     Component,
     Finding,
@@ -159,6 +160,7 @@ def vex_document(
         .join(Asset, Asset.id == Finding.asset_id)
         .join(Component, Component.id == Finding.component_id)
         .outerjoin(InvestigationRecord, InvestigationRecord.id == Finding.investigation_id)
+        .where(Finding.kind == VULNERABILITY)
         .where(Asset.tombstoned_at.is_(None))
         .where(Vulnerability.withdrawn_at.is_(None))
         .where(Finding.state != "unmatched")

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from athena.config import get_settings
 from athena.db.models import (
+    VULNERABILITY,
     Finding,
     IntelSource,
     InvestigationRecord,
@@ -97,6 +98,7 @@ def detection_latency(session: Session) -> Metric:
         .select_from(Finding)
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
         .where(
+            Finding.kind == VULNERABILITY,
             Vulnerability.published_at.is_not(None),
             Vulnerability.published_at > watching_since,
             Finding.first_seen >= Vulnerability.published_at,
@@ -157,7 +159,9 @@ def false_positive_rate(session: Session) -> Metric:
         denominator_label="findings with a verdict",
     )
     assessed = session.execute(
-        select(func.count()).select_from(Finding).where(Finding.investigation_id.is_not(None))
+        select(func.count())
+        .select_from(Finding)
+        .where(Finding.kind == VULNERABILITY, Finding.investigation_id.is_not(None))
     ).scalar_one()
     m.denominator = assessed
     if assessed < MIN_FOR_RATE:
@@ -330,6 +334,7 @@ def sla_report(session: Session) -> dict[str, Any]:
             .select_from(Finding)
             .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
             .where(
+                Finding.kind == VULNERABILITY,
                 Finding.risk_band == band,
                 Finding.state.notin_(
                     ("resolved", "false_positive", "no_fix_available", "unmatched")

@@ -14,6 +14,7 @@ from athena.audit import record
 from athena.config import get_settings
 from athena.control import is_investigation_paused
 from athena.db.models import (
+    VULNERABILITY,
     AffectedRange,
     Asset,
     Component,
@@ -108,7 +109,11 @@ def list_findings(
     no_fix = (
         select(func.count(func.distinct(Finding.vulnerability_id)))
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
-        .where(Finding.state == "no_fix_available", Vulnerability.withdrawn_at.is_(None))
+        .where(
+            Finding.kind == VULNERABILITY,
+            Finding.state == "no_fix_available",
+            Vulnerability.withdrawn_at.is_(None),
+        )
     )
     if asset_id:
         no_fix = no_fix.where(Finding.asset_id == asset_id)
@@ -155,7 +160,7 @@ def get_finding(
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
         .join(Asset, Asset.id == Finding.asset_id)
         .join(Component, Component.id == Finding.component_id)
-        .where(Finding.id == finding_id)
+        .where(Finding.id == finding_id, Finding.kind == VULNERABILITY)
     ).first()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such finding")

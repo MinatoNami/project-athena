@@ -8,7 +8,7 @@ import structlog
 from sqlalchemy import select
 
 from athena.db.base import session_scope
-from athena.db.models import Finding, InvestigationRecord
+from athena.db.models import VULNERABILITY, Finding, InvestigationRecord
 from athena.queue.registry import handler
 from athena.risk import score
 
@@ -29,7 +29,7 @@ def rescore_all(*, dry_run: bool = False) -> dict[str, Any]:
         with session_scope() as session:
             query = (
                 select(Finding)
-                .where(Finding.investigation_id.is_not(None))
+                .where(Finding.kind == VULNERABILITY, Finding.investigation_id.is_not(None))
                 .order_by(Finding.id)
                 .limit(BATCH)
             )
