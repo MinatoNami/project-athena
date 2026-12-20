@@ -1,4 +1,4 @@
-# 0003 — Adopt a pinned subset of Agent Threat Rules
+# 0041 — Adopt a pinned subset of Agent Threat Rules
 
 **Status:** Accepted · **Date:** 21 December 2026
 **Related:** [Security Agent Implementation Plan](../SECURITY_AGENT_PLAN.md), item 3.3 · `core/athena/llm/screen.py` · `core/athena/llm/rules/NOTICE-atr.md`

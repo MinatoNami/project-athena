@@ -1,4 +1,4 @@
-# 0004 — Defer OpenShell for confining tool execution
+# 0042 — Defer OpenShell for confining tool execution
 
 **Status:** Accepted (defer) · **Date:** 21 December 2026
 **Related:** [Security Agent Implementation Plan](../SECURITY_AGENT_PLAN.md), Track S item S.5 · `core/athena/scanners/sandbox.py` · `core/athena/investigation/loop.py` · `executor/`
