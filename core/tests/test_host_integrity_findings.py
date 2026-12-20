@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+import hashlib
+import uuid
+
+from sqlalchemy import select
+
+from athena.nodes import host_state, integrity
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _host_and_node(session):
+    from athena.db.models import Node
+    from athena.inventory.identity import AssetKind
+    from athena.inventory.service import register_asset
+
+    host, _ = register_asset(
+        session, kind=AssetKind.HOST, identity_key=f"host:{uuid.uuid4()}", display_name="box"
+    )
+    session.flush()
+    node = Node(
+        display_name="box",
+        public_key=uuid.uuid4().bytes * 2,
+        capabilities=[],
+        asset_id=host.id,
+    )
+    session.add(node)
+    session.flush()
+    return host, node
+
+
+def _file(path, content="x", **extra):
+    return {
+        "path": path,
+        "type": "file",
+        "sha256": _sha(content),
+        "size": len(content),
+        "mode": 0o644,
+        "uid": 0,
+        "gid": 0,
+        "mtime": "2026-12-01T00:00:00Z",
+        **extra,
+    }
+
+
+def _dir(path, **extra):
+    return {"path": path, "type": "dir", "size": 0, "mode": 0o755, "uid": 0, "gid": 0, **extra}
+
+
+def _collect(session, host, node, *entries, errors=None, truncated=False):
+    from athena.inventory.service import start_scan
+
+    outcome = host_state.file_integrity(
+        session,
+        asset=host,
+        run=start_scan(session, asset=host, kind="host", tool="athena-node/test"),
+        data={
+            "roots": ["/etc"],
+            "entries": list(entries),
+            "errors": errors or [],
+            "truncated": truncated,
+        },
+        node_id=node.id,
+    )
+    session.flush()
+    return outcome
+
+
+def _findings(session, host):
+    from athena.db.models import Finding
+
+    return {
+        f.detail["path"]: f
+        for f in session.execute(
+            select(Finding).where(Finding.asset_id == host.id, Finding.kind == "misconfiguration"),
+            execution_options={"populate_existing": True},
+        ).scalars()
+    }
+
+
+def _audits(session, action):
+    from athena.db.models import AuditEvent
+
+    return session.execute(select(AuditEvent).where(AuditEvent.action == action)).scalars().all()
+
+
+def _baseline(session, host, path):
+    from athena.db.models import HostFile
+
+    return session.execute(
+        select(HostFile.baseline).where(HostFile.asset_id == host.id, HostFile.path == path)
+    ).scalar_one()
+
+
+def test_the_first_complete_run_sets_a_baseline_and_raises_nothing(session):
+    host, node = _host_and_node(session)
+    outcome = _collect(session, host, node, _file("/etc/passwd", "p"), _dir("/etc/sudoers.d"))
+    assert outcome["integrity_changes"] == 0 and _findings(session, host) == {}
+    assert _baseline(session, host, "/etc/passwd") == {
+        "file_type": "file",
+        "sha256": _sha("p"),
+        "mode": 0o644,
+        "uid": 0,
+        "gid": 0,
+    }
+
+
+def test_a_changed_hash_raises_one_audited_finding_keyed_on_the_path(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/ssh/sshd_config", "a"))
+    before = len(_audits(session, "FILE_INTEGRITY_CHANGED"))
+    outcome = _collect(session, host, node, _file("/etc/ssh/sshd_config", "b"))
+    again = _collect(session, host, node, _file("/etc/ssh/sshd_config", "b"))
+
+    (finding,) = _findings(session, host).values()
+    assert outcome["integrity_findings"] == {"created": 1}
+    assert again["integrity_findings"] == {"refreshed": 1}
+    assert finding.node_id == node.id and finding.state == "discovered"
+    assert finding.class_uid == 2003 and finding.severity == "medium"
+    assert finding.detail["change"] == "modified" and finding.detail["fields"] == ["sha256"]
+    assert finding.detail["baseline"]["sha256"] == _sha("a")
+    assert finding.detail["observed"]["sha256"] == _sha("b")
+    assert len(_audits(session, "FILE_INTEGRITY_CHANGED")) == before + 1
+
+
+def test_a_partial_run_neither_raises_nor_moves_the_baseline(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/passwd", "p"))
+    partial = _collect(
+        session,
+        host,
+        node,
+        _file("/etc/passwd", "q"),
+        errors=[{"path": "/etc/sudoers.d", "reason": "permission denied"}],
+    )
+    assert not partial["complete"] and "integrity_changes" not in partial
+    assert _findings(session, host) == {}
+    assert _baseline(session, host, "/etc/passwd")["sha256"] == _sha("p")
+
+    complete = _collect(session, host, node, _file("/etc/passwd", "q"))
+    assert complete["integrity_findings"] == {"created": 1}
+
+
+def test_a_setuid_bit_or_world_write_is_high(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/usr/bin/tool"), _file("/etc/cron.d/job"))
+    _collect(
+        session,
+        host,
+        node,
+        _file("/usr/bin/tool", mode=0o4755),
+        _file("/etc/cron.d/job", mode=0o666),
+    )
+    found = _findings(session, host)
+    assert found["/usr/bin/tool"].severity == "high"
+    assert found["/usr/bin/tool"].detail["fields"] == ["mode"]
+    assert found["/etc/cron.d/job"].severity == "high"
+
+
+def test_files_appearing_and_disappearing_in_a_watched_directory_raise(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _dir("/etc/sudoers.d"), _file("/etc/sudoers.d/ops"))
+    _collect(
+        session,
+        host,
+        node,
+        _dir("/etc/sudoers.d"),
+        _file("/etc/sudoers.d/evil"),
+        _dir("/etc/sudoers.d/nested"),
+        _file("/etc/sudoers.d/nested/deeper"),
+    )
+    found = _findings(session, host)
+    assert {p: f.detail["change"] for p, f in found.items()} == {
+        "/etc/sudoers.d/ops": "disappeared",
+        "/etc/sudoers.d/evil": "appeared",
+        "/etc/sudoers.d/nested": "appeared",
+        "/etc/sudoers.d/nested/deeper": "appeared",
+    }
+
+
+def test_a_missing_watched_path_that_appears_raises(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, {"path": "/etc/ld.so.preload", "type": "missing"})
+    _collect(session, host, node, _file("/etc/ld.so.preload", "/opt/x.so"))
+    (finding,) = _findings(session, host).values()
+    assert finding.detail["change"] == "appeared"
+
+
+def test_changing_the_watched_list_raises_nothing(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/passwd"), _dir("/etc/sudoers.d"))
+    _collect(session, host, node, _file("/etc/passwd"), _file("/etc/group"))
+    assert _findings(session, host) == {}
+
+
+def test_accepting_a_change_makes_it_the_baseline_and_a_later_change_regresses(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    _collect(session, host, node, _file("/etc/hosts", "b"))
+
+    accepted = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit"
+    )
+    session.flush()
+    assert accepted["accepted"] and accepted["resolved"] == 1
+    assert _baseline(session, host, "/etc/hosts")["sha256"] == _sha("b")
+    assert _findings(session, host)["/etc/hosts"].state == "resolved"
+    (audit,) = [
+        a
+        for a in _audits(session, "FILE_INTEGRITY_BASELINE_ACCEPTED")
+        if a.subject == f"asset:{host.id}"
+    ]
+    assert audit.detail["reason"] == "planned edit"
+
+    quiet = _collect(session, host, node, _file("/etc/hosts", "b"))
+    assert quiet["integrity_changes"] == 0
+    assert _findings(session, host)["/etc/hosts"].state == "resolved"
+
+    _collect(session, host, node, _file("/etc/hosts", "c"))
+    assert _findings(session, host)["/etc/hosts"].state == "regressed"
+
+
+def test_a_reverted_file_keeps_its_finding_open_until_someone_accepts_it(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    _collect(session, host, node, _file("/etc/hosts", "b"))
+    reverted = _collect(session, host, node, _file("/etc/hosts", "a"))
+    assert reverted["integrity_changes"] == 0
+    assert _findings(session, host)["/etc/hosts"].state == "discovered"
+
+
+def test_accepting_a_disappeared_file_resolves_its_finding(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _dir("/etc/cron.d"), _file("/etc/cron.d/job"))
+    _collect(session, host, node, _dir("/etc/cron.d"))
+    outcome = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/cron.d/job", actor="user:test", reason="removed"
+    )
+    assert outcome == {"accepted": True, "baseline": None, "resolved": 1}
+    nothing = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/never", actor="user:test", reason="x"
+    )
+    assert nothing == {"accepted": False}
+
+
+def test_findings_per_run_are_capped(session, monkeypatch):
+    monkeypatch.setattr(integrity, "MAX_FINDINGS_PER_RUN", 2)
+    host, node = _host_and_node(session)
+    paths = [f"/etc/f{i}" for i in range(5)]
+    _collect(session, host, node, *(_file(p, "a") for p in paths))
+    outcome = _collect(session, host, node, *(_file(p, "b") for p in paths))
+    assert outcome["integrity_changes"] == 5 and outcome["integrity_findings_capped"]
+    assert len(_findings(session, host)) == 2
+
+
+def test_ingest_raises_integrity_findings_against_the_reporting_node(session, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import UTC, datetime, timedelta
+
+    from athena.db.models import NodeTask
+    from athena.workers import node_ingest
+
+    @contextmanager
+    def same_session():
+        yield session
+        session.flush()
+
+    monkeypatch.setattr(node_ingest, "session_scope", same_session)
+    host, node = _host_and_node(session)
+
+    def ingest(content):
+        task = NodeTask(
+            node_id=node.id,
+            capability="check_file_integrity",
+            args={},
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            nonce=uuid.uuid4().hex,
+            succeeded=True,
+            result={
+                "capability": "check_file_integrity",
+                "data": {
+                    "roots": ["/etc/passwd"],
+                    "entries": [_file("/etc/passwd", content)],
+                    "errors": [],
+                    "truncated": False,
+                },
+            },
+        )
+        session.add(task)
+        session.flush()
+        return node_ingest.ingest({"task_id": task.id})
+
+    ingest("a")
+    outcome = ingest("b")
+    assert outcome["integrity_findings"] == {"created": 1}
+    (finding,) = _findings(session, host).values()
+    assert finding.node_id == node.id and finding.asset_id == host.id

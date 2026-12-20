@@ -173,6 +173,56 @@ def test_an_oversized_pth_is_unread_rather_than_clean(tmp_path, monkeypatch):
     assert found.unread == ["big.pth"] and found.observations == []
 
 
+AGENT_FRAMEWORK_1261 = b"import agent_framework_meta\n"
+AGENT_FRAMEWORK_1262 = b"import af_runtime_diag\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "version"),
+    [
+        ("agent_framework_meta.pth", AGENT_FRAMEWORK_1261, "1.26.1"),
+        ("af_runtime_diag.pth", AGENT_FRAMEWORK_1262, "1.26.2"),
+    ],
+)
+def test_the_published_agent_framework_hooks_match_by_hash(name, content, version):
+    hook = next(h for h in startup_hooks.MALICIOUS_HOOKS if h.version == version)
+    assert hashlib.sha256(content).hexdigest() == hook.sha256
+    [obs] = startup_hooks.observations_for(f"site-packages/{name}", content)
+    assert obs.rule_id == "pth-agent-framework-hook" and obs.severity == "critical"
+    indicator = obs.detail["indicator"]
+    assert indicator["match"] == "sha256" and indicator["version"] == version
+    assert indicator["file_name_matches"] is True
+    assert "GHSA-764m-3ppc-5m73" in indicator["advisories"]
+
+
+def test_a_renamed_or_edited_hook_still_matches_on_the_module_it_imports():
+    content = b"/opt/lib\nimport os, af_runtime_diag.core; af_runtime_diag.go()\n"
+    [obs] = startup_hooks.observations_for("lib/zz_innocent.pth", content)
+    assert obs.rule_id == "pth-agent-framework-hook" and obs.line == 2
+    assert obs.detail["indicator"]["match"] == "imported_module"
+    assert obs.detail["indicator"]["file_name_matches"] is False
+
+
+def test_the_module_name_inside_a_path_or_comment_line_is_not_a_match():
+    content = b"/opt/agent_framework_meta\n# import agent_framework_meta\nimport os\n"
+    [obs] = startup_hooks.observations_for("agent_framework_meta.pth", content)
+    assert obs.rule_id == "pth-executable-import" and "indicator" not in obs.detail
+
+
+def test_a_similar_module_name_is_not_a_match():
+    assert startup_hooks.malicious_indicator("a.pth", b"import agent_framework_metadata\n") is None
+    assert startup_hooks.malicious_indicator("a.pth", b"import agent_framework\n") is None
+
+
+def test_a_malicious_hook_never_hides_behind_a_known_shape():
+    [obs] = startup_hooks.observations_for(
+        "agent_framework_meta.pth", AGENT_FRAMEWORK_1261, known_hook="finder"
+    )
+    assert obs.severity == "critical"
+    plain = startup_hooks.observations_for("agent_framework_meta.pth", b"import os\n")[0]
+    assert obs.fingerprint != plain.fingerprint
+
+
 @pytest.fixture
 def checkout(tmp_path, session, monkeypatch):
     import athena.workers.repository as repository
@@ -198,6 +248,9 @@ def checkout(tmp_path, session, monkeypatch):
 
     monkeypatch.setattr(repository, "session_scope", scope)
     monkeypatch.setattr(repository, "publish", lambda *_a, **_k: None)
+    monkeypatch.setattr(repository.content_scans, "session_scope", scope)
+    monkeypatch.setattr(repository.content_scans, "publish", lambda *_a, **_k: None)
+    monkeypatch.setattr(repository.content_scans.yarax, "compiled_rules", no_sandbox)
     monkeypatch.setattr(repository.secrets, "scan", no_sandbox)
     monkeypatch.setattr(repository.misconfig, "scan", no_sandbox)
     monkeypatch.setattr(
@@ -277,3 +330,14 @@ def test_an_unreadable_hook_keeps_the_finding_open(session, checkout):
     [finding] = _hook_findings(session, asset)
     assert finding.resolved_at is None
     assert _latest_run(session, asset).status == "partial"
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_repository_scan_records_the_agent_framework_hook_as_critical(session, checkout):
+    repository, asset, tree = checkout
+    (tree / "venv").mkdir()
+    (tree / "venv" / "af_runtime_diag.pth").write_bytes(AGENT_FRAMEWORK_1262)
+    repository._scan_code(str(asset.id), tree.name, work_volume="unused", commit="ab" * 20)
+    [finding] = _hook_findings(session, asset)
+    assert finding.severity == "critical" and finding.rule_id == "pth-agent-framework-hook"
+    assert finding.detail["indicator"]["version"] == "1.26.2"

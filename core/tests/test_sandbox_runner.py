@@ -204,8 +204,18 @@ def test_the_runner_refuses_unpinned_or_unlisted_images(image):
 
 def test_every_configured_scanner_image_is_accepted():
     for image in (SETTINGS.gitleaks_image, SETTINGS.trivy_image, SYFT, GIT,
-                  SETTINGS.osv_scanner_image):
+                  SETTINGS.osv_scanner_image, SETTINGS.layer_image, SETTINGS.yarax_image):
         assert spec_from_wire(_wire(image=image), SETTINGS).image == image
+
+
+def test_an_operator_built_mcp_scanner_image_is_accepted_only_once_configured():
+    pinned = "registry.example/mcp-scanner:4.1.0@sha256:" + "c" * 64
+    with pytest.raises(SpecRefused, match="image"):
+        spec_from_wire(_wire(image=pinned), SETTINGS)
+    configured = SETTINGS.model_copy(update={"mcp_scanner_image": pinned})
+    assert spec_from_wire(_wire(image=pinned), configured).image == pinned
+    with pytest.raises(SpecRefused, match="image"):
+        spec_from_wire(_wire(image=""), SETTINGS)
 
 
 @pytest.mark.parametrize("network", ["bridge", "host", "athena-nodechannel", "container:db", ""])

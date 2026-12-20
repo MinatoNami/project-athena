@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -11,7 +11,8 @@ from athena.correlation import correlate_advisory, correlate_asset
 from athena.correlation.engine import stale_findings
 from athena.db.base import session_scope
 from athena.db.models import Asset, IntelSource, Vulnerability
-from athena.intel import csaf, feeds
+from athena.findings.malicious import changed, sync_malicious_packages
+from athena.intel import csaf, csaf_integrity, csaf_ledger, eol, feeds, nvd
 from athena.intel.ingest import (
     apply_epss,
     apply_kev,
@@ -102,6 +103,7 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
         log.warning("intel.csaf_refused", provider=provider)
         return {"status": "refused", "provider": provider, "reason": "not a configured provider"}
     limit = int(payload.get("limit") or settings.csaf_documents_per_poll)
+    require_signature = settings.csaf_requires_signature(provider)
     name = f"csaf:{csaf.provider_key(provider)}"
 
     with session_scope() as session:
@@ -109,29 +111,59 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
         cursor = source.cursor if source else None
 
     counts = {"new": 0, "revised": 0, "unchanged": 0}
+    integrity_counts: dict[str, int] = {}
     changed: list[str] = []
     skipped: list[str] = []
+    rejected: list[str] = []
+    retracted: list[str] = []
     documents = 0
     error: str | None = None
+
+    def tally(outcomes: dict[str, str]) -> None:
+        for vulnerability_id, outcome in outcomes.items():
+            counts[outcome] += 1
+            if outcome in ("new", "revised"):
+                changed.append(vulnerability_id)
+
     try:
         with feeds.http_client(timeout=60.0) as client:
             _, metadata = feeds.discover_csaf_provider(client, provider)
             index = feeds.csaf_document_index(client, metadata)
-            pending = [e for e in index if csaf.after_cursor(e, cursor)][:limit]
-            for entry in pending:
-                document = feeds.fetch_csaf_document(client, entry.url)
-                try:
+            with session_scope() as session:
+                retry = csaf_ledger.record_listing(session, name, index)
+                retraction = csaf_ledger.retract_missing(session, name, index)
+            retracted = retraction.documents
+            tally(retraction.outcomes)
+            keys = csaf_integrity.ProviderKeys(client, metadata)
+            fresh = [e for e in index if csaf.after_cursor(e, cursor)]
+            again = [e for e in index if e.url in retry and not csaf.after_cursor(e, cursor)]
+            for entry in (fresh + again)[:limit]:
+                raw = feeds.fetch_csaf_raw(client, entry.url)
+                integrity = csaf_integrity.check(
+                    client, entry, raw, keys, require_signature=require_signature
+                )
+                integrity_counts[integrity.status] = integrity_counts.get(integrity.status, 0) + 1
+                if not integrity.accepted:
+                    rejected.append(f"{entry.url}: {integrity.detail}")
                     with session_scope() as session:
-                        outcomes = csaf.ingest_document(session, document)
-                except csaf.CsafError as exc:
-                    skipped.append(f"{entry.url}: {exc}")
-                    outcomes = {}
-                for vulnerability_id, outcome in outcomes.items():
-                    counts[outcome] += 1
-                    if outcome in ("new", "revised"):
-                        changed.append(vulnerability_id)
+                        csaf_ledger.record_rejection(
+                            session, name, entry.url, reason=integrity.detail
+                        )
+                else:
+                    document = feeds.csaf_json_object(raw, entry.url)
+                    try:
+                        with session_scope() as session:
+                            record_, outcomes = csaf.ingest(session, document)
+                            csaf_ledger.record_read(
+                                session, name, entry.url, integrity=integrity.status,
+                                detail=integrity.detail, source_record=record_,
+                            )
+                    except csaf.CsafError as exc:
+                        skipped.append(f"{entry.url}: {exc}")
+                        outcomes = {}
+                    tally(outcomes)
                 documents += 1
-                cursor = entry.cursor
+                cursor = csaf.later_cursor(cursor, entry)
     except feeds.FeedError as exc:
         error = str(exc)
 
@@ -143,6 +175,10 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
         source = session.get(IntelSource, name)
         if error is not None:
             source.cursor = cursor
+        elif rejected:
+            source.last_error = (
+                f"{len(rejected)} document(s) failed integrity checks: {rejected[0]}"
+            )[:2000]
         elif skipped:
             source.last_error = (
                 f"{len(skipped)} document(s) could not be read: {skipped[0]}"
@@ -158,11 +194,82 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
 
     log.info(
         "intel.ingested", source="csaf", provider=provider, documents=documents,
-        skipped=len(skipped), error=error, **counts,
+        skipped=len(skipped), rejected=len(rejected), retracted=len(retracted),
+        integrity=integrity_counts, error=error, **counts,
     )
     return {
         "status": "failed" if error else "ok", "provider": provider, "documents": documents,
-        "skipped": len(skipped), **({"error": error} if error else {}), **counts,
+        "skipped": len(skipped), "rejected": len(rejected), "retracted": len(retracted),
+        "integrity": integrity_counts, **({"error": error} if error else {}), **counts,
+    }
+
+
+NVD_SOURCE = "nvd"
+
+
+def nvd_client(client: Any) -> feeds.NvdClient:
+    return feeds.NvdClient(client, api_key=get_settings().nvd_api_key)
+
+
+@handler("intel.poll.nvd")
+def poll_nvd(payload: dict[str, Any]) -> dict[str, Any]:
+    settings = get_settings()
+    if not settings.nvd_enabled:
+        return {"status": "disabled"}
+    now = datetime.now(UTC)
+    with session_scope() as session:
+        source = session.get(IntelSource, NVD_SOURCE)
+        cursor = nvd.parse_cursor(source.cursor if source else None)
+    start = cursor or now - timedelta(days=settings.nvd_backfill_days)
+    limit = int(payload.get("windows") or settings.nvd_windows_per_poll)
+
+    counts = {"new": 0, "revised": 0, "unchanged": 0}
+    changed: list[str] = []
+    skipped = windows = 0
+    reached = cursor
+    error: str | None = None
+    try:
+        with feeds.http_client(timeout=60.0) as http:
+            client = nvd_client(http)
+            for window in nvd.windows(
+                start, now, size=timedelta(days=settings.nvd_window_days), limit=limit
+            ):
+                for page in client.window(window.params(), page_size=nvd.MAX_PAGE):
+                    parsed, skipped_here = nvd.parse_page(page)
+                    skipped += skipped_here
+                    with session_scope() as session:
+                        for advisory in parsed:
+                            outcome = upsert_advisory(session, advisory)
+                            counts[outcome] += 1
+                            if outcome in ("new", "revised"):
+                                changed.append(advisory.id)
+                reached = window.end
+                windows += 1
+    except feeds.FeedError as exc:
+        error = str(exc)
+
+    stamp = nvd.stamp(reached) if reached else None
+    with session_scope() as session:
+        record_source_result(
+            session, name=NVD_SOURCE, succeeded=error is None, advisories=counts["new"],
+            cursor=stamp, error=error,
+        )
+        if error is not None and stamp:
+            session.get(IntelSource, NVD_SOURCE).cursor = stamp
+        for advisory_id in dict.fromkeys(changed[:5000]):
+            enqueue(
+                session,
+                kind="correlate.advisory",
+                key=advisory_id,
+                payload={"vulnerability_id": advisory_id},
+                priority=4,
+            )
+
+    log.info("intel.ingested", source=NVD_SOURCE, windows=windows, skipped=skipped,
+             cursor=stamp, error=error, **counts)
+    return {
+        "status": "failed" if error else "ok", "windows": windows, "skipped": skipped,
+        "cursor": stamp, **({"error": error} if error else {}), **counts,
     }
 
 
@@ -215,18 +322,80 @@ def poll_epss(payload: dict[str, Any]) -> dict[str, Any]:
     return {"status": "ok", "scored": len(scores), "matched": updated, "model": model}
 
 
+@handler("intel.poll.eol")
+def poll_eol(payload: dict[str, Any]) -> dict[str, Any]:
+    with session_scope() as session:
+        wanted = sorted(
+            {
+                product
+                for asset in eol.targets(session)
+                if (product := eol.product_for(eol.os_of(asset)[0])) is not None
+            }
+        )
+
+    products: dict[str, dict[str, eol.Cycle] | None] = {}
+    errors: list[str] = []
+    with feeds.http_client(timeout=30.0) as client:
+        for product in wanted:
+            try:
+                products[product] = eol.parse_product(feeds.fetch_eol_product(client, product))
+            except (feeds.FeedError, eol.EolError) as exc:
+                products[product] = None
+                errors.append(f"{product}: {exc}")
+
+    today = datetime.now(UTC).date()
+    states: dict[str, int] = {}
+    changes = {"created": 0, "regressed": 0, "resolved": 0}
+    with session_scope() as session:
+        for asset in eol.targets(session):
+            distro, release = eol.os_of(asset)
+            evaluation = eol.evaluate(distro, release, products, today)
+            states[evaluation.state] = states.get(evaluation.state, 0) + 1
+            for change, count in eol.apply(session, asset, evaluation, today).items():
+                changes[change] += count
+        succeeded = not wanted or len(errors) < len(wanted)
+        record_source_result(
+            session, name=eol.SOURCE, succeeded=succeeded,
+            advisories=sum(1 for cycles in products.values() if cycles),
+            error="; ".join(errors[:3]) if errors else None,
+        )
+        if succeeded and errors:
+            source = session.get(IntelSource, eol.SOURCE)
+            source.last_error = (
+                f"{len(errors)} of {len(wanted)} products failed: {errors[0]}"
+            )[:2000]
+        if any(changes.values()):
+            record(
+                session,
+                actor="system:worker",
+                action="EOL_EVALUATED",
+                subject=f"intel_source:{eol.SOURCE}",
+                detail={"states": states, **changes, "failed_products": len(errors)},
+            )
+            publish(session, topic="findings", subject_id=eol.SOURCE)
+
+    log.info("intel.eol", products=len(wanted), failed=len(errors), states=states, **changes)
+    return {
+        "status": "ok" if succeeded else "failed", "products": len(wanted),
+        "failed": len(errors), "states": states, **changes,
+    }
+
+
 VULNRICHMENT_RECHECK_DAYS = 7
 VULNRICHMENT_BATCH = 200
 
 
-def vulnrichment_due(session: Any, *, limit: int) -> list[str]:
-    from datetime import timedelta
+ADP_RECHECK_DAYS = 7
+ADP_BATCH = 200
+ADP_SOURCE = "cisa-adp"
 
+
+def cisa_adp_due(session: Any, *, limit: int) -> list[str]:
     from sqlalchemy import or_, select
 
     from athena.intel.enrichment import eligible
 
-    cutoff = datetime.now(UTC) - timedelta(days=VULNRICHMENT_RECHECK_DAYS)
+    cutoff = datetime.now(UTC) - timedelta(days=ADP_RECHECK_DAYS)
     return list(
         session.execute(
             select(Vulnerability.id)
@@ -247,34 +416,39 @@ def vulnrichment_due(session: Any, *, limit: int) -> list[str]:
     )
 
 
-@handler("intel.enrich.vulnrichment")
-def enrich_vulnrichment(payload: dict[str, Any]) -> dict[str, Any]:
-    batch = int(payload.get("limit") or VULNRICHMENT_BATCH)
+vulnrichment_due = cisa_adp_due
+
+
+@handler("intel.enrich.cisa_adp")
+def enrich_cisa_adp(payload: dict[str, Any]) -> dict[str, Any]:
+    from athena.intel import adp
+
+    batch = int(payload.get("limit") or ADP_BATCH)
+    url = get_settings().cve_services_url
     with session_scope() as session:
-        ids = vulnrichment_due(session, limit=batch)
+        ids = cisa_adp_due(session, limit=batch)
 
     found = absent = failed = moved = 0
+    fields: dict[str, int] = {}
     errors: list[str] = []
     with feeds.http_client(timeout=30.0) as client:
         for cve in ids:
             try:
-                record = feeds.fetch_vulnrichment(client, cve)
+                record_ = feeds.fetch_cve_record(client, cve, url=url)
             except feeds.FeedError as exc:
                 failed += 1
                 errors.append(str(exc))
                 continue
-            assessment = feeds.parse_vulnrichment(record) if record else None
+            parsed = adp.parse(record_)
             with session_scope() as session:
                 vulnerability = session.get(Vulnerability, cve)
                 if vulnerability is None:
                     continue
-                exploited = (assessment or {}).get("exploitation") in ("poc", "active")
-                if assessment is not None and vulnerability.exploit_public != exploited:
-                    vulnerability.exploit_public = exploited
-                    moved += 1
-                vulnerability.ssvc_cisa = assessment
-                vulnerability.ssvc_checked_at = datetime.now(UTC)
-            if assessment:
+                changed = adp.apply(vulnerability, parsed)
+            for name in changed:
+                fields[name] = fields.get(name, 0) + 1
+            moved += int(bool(changed))
+            if parsed is not None:
                 found += 1
             else:
                 absent += 1
@@ -282,21 +456,104 @@ def enrich_vulnrichment(payload: dict[str, Any]) -> dict[str, Any]:
     with session_scope() as session:
         succeeded = not ids or failed < len(ids)
         record_source_result(
-            session, name="vulnrichment", succeeded=succeeded, advisories=found,
+            session, name=ADP_SOURCE, succeeded=succeeded, advisories=found,
             error="; ".join(errors[:3]) if errors else None,
         )
         if succeeded and errors:
-            source = session.get(IntelSource, "vulnrichment")
+            source = session.get(IntelSource, ADP_SOURCE)
             source.last_error = f"{failed} of {len(ids)} lookups failed: {errors[0]}"[:2000]
         if moved:
             enqueue(
                 session, kind="rescore.findings",
-                key=f"vulnrichment:{datetime.now(UTC):%Y%m%d%H}", payload={}, priority=6,
+                key=f"cisa-adp:{datetime.now(UTC):%Y%m%d%H}", payload={}, priority=6,
             )
-    log.info("intel.vulnrichment", checked=len(ids), found=found, absent=absent,
-             failed=failed, exploit_signal_changed=moved)
+    log.info("intel.cisa_adp", checked=len(ids), found=found, absent=absent,
+             failed=failed, changed=fields)
     return {"checked": len(ids), "found": found, "absent": absent, "failed": failed,
-            "exploit_signal_changed": moved}
+            "exploit_signal_changed": fields.get("exploit_public", 0), "changed": fields}
+
+
+@handler("intel.enrich.vulnrichment")
+def enrich_vulnrichment(payload: dict[str, Any]) -> dict[str, Any]:
+    return enrich_cisa_adp(payload)
+
+
+ALIAS_RECHECK_DAYS = 7
+ALIAS_BATCH = 100
+
+
+def aliases_due(session: Any, *, limit: int) -> list[str]:
+    from sqlalchemy import or_, select
+
+    from athena.intel.enrichment import eligible
+
+    cutoff = datetime.now(UTC) - timedelta(days=ALIAS_RECHECK_DAYS)
+    return list(
+        session.execute(
+            select(Vulnerability.id)
+            .where(
+                *eligible(),
+                or_(
+                    Vulnerability.aliases_checked_at.is_(None),
+                    Vulnerability.aliases_checked_at < cutoff,
+                ),
+            )
+            .order_by(Vulnerability.aliases_checked_at.asc().nulls_first(), Vulnerability.id)
+            .limit(limit)
+        ).scalars()
+    )
+
+
+@handler("intel.enrich.aliases")
+def enrich_aliases(payload: dict[str, Any]) -> dict[str, Any]:
+    from athena.intel import aliases
+
+    settings = get_settings()
+    if not settings.vulnerability_lookup_url.strip():
+        return {"status": "disabled"}
+    batch = int(payload.get("limit") or ALIAS_BATCH)
+    with session_scope() as session:
+        ids = aliases_due(session, limit=batch)
+
+    found = added = removed = failed = 0
+    errors: list[str] = []
+    try:
+        with feeds.http_client(timeout=30.0) as http:
+            client = aliases.VulnerabilityLookup(
+                http, settings.vulnerability_lookup_url,
+                api_key=settings.vulnerability_lookup_api_key,
+            )
+            for cve in ids:
+                try:
+                    result = client.aliases(cve)
+                except feeds.FeedError as exc:
+                    failed += 1
+                    errors.append(str(exc))
+                    continue
+                with session_scope() as session:
+                    if session.get(Vulnerability, cve) is None:
+                        continue
+                    new, gone = aliases.store(session, cve, result)
+                found += int(bool(result))
+                added += new
+                removed += gone
+    except feeds.FeedError as exc:
+        failed = len(ids)
+        errors.append(str(exc))
+
+    with session_scope() as session:
+        succeeded = not ids or failed < len(ids)
+        record_source_result(
+            session, name=aliases.SOURCE, succeeded=succeeded, advisories=added,
+            error="; ".join(errors[:3]) if errors else None,
+        )
+        if succeeded and errors:
+            source = session.get(IntelSource, aliases.SOURCE)
+            source.last_error = f"{failed} of {len(ids)} lookups failed: {errors[0]}"[:2000]
+    log.info("intel.aliases", checked=len(ids), with_aliases=found, added=added,
+             removed=removed, failed=failed)
+    return {"status": "ok" if succeeded else "failed", "checked": len(ids),
+            "with_aliases": found, "added": added, "removed": removed, "failed": failed}
 
 
 @handler("correlate.advisory")
@@ -304,6 +561,9 @@ def correlate_one_advisory(payload: dict[str, Any]) -> dict[str, Any]:
     vulnerability_id = payload["vulnerability_id"]
     with session_scope() as session:
         result = correlate_advisory(session, vulnerability_id)
+        malicious = changed(sync_malicious_packages(session, vulnerability_id=vulnerability_id))
+        if malicious:
+            result["malicious_packages"] = malicious
         assessments = open_compromise_assessments(session, vulnerability_id=vulnerability_id)
         if assessments:
             result["compromise_assessments"] = assessments
@@ -323,7 +583,9 @@ def correlate_one_advisory(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-FINDING_CHANGES = ("created", "reopened", "unmatched", "undecided", "decided")
+FINDING_CHANGES = (
+    "created", "reopened", "unmatched", "undecided", "decided", "malicious_packages",
+)
 
 
 def changed_findings(result: dict[str, Any]) -> bool:
@@ -338,6 +600,9 @@ def correlate_one_asset(payload: dict[str, Any]) -> dict[str, Any]:
         if asset is None:
             return {"status": "unknown_asset"}
         result = correlate_asset(session, asset)
+        malicious = changed(sync_malicious_packages(session, asset_id=asset.id))
+        if malicious:
+            result["malicious_packages"] = malicious
         assessments = open_compromise_assessments(session, asset_id=asset.id)
         if assessments:
             result["compromise_assessments"] = assessments

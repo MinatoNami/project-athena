@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import posixpath
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import bindparam, select, update
+from sqlalchemy.orm import Session
+
+from athena.audit import record
+from athena.db.models import Asset, Finding, HostFile
+from athena.findings.kinds import CLOSED_STATES, FindingSpec, Subject, record_finding
+
+KIND = "misconfiguration"
+KEY_PREFIX = "file-integrity:"
+GROUP_PREFIX = f"{KIND}:{KEY_PREFIX}"
+CATEGORY = "integrity"
+STATE_FIELDS = ("file_type", "sha256", "mode", "uid", "gid")
+MISSING = {"file_type": "missing"}
+MAX_FINDINGS_PER_RUN = 200
+
+SETID_BITS = 0o6000
+WORLD_WRITABLE = 0o002
+
+
+def state_of(row: Any) -> dict[str, Any]:
+    get = row.get if isinstance(row, dict) else lambda name: getattr(row, name)
+    return {name: get(name) for name in STATE_FIELDS if get(name) is not None}
+
+
+def differences(baseline: dict[str, Any], observed: dict[str, Any]) -> list[str]:
+    if baseline.get("file_type") != observed.get("file_type"):
+        return ["file_type"]
+    return [
+        name
+        for name in STATE_FIELDS[1:]
+        if baseline.get(name) is not None
+        and observed.get(name) is not None
+        and baseline[name] != observed[name]
+    ]
+
+
+def _filled(baseline: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
+    return {**observed, **baseline}
+
+
+def _change(baseline: dict[str, Any], observed: dict[str, Any]) -> str:
+    if baseline.get("file_type") == "missing":
+        return "appeared"
+    if observed.get("file_type") == "missing":
+        return "disappeared"
+    if baseline.get("file_type") != observed.get("file_type"):
+        return "type_changed"
+    return "modified"
+
+
+def _severity(baseline: dict[str, Any], observed: dict[str, Any]) -> str:
+    before, after = baseline.get("mode") or 0, observed.get("mode") or 0
+    gained = after & ~before
+    if gained & (SETID_BITS | WORLD_WRITABLE):
+        return "high"
+    if observed.get("file_type") == "symlink" and baseline.get("file_type") != "symlink":
+        return "high"
+    return "medium"
+
+
+def subject_for(asset_id: uuid.UUID, node_id: uuid.UUID | None) -> Subject:
+    return Subject(asset_id=asset_id, node_id=node_id)
+
+
+def _raise(
+    session: Session,
+    *,
+    subject: Subject,
+    actor: str,
+    path: str,
+    baseline: dict[str, Any],
+    observed: dict[str, Any],
+    fields: list[str],
+) -> str:
+    change = _change(baseline, observed)
+    finding, outcome = record_finding(
+        session,
+        FindingSpec(
+            kind=KIND,
+            subject=subject,
+            key=f"{KEY_PREFIX}{path}",
+            title=f"Watched file {change.replace('_', ' ')}: {path}",
+            severity=_severity(baseline, observed),
+            detail={
+                "source": "file_integrity",
+                "path": path,
+                "change": change,
+                "fields": fields,
+                "baseline": baseline,
+                "observed": observed,
+            },
+        ),
+    )
+    if outcome != "refreshed":
+        record(
+            session,
+            actor=actor,
+            action="FILE_INTEGRITY_CHANGED",
+            subject=f"finding:{finding.id}",
+            detail={"path": path, "change": change, "fields": fields, "outcome": outcome},
+        )
+    return outcome
+
+
+def snapshot(session: Session, asset: Asset) -> dict[str, tuple[str, dict | None]]:
+    return {
+        row.path: (row.file_type, row.baseline)
+        for row in session.execute(
+            select(HostFile.path, HostFile.file_type, HostFile.baseline).where(
+                HostFile.asset_id == asset.id, HostFile.category == CATEGORY
+            )
+        )
+    }
+
+
+def _watched_parent(
+    path: str, previous: dict[str, tuple[str, dict | None]], appeared_dirs: set[str]
+) -> bool:
+    directory = posixpath.dirname(path)
+    if directory in appeared_dirs:
+        return True
+    parent = previous.get(directory)
+    return parent is not None and (parent[1] or {}).get("file_type") == "dir"
+
+
+def evaluate(
+    session: Session,
+    *,
+    asset: Asset,
+    node_id: uuid.UUID | None,
+    rows: list[dict[str, Any]],
+    previous: dict[str, tuple[str, dict | None]],
+) -> dict[str, Any]:
+    subject = subject_for(asset.id, node_id)
+    actor = f"node:{node_id}" if node_id else "system:host-state"
+    current = {row["path"]: row for row in rows}
+    baselines: list[dict[str, Any]] = []
+    changes: list[tuple[str, dict, dict, list[str]]] = []
+    appeared_dirs: set[str] = set()
+
+    for path in sorted(current):
+        row = current[path]
+        observed = state_of(row)
+        baseline = (previous.get(path) or (None, None))[1]
+        if baseline is None:
+            if _watched_parent(path, previous, appeared_dirs):
+                baseline = MISSING
+                changes.append((path, MISSING, observed, ["file_type"]))
+                if observed.get("file_type") == "dir":
+                    appeared_dirs.add(path)
+            else:
+                baseline = observed
+            baselines.append({"p": path, "b": baseline})
+            continue
+        fields = differences(baseline, observed)
+        if fields:
+            changes.append((path, baseline, observed, fields))
+            continue
+        filled = _filled(baseline, observed)
+        if filled != baseline:
+            baselines.append({"p": path, "b": filled})
+
+    for path, (_, baseline) in previous.items():
+        if path in current or not baseline or baseline.get("file_type") == "missing":
+            continue
+        parent = current.get(posixpath.dirname(path))
+        if parent is not None and parent["file_type"] == "dir":
+            changes.append((path, baseline, MISSING, ["file_type"]))
+
+    if baselines:
+        table = HostFile.__table__
+        session.connection().execute(
+            update(table)
+            .where(
+                table.c.asset_id == asset.id,
+                table.c.category == CATEGORY,
+                table.c.path == bindparam("p"),
+            )
+            .values(baseline=bindparam("b")),
+            baselines,
+        )
+
+    changes.sort(key=lambda change: change[0])
+    outcomes: dict[str, int] = {}
+    for path, baseline, observed, fields in changes[:MAX_FINDINGS_PER_RUN]:
+        outcome = _raise(
+            session,
+            subject=subject,
+            actor=actor,
+            path=path,
+            baseline=baseline,
+            observed=observed,
+            fields=fields,
+        )
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    return {
+        "integrity_changes": len(changes),
+        "integrity_findings": outcomes,
+        "integrity_findings_capped": len(changes) > MAX_FINDINGS_PER_RUN,
+    }
+
+
+def open_changes(session: Session, *, asset_id: uuid.UUID, limit: int = 500) -> list[Finding]:
+    return list(
+        session.execute(
+            select(Finding)
+            .where(
+                Finding.kind == KIND,
+                Finding.asset_id == asset_id,
+                Finding.group_key.startswith(GROUP_PREFIX, autoescape=True),
+                Finding.state.notin_(CLOSED_STATES),
+            )
+            .order_by(Finding.first_seen.desc())
+            .limit(limit)
+        ).scalars()
+    )
+
+
+def accept_baseline(
+    session: Session, *, asset_id: uuid.UUID, path: str, actor: str, reason: str
+) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    row = session.execute(
+        select(HostFile)
+        .where(
+            HostFile.asset_id == asset_id,
+            HostFile.category == CATEGORY,
+            HostFile.path == path,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    findings = list(
+        session.execute(
+            select(Finding)
+            .where(
+                Finding.kind == KIND,
+                Finding.asset_id == asset_id,
+                Finding.group_key == f"{GROUP_PREFIX}{path}",
+                Finding.state.notin_(CLOSED_STATES),
+            )
+            .with_for_update()
+        ).scalars()
+    )
+    if row is None and not findings:
+        return {"accepted": False}
+
+    baseline = state_of(row) if row is not None else None
+    if row is not None:
+        row.baseline = baseline
+    for finding in findings:
+        finding.state = "resolved"
+        finding.state_changed_at = now
+        finding.last_evaluated_at = now
+    record(
+        session,
+        actor=actor,
+        action="FILE_INTEGRITY_BASELINE_ACCEPTED",
+        subject=f"asset:{asset_id}",
+        detail={
+            "path": path,
+            "baseline": baseline,
+            "resolved": [str(f.id) for f in findings],
+            "reason": reason,
+        },
+    )
+    return {"accepted": True, "baseline": baseline, "resolved": len(findings)}

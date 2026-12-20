@@ -80,15 +80,17 @@ class SpecRefused(SandboxError):
 
 
 def allowed_images(settings: Settings) -> frozenset[str]:
-    return frozenset(
-        {
-            settings.gitleaks_image,
-            settings.trivy_image,
-            settings.syft_image,
-            settings.git_image,
-            settings.osv_scanner_image,
-        }
-    )
+    images = {
+        settings.gitleaks_image,
+        settings.trivy_image,
+        settings.syft_image,
+        settings.git_image,
+        settings.osv_scanner_image,
+        settings.layer_image,
+        settings.yarax_image,
+        settings.mcp_scanner_image,
+    }
+    return frozenset(image for image in images if image)
 
 
 def declared_network(spec: SandboxSpec, settings: Settings) -> str:

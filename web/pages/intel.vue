@@ -28,7 +28,10 @@ async function refreshAll() {
 const ROLE: Record<string, string> = {
   kev: 'CISA Known Exploited Vulnerabilities — confirmed exploitation, due dates, forensic-triage flags.',
   epss: 'FIRST EPSS — probability of exploitation activity in the next 30 days.',
-  vulnrichment: "CISA Vulnrichment — CISA's own SSVC assessment per CVE.",
+  vulnrichment: "CISA Vulnrichment — CISA's own SSVC assessment per CVE (replaced by cisa-adp).",
+  'cisa-adp': "CISA ADP from CVE Services — CISA's SSVC assessment, KEV listing, CWE and CVSS per CVE.",
+  nvd: 'NVD — CVSS, CWE and CPE ranges. A partial source: it never overrides an ecosystem advisory and never clears a component on its own.',
+  'vulnerability-lookup': 'Vulnerability-Lookup sidecar — EUVD, GCVE and other aliases for CVEs with open findings.',
 }
 function role(name: string) {
   if (name.startsWith('osv:')) {
@@ -148,7 +151,7 @@ const ssvc = computed(() => data.value?.cisa_ssvc)
             vector. v4 vectors are recorded and read for decision points, but not scored.
           </li>
           <li>
-            <strong>SSVC</strong> uses CISA's own assessment where Vulnrichment has one,
+            <strong>SSVC</strong> uses CISA's own assessment where CVE Services carries one,
             and otherwise maps the CVSS vector — every decision point says which.
           </li>
           <li>

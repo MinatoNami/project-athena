@@ -156,6 +156,18 @@ def parse(document: dict) -> tuple[list[ObservedComponent], list[str], list[str]
     return components, warnings, notes
 
 
+def image_os(document: dict) -> dict[str, str] | None:
+    distro = document.get("distro") if isinstance(document, dict) else None
+    if not isinstance(distro, dict):
+        return None
+    found = {
+        key: value.strip()[:64]
+        for key, value in (("id", distro.get("id")), ("version_id", distro.get("versionID")))
+        if isinstance(value, str) and value.strip()
+    }
+    return found or None
+
+
 def _first_cpe(artifact: dict) -> str | None:
     for entry in artifact.get("cpes") or []:
         if isinstance(entry, str) and entry.startswith("cpe:"):

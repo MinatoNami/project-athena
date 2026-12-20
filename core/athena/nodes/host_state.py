@@ -5,6 +5,7 @@ import binascii
 import hashlib
 import posixpath
 import re
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
+from athena.aiassets.service import record_host_configs
 from athena.codefindings.service import record_code_scan
 from athena.db.models import (
     Asset,
@@ -21,6 +23,8 @@ from athena.db.models import (
     HostProcess,
     HostService,
 )
+from athena.nodes import integrity
+from athena.nodes.paths import validate_system_path
 from athena.scanners import startup_hooks
 
 MAX_PROCESSES = 20_000
@@ -52,6 +56,10 @@ _BUILD_ID = re.compile(r"^[0-9a-f]{2,128}$")
 
 
 class Malformed(ValueError):
+    pass
+
+
+class OutOfScope(Malformed):
     pass
 
 
@@ -308,7 +316,9 @@ def _store_files(
     }
 
 
-def file_integrity(session, *, asset: Asset, run, data: Any) -> dict[str, Any]:
+def file_integrity(
+    session, *, asset: Asset, run, data: Any, node_id: uuid.UUID | None = None
+) -> dict[str, Any]:
     report, entries = _report(data, "entries")
     errors = _report_errors(report)
 
@@ -336,9 +346,16 @@ def file_integrity(session, *, asset: Asset, run, data: Any) -> dict[str, Any]:
         not errors and not report.get("truncated") and not batch.capped and not batch.malformed
     )
     unhashed = sum(1 for r in rows if r["file_type"] == "file" and not r["sha256"])
+    previous = integrity.snapshot(session, asset)
     stats = _store_files(
         session, asset=asset, run=run, category=CATEGORY_INTEGRITY, rows=rows, complete=complete
     )
+    if complete:
+        stats.update(
+            integrity.evaluate(
+                session, asset=asset, node_id=node_id, rows=rows, previous=previous
+            )
+        )
     return {
         **stats,
         "unhashed": unhashed,
@@ -469,15 +486,36 @@ def _server_names(value: Any) -> list[str]:
     return sorted(set(names))
 
 
-def agent_configs(session, *, asset: Asset, run, data: Any) -> dict[str, Any]:
+def _config_scope(path: str, user_paths: frozenset[str]) -> str:
+    if path in user_paths:
+        return "user"
+    try:
+        validate_system_path(path)
+    except ValueError as exc:
+        raise OutOfScope(path) from exc
+    return "system"
+
+
+def agent_configs(
+    session, *, asset: Asset, run, data: Any, user_paths: list[str] | None = None
+) -> dict[str, Any]:
     report, configs = _report(data, "configs")
     errors = _report_errors(report)
+    allowed = frozenset(user_paths or ())
+    refused: list[str] = []
 
     def parse(item: dict) -> dict[str, Any]:
+        path = _path(item.get("path"))
+        try:
+            scope = _config_scope(path, allowed)
+        except OutOfScope:
+            refused.append(path)
+            raise
         names = _server_names(item.get("server_names", []))
         detail: dict[str, Any] = {
             "format": _text(item.get("format"), 8),
             "server_names": names,
+            "scope": scope,
         }
         if item.get("names_capped") or len(item.get("server_names") or []) > MAX_SERVER_NAMES:
             detail["names_capped"] = True
@@ -485,7 +523,7 @@ def agent_configs(session, *, asset: Asset, run, data: Any) -> dict[str, Any]:
             if value := _text(item.get(key), 200):
                 detail[key] = value
         return {
-            "path": _path(item.get("path")),
+            "path": path,
             "file_type": "file",
             "sha256": _sha(item.get("sha256")),
             "size": _int(item.get("size", 0), low=0, high=2**62),
@@ -514,10 +552,14 @@ def agent_configs(session, *, asset: Asset, run, data: Any) -> dict[str, Any]:
         rows=rows,
         complete=complete,
     )
+    inventory = record_host_configs(session, asset=asset, run=run, rows=rows, complete=complete)
     return {
         **stored,
+        "ai_assets": inventory["stored"],
         "configs": len(rows),
         "mcp_servers": sum(len(r["detail"]["server_names"]) for r in rows),
+        "user_configs": sum(1 for r in rows if r["detail"]["scope"] == "user"),
+        "out_of_scope": sorted(refused)[:MAX_REPORTED_PATHS],
         "unread": len(unread),
         "errors": errors,
         "malformed": batch.malformed,

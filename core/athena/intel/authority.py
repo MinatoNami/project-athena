@@ -38,6 +38,13 @@ def is_distro_ecosystem(ecosystem: str) -> bool:
     return ecosystem.lower() in DISTRO_ECOSYSTEMS
 
 
+PARTIAL_AUTHORITIES = frozenset({Authority.NVD_CPE})
+
+
+def is_partial(authority: Authority) -> bool:
+    return Authority(authority) in PARTIAL_AUTHORITIES
+
+
 def is_authoritative(ecosystem: str, authority: Authority) -> bool:
     if is_distro_ecosystem(ecosystem):
         return authority >= Authority.DISTRO_TRACKER
