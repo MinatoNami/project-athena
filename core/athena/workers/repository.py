@@ -19,7 +19,7 @@ from athena.inventory.service import (
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
 from athena.scanners import manifests, misconfig, secrets, startup_hooks, syft
-from athena.scanners.git import CheckoutError, clone, remove_checkout
+from athena.scanners.git import CheckoutError, clone, ensure_full_history, remove_checkout
 from athena.scanners.sandbox import SandboxError
 from athena.workers import content_scans
 
@@ -48,7 +48,7 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
         checkout, commit = clone(url, work_volume=work_volume, ref=ref)
         if get_settings().code_scans_enabled:
             try:
-                _scan_code(asset_id, checkout, work_volume=work_volume, commit=commit)
+                _scan_code(asset_id, checkout, work_volume=work_volume, commit=commit, url=url)
             except Exception as exc:  # noqa: BLE001
                 log.warning("repository.code_scan_aborted", asset=asset_id, error=str(exc))
         result, tool_version = syft.scan_directory(checkout, work_volume=work_volume)
@@ -137,8 +137,21 @@ def _image_version(image: str) -> str | None:
     return tail.split(":", 1)[1] if ":" in tail else None
 
 
-def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -> None:
+def _history_complete(url: str | None, checkout: str, *, work_volume: str) -> bool:
+    if not url:
+        return False
+    try:
+        return ensure_full_history(url, checkout, work_volume=work_volume)
+    except (CheckoutError, SandboxError) as exc:
+        log.warning("repository.history_not_deepened", checkout=checkout, error=str(exc)[:200])
+        return False
+
+
+def _scan_code(
+    asset_id: str, checkout: str, *, work_volume: str, commit: str, url: str | None = None
+) -> None:
     settings = get_settings()
+    history_complete = _history_complete(url, checkout, work_volume=work_volume)
     scanners = (
         ("secrets", "gitleaks", settings.gitleaks_image),
         ("misconfiguration", "trivy", settings.trivy_image),
@@ -150,16 +163,15 @@ def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -
         error = None
         try:
             if scan_kind == "secrets":
-                result = secrets.scan(checkout, work_volume=work_volume)
-            else:
-                result = misconfig.scan(checkout, work_volume=work_volume)
-            if not result.ok:
+                found = secrets.run(
+                    checkout, work_volume=work_volume, work_dir=settings.work_dir,
+                    history_complete=history_complete,
+                )
+                status, observations, error = found.status, found.observations, found.error
+                stats.update(found.stats)
+            elif not (result := misconfig.scan(checkout, work_volume=work_volume)).ok:
                 status = "timeout" if result.timed_out else "failed"
                 error = f"{tool} failed: {result.diagnosis}: {result.stderr.strip()[-300:]}"
-            elif scan_kind == "secrets":
-                observations = secrets.parse(result.stdout, checkout=checkout)
-                status = "succeeded"
-                stats["scope"] = "working tree only; history not searched"
             else:
                 observations, summary = misconfig.parse(result.stdout)
                 version = misconfig.version_of(result.stdout) or version
