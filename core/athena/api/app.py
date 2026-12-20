@@ -18,6 +18,7 @@ from athena.api.routers import (
     audit,
     auth,
     closeout,
+    cloud,
     code,
     control,
     events,
@@ -92,6 +93,7 @@ def create_app() -> FastAPI:
         runtime_policies.router,
         closeout.router,
         indicators.router,
+        cloud.router,
     ):
         app.include_router(r, prefix="/api/v1")
 
