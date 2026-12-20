@@ -21,6 +21,7 @@ from athena.inventory.service import (
     register_asset,
     start_scan,
 )
+from athena.nodes import host_state
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
 from athena.remediation import link_image_source
@@ -58,13 +59,23 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             tool_version=node.agent_version,
         )
         try:
-            stats = _apply(session, asset=asset, run=run, capability=capability, data=data)
+            with session.begin_nested():
+                stats = _apply(
+                    session, asset=asset, run=run, capability=capability, data=data,
+                    tool_version=node.agent_version,
+                )
         except Exception as exc:  # noqa: BLE001
-            finish_scan(session, run, status="failed", error=f"{type(exc).__name__}: {exc}")
+            finish_scan(
+                session, run, status="failed", error=f"{type(exc).__name__}: {exc}"[:500]
+            )
             log.warning("node.ingest_failed", capability=capability, error=str(exc))
             return {"status": "failed", "capability": capability}
 
-        finish_scan(session, run, status="succeeded", stats=stats)
+        complete = stats.get("complete", True)
+        finish_scan(
+            session, run, status="succeeded" if complete else "partial", stats=stats,
+            error=None if complete else "incomplete observation; previous state kept",
+        )
         task.scan_run_id = run.id
 
         record(
@@ -88,15 +99,22 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
     return {"status": "succeeded", "capability": capability, **stats}
 
 
-def _apply(session, *, asset: Asset, run, capability: str, data: Any) -> dict[str, Any]:
-    stats = _dispatch(session, asset=asset, run=run, capability=capability, data=data)
+def _apply(
+    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None
+) -> dict[str, Any]:
+    stats = _dispatch(
+        session, asset=asset, run=run, capability=capability, data=data,
+        tool_version=tool_version,
+    )
 
     if capability in ("list_ports", "inspect_docker"):
         stats = {**stats, "derived": derive(session)}
     return stats
 
 
-def _dispatch(session, *, asset: Asset, run, capability: str, data: Any) -> dict[str, Any]:
+def _dispatch(
+    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None
+) -> dict[str, Any]:
     match capability:
         case "get_system_info":
             return _system_info(session, asset=asset, data=data)
@@ -105,12 +123,23 @@ def _dispatch(session, *, asset: Asset, run, capability: str, data: Any) -> dict
         case "list_ports":
             return _ports(session, asset=asset, data=data)
         case "list_processes":
-            return {"processes": len(data or [])}
+            return host_state.processes(session, asset=asset, run=run, data=data)
         case "list_services":
-            running = sum(1 for s in data or [] if s.get("active") == "active")
-            return {"services": len(data or []), "services_active": running}
+            return host_state.services(session, asset=asset, run=run, data=data)
         case "inspect_docker":
             return _docker(session, asset=asset, data=data)
+        case "check_file_integrity":
+            return host_state.file_integrity(session, asset=asset, run=run, data=data)
+        case "list_pth_files":
+            return host_state.pth_files(
+                session, asset=asset, run=run, data=data, tool_version=tool_version
+            )
+        case "list_agent_configs":
+            return host_state.agent_configs(session, asset=asset, run=run, data=data)
+        case "list_binaries":
+            return host_state.binaries(session, asset=asset, run=run, data=data)
+        case "list_auth_events":
+            return host_state.auth_events(session, asset=asset, data=data)
     return {"ignored": capability}
 
 

@@ -22,6 +22,11 @@ CAPABILITIES: dict[str, str] = {
     "list_services": "system services and their state",
     "list_ports": "listening sockets",
     "inspect_docker": "local images and containers",
+    "check_file_integrity": "hash, mode, owner and mtime of operator-configured system paths",
+    "list_pth_files": ".pth start-up files in system site-packages",
+    "list_agent_configs": "system-wide MCP and agent config files: path, hash, server names",
+    "list_binaries": "ELF build IDs of package-owned and running binaries",
+    "list_auth_events": "authentication events from the system journal",
 }
 
 

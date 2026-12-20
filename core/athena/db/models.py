@@ -332,6 +332,87 @@ class NodeNonce(Base):
     )
 
 
+def _host_asset_key() -> Mapped[uuid.UUID]:
+    return mapped_column(
+        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
+def _observed_at() -> Mapped[datetime]:
+    return mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class HostProcess(Base):
+    __tablename__ = "host_process"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    pid: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_name: Mapped[str] = mapped_column(Text, nullable=False)
+    command: Mapped[str] = mapped_column(Text, nullable=False)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    observed_at: Mapped[datetime] = _observed_at()
+
+
+class HostService(Base):
+    __tablename__ = "host_service"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    active: Mapped[str] = mapped_column(Text, nullable=False)
+    sub: Mapped[str | None] = mapped_column(Text)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    observed_at: Mapped[datetime] = _observed_at()
+
+
+class HostFile(Base):
+    __tablename__ = "host_file"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    category: Mapped[str] = mapped_column(String(24), primary_key=True)
+    path: Mapped[str] = mapped_column(Text, primary_key=True)
+    file_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    sha256: Mapped[str | None] = mapped_column(Text)
+    previous_sha256: Mapped[str | None] = mapped_column(Text)
+    size: Mapped[int | None] = mapped_column(BigInteger)
+    mode: Mapped[int | None] = mapped_column(Integer)
+    uid: Mapped[int | None] = mapped_column(BigInteger)
+    gid: Mapped[int | None] = mapped_column(BigInteger)
+    mtime: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    first_seen: Mapped[datetime] = _observed_at()
+    observed_at: Mapped[datetime] = _observed_at()
+    changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class HostBinary(Base):
+    __tablename__ = "host_binary"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    path: Mapped[str] = mapped_column(Text, primary_key=True)
+    build_id: Mapped[str | None] = mapped_column(Text, index=True)
+    size: Mapped[int | None] = mapped_column(BigInteger)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    package: Mapped[str | None] = mapped_column(Text)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    observed_at: Mapped[datetime] = _observed_at()
+
+
+class HostAuthEvent(Base):
+    __tablename__ = "host_auth_event"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    event_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    identifier: Mapped[str | None] = mapped_column(Text)
+    pid: Mapped[int | None] = mapped_column(Integer)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    user_name: Mapped[str | None] = mapped_column(Text)
+    remote: Mapped[str | None] = mapped_column(Text)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    observed_at: Mapped[datetime] = _observed_at()
+
+
 class Vulnerability(Base):
     __tablename__ = "vulnerability"
 

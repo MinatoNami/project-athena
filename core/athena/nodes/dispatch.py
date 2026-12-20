@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from athena.config import get_settings
 from athena.db.models import Node, NodeTask
 from athena.nodes.protocol import CAPABILITIES, TASK_TTL
 
@@ -16,9 +17,21 @@ COLLECTION_ORDER = [
     "list_services",
     "list_processes",
     "inspect_docker",
+    "check_file_integrity",
+    "list_pth_files",
+    "list_agent_configs",
+    "list_binaries",
+    "list_auth_events",
 ]
 
 COLLECTION_INTERVAL = timedelta(hours=6)
+
+
+def collection_args(capability: str) -> dict | None:
+    if capability == "check_file_integrity":
+        paths = get_settings().node_integrity_paths
+        return {"paths": list(paths)} if paths else None
+    return {}
 
 
 def enqueue_collection(
@@ -44,11 +57,14 @@ def enqueue_collection(
             continue
         if capability in pending:
             continue
+        args = collection_args(capability)
+        if args is None:
+            continue
         session.add(
             NodeTask(
                 node_id=node.id,
                 capability=capability,
-                args={},
+                args=args,
                 issued_at=now,
                 expires_at=now + TASK_TTL,
                 nonce=secrets.token_hex(16),

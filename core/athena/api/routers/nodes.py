@@ -30,6 +30,7 @@ from athena.nodes.protocol import (
 router = APIRouter(prefix="/nodes", tags=["nodes"])
 
 ENROLMENT_TTL = timedelta(minutes=15)
+MAX_NODE_REQUEST_BYTES = 32 * 1024 * 1024
 OBSERVE_CAPABILITIES = sorted(CAPABILITIES)
 
 
@@ -210,7 +211,12 @@ async def authenticated_node(
     if node is None or node.revoked_at is not None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Unknown or revoked node")
 
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_NODE_REQUEST_BYTES:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "Node request too large")
     body = await request.body()
+    if len(body) > MAX_NODE_REQUEST_BYTES:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "Node request too large")
     try:
         verify_node_signature(
             public_key=node.public_key,

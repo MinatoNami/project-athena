@@ -16,6 +16,25 @@ def _read_secret_file(path: str | None) -> str | None:
     return p.read_text(encoding="utf-8").strip()
 
 
+DEFAULT_INTEGRITY_PATHS = (
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/shadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/ssh/sshd_config",
+    "/etc/ssh/sshd_config.d",
+    "/etc/pam.d",
+    "/etc/crontab",
+    "/etc/cron.d",
+    "/etc/ld.so.preload",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/profile.d",
+    "/etc/systemd/system",
+)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="ATHENA_", extra="ignore")
 
@@ -59,6 +78,17 @@ class Settings(BaseSettings):
     sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
     sandbox_egress_bind_port: int = 3128
     docker_proxy_host: str = "tcp://docker-proxy:2375"
+
+    node_integrity_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_INTEGRITY_PATHS))
+
+    @field_validator("node_integrity_paths")
+    @classmethod
+    def _integrity_paths_are_system_paths(cls, value: list[str]) -> list[str]:
+        from athena.nodes.paths import validate_system_path
+
+        if len(value) > 256:
+            raise ValueError("at most 256 integrity paths may be configured")
+        return [validate_system_path(path) for path in value]
 
     code_scans_enabled: bool = True
     gitleaks_image: str = (
