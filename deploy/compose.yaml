@@ -26,6 +26,7 @@ x-core: &core
     ATHENA_TRUSTED_PROXIES: ${ATHENA_TRUSTED_PROXIES:-web}
     ATHENA_AUTH_RATE_LIMIT_ATTEMPTS: ${ATHENA_AUTH_RATE_LIMIT_ATTEMPTS:-20}
     ATHENA_AUTH_RATE_LIMIT_WINDOW_SECONDS: ${ATHENA_AUTH_RATE_LIMIT_WINDOW_SECONDS:-300}
+    ATHENA_FORGE_HOSTS: ${ATHENA_FORGE_HOSTS:-github.com=github,gitlab.com=gitlab}
   secrets: [master_key, node_signing_key]
   group_add:
     - "${ATHENA_SECRET_GID:-0}"
@@ -129,10 +130,11 @@ services:
       ATHENA_WORK_VOLUME: athena-work
       ATHENA_SANDBOX_NETWORK: athena-sandbox
       ATHENA_SANDBOX_EGRESS_PROXY: egress-proxy:3128
-      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org}
+      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org,registry.npmjs.org,pypi.org,files.pythonhosted.org,proxy.golang.org,sum.golang.org}
       ATHENA_DOCKER_PROXY_HOST: tcp://docker-proxy:2375
       ATHENA_SANDBOX_RUNNER_URL: http://sandbox-runner:8700
       ATHENA_SANDBOX_RUNNER_SECRET_FILE: /run/secrets/sandbox_runner_secret
+      ATHENA_FORGE_READ_TOKEN_FILE: /run/secrets/forge_read_token
       ATHENA_CODE_SCANS_ENABLED: ${ATHENA_CODE_SCANS_ENABLED:-true}
       ATHENA_GITLEAKS_IMAGE: ${ATHENA_GITLEAKS_IMAGE:-}
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
@@ -140,7 +142,7 @@ services:
       ATHENA_GIT_IMAGE: ${ATHENA_GIT_IMAGE:-}
       ATHENA_SIGNER_CALLER: worker
       ATHENA_SIGNER_SECRET_FILE: /run/secrets/signer_worker_secret
-    secrets: [worker_db_password, master_key, node_signing_key, sandbox_runner_secret, mandate_public_key, signer_worker_secret]
+    secrets: [worker_db_password, master_key, node_signing_key, sandbox_runner_secret, mandate_public_key, signer_worker_secret, forge_read_token]
     networks: [private, egress, runner]
     volumes:
       - athena-work:/work
@@ -162,7 +164,7 @@ services:
       ATHENA_WORK_VOLUME: athena-work
       ATHENA_SANDBOX_NETWORK: athena-sandbox
       ATHENA_SANDBOX_EGRESS_PROXY: egress-proxy:3128
-      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org}
+      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org,registry.npmjs.org,pypi.org,files.pythonhosted.org,proxy.golang.org,sum.golang.org}
       ATHENA_DOCKER_PROXY_HOST: tcp://docker-proxy:2375
       ATHENA_GITLEAKS_IMAGE: ${ATHENA_GITLEAKS_IMAGE:-}
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
@@ -263,6 +265,7 @@ services:
       ATHENA_GRANT_PUBLIC_KEY_FILE: /run/secrets/grant_public_key
       ATHENA_EXECUTOR_PRIVATE_KEY_FILE: /run/secrets/executor_private_key
       ATHENA_EGRESS_PROXY: executor-egress:3129
+      ATHENA_FORGE_HOSTS: ${ATHENA_FORGE_HOSTS:-github.com=github,gitlab.com=gitlab}
     secrets: [executor_db_password, grant_public_key, executor_private_key]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"
@@ -388,3 +391,4 @@ secrets:
   mandate_public_key:    { file: ./secrets/mandate_public_key }
   mandate_private_key:   { file: ./secrets/mandate_private_key }
   node_signing_key:      { file: ./secrets/node_signing_key }
+  forge_read_token:      { file: ./secrets/forge_read_token }

@@ -13,6 +13,7 @@ from athena.db.models import Finding, PatchWorkspace
 from athena.queue import publish
 from athena.queue.registry import handler
 from athena.remediation.dedupe import ForgeReader
+from athena.remediation.forge import forge_reader_from_settings
 from athena.remediation.workspace import (
     FAILED,
     NotPatchable,
@@ -28,7 +29,7 @@ PREPARE_JOB = "remediation.prepare_patch"
 
 
 def forge_reader() -> ForgeReader | None:
-    return None
+    return forge_reader_from_settings()
 
 
 def prepare_job_key(finding_id: uuid.UUID | str) -> str:

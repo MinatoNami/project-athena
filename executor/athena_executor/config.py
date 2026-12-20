@@ -28,6 +28,9 @@ class ExecutorSettings(BaseSettings):
     executor_private_key_file: str | None = None
     egress_proxy: str | None = None
 
+    forge_hosts: str = "github.com=github,gitlab.com=gitlab"
+    forge_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+
     def database_url(self) -> URL:
         password = None
         if self.db_password_file:

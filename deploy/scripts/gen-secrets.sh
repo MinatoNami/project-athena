@@ -64,6 +64,13 @@ else
     echo "  create  node signing key"
 fi
 
+if [[ -e secrets/forge_read_token ]]; then
+    echo "  keep    forge_read_token"
+else
+    : > secrets/forge_read_token
+    echo "  create  forge_read_token (empty: open pull requests are not checked until a read-only token is written here)"
+fi
+
 chmod "$SECRET_MODE" secrets/* 2>/dev/null || true
 
 if [[ ! -f .env ]]; then
