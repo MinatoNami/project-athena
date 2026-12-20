@@ -16,11 +16,28 @@ def _migrate() -> int:
     from alembic import command
     from alembic.config import Config
 
+    settings = get_settings()
     cfg = Config("alembic.ini")
-    cfg.set_main_option("sqlalchemy.url", get_settings().database_url)
+    cfg.set_main_option("sqlalchemy.url", settings.database_url)
     command.upgrade(cfg, "head")
     log.info("migrate.complete")
+    if settings.db_role_secrets_dir:
+        _provision_service_logins(settings.database_url, settings.db_role_secrets_dir)
     return 0
+
+
+def _provision_service_logins(database_url: str, secrets_dir: str) -> None:
+    from sqlalchemy import create_engine
+
+    from athena.db.roles import provision_logins
+
+    engine = create_engine(database_url, future=True)
+    try:
+        with engine.begin() as connection:
+            outcome = provision_logins(connection, secrets_dir)
+    finally:
+        engine.dispose()
+    log.info("migrate.roles_provisioned", **outcome)
 
 
 def _serve() -> int:
@@ -248,6 +265,8 @@ def _doctor() -> int:
         _report(checks)
         return 1
 
+    checks.extend(_role_checks())
+
     try:
         sealed = seal("athena-doctor-probe", aad="doctor")
         ok = unseal(**sealed, aad="doctor") == "athena-doctor-probe"
@@ -311,6 +330,31 @@ def _doctor() -> int:
         )
 
     return _report(checks)
+
+
+def _role_checks() -> list[tuple[str, bool, str]]:
+    from athena.db.base import session_scope
+    from athena.db.roles import role_status
+
+    with session_scope() as session:
+        status = role_status(session.connection())
+    missing = status["missing"]
+    identity = (
+        f"connected as {status['user']}, a superuser or RLS-bypassing role; "
+        "use the service's own role"
+        if status["privileged"]
+        else f"connected as {status['user']}"
+    )
+    return [
+        (
+            "database roles",
+            not missing,
+            f"missing {', '.join(missing)}; run `athena migrate`"
+            if missing
+            else f"all present, login enabled for {len(status['login'])}",
+        ),
+        ("database identity", not status["privileged"], identity),
+    ]
 
 
 def _report(checks: list[tuple[str, bool, str]]) -> int:
