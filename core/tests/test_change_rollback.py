@@ -710,3 +710,66 @@ def test_the_guard_sets_a_window_once_and_a_rollback_request_once(
 )
 def test_the_api_and_executor_reach_only_their_lifecycle_columns(role_engines, role, statement):
     _refused(role_engines[role], statement, {})
+
+
+def _window(engine, kind, *, action_class="noop"):
+    with engine.begin() as connection:
+        return connection.execute(
+            text(
+                "INSERT INTO change_window (kind, action_class, starts_at, ends_at, reason, "
+                "created_by) VALUES (:kind, :a, now() - interval '1 minute', "
+                "now() + interval '1 hour', 'drill', 'test') RETURNING id"
+            ),
+            {"kind": kind, "a": action_class},
+        ).scalar_one()
+
+
+def _clear_windows(engine):
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM change_window"))
+        connection.execute(text("UPDATE action_autonomy SET requires_window = false"))
+
+
+def test_the_executor_defers_during_a_freeze_until_it_is_cancelled(
+    engine, role_engines, grant_key, issue
+):
+    change, grant = issue()
+    freeze = _window(engine, "freeze")
+    target = Watched()
+    executor = _executor(role_engines, grant_key, WatchedNoop(target))
+    try:
+        held = executor.run_once()
+        assert (held.result, held.grant_id) == ("deferred", grant)
+        assert _audit(engine, change)[0][1]["code"] == "frozen"
+        assert target.calls == []
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE change_window SET cancelled_at = now(), cancelled_by = 'test' "
+                    "WHERE id = :id"
+                ),
+                {"id": freeze},
+            )
+        assert _next_pass(executor).record_state == "verified"
+    finally:
+        _clear_windows(engine)
+
+
+def test_the_executor_defers_outside_a_required_maintenance_window(
+    engine, role_engines, grant_key, issue
+):
+    change, grant = issue()
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE action_autonomy SET requires_window = true WHERE action_class = 'noop'")
+        )
+    target = Watched()
+    executor = _executor(role_engines, grant_key, WatchedNoop(target))
+    try:
+        held = executor.run_once()
+        assert held.result == "deferred"
+        assert _audit(engine, change)[0][1]["code"] == "outside_window"
+        _window(engine, "maintenance")
+        assert _next_pass(executor).record_state == "verified"
+    finally:
+        _clear_windows(engine)

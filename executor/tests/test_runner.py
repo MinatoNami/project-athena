@@ -197,7 +197,7 @@ def test_the_runner_takes_only_admitted_grants():
 
 def test_the_registry_refuses_duplicates_and_unknown_names():
     registry = default_registry()
-    assert registry.names() == frozenset({"noop"})
+    assert registry.names() == frozenset({"noop", "forge.open_pull_request"})
     with pytest.raises(ValueError, match="already"):
         registry.register(NoopAction())
     with pytest.raises(UnknownAction):
@@ -328,3 +328,10 @@ def test_the_noop_health_check_and_window_are_configurable():
 def test_a_negative_noop_window_is_refused():
     with pytest.raises(ValueError):
         NoopAction(health_window=timedelta(seconds=-1))
+
+
+def test_opening_a_pull_request_declares_no_health_window():
+    from athena_executor.actions.forge import OpenPullRequest
+
+    action = default_registry().get(OpenPullRequest.name)
+    assert action.health_window == timedelta(0)

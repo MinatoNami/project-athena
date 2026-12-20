@@ -369,11 +369,21 @@ def test_a_fleet_change_waits_for_its_canaries(engine, api, users, authenticator
     assert unlabelled.status_code == 422
 
 
-def _workspace(engine, finding, *, status="proposed", advisory_revision=1):
+BASE_COMMIT = "c" * 40
+
+
+def _workspace(
+    engine,
+    finding,
+    *,
+    status="proposed",
+    advisory_revision=1,
+    repository="github.com/example/service",
+    base_commit=BASE_COMMIT,
+):
     from athena.remediation.workspace import diff_digest, dry_run_digest
 
     diff = "--- a/requirements.txt\n+++ b/requirements.txt\n-lib==1.0.0\n+lib==1.0.1\n"
-    repository = "https://github.com/example/service"
     branch = "athena/pypi/lib-1.0.1"
     diff_sha = diff_digest(diff)
     workspace_id = uuid.uuid4()
@@ -381,10 +391,12 @@ def _workspace(engine, finding, *, status="proposed", advisory_revision=1):
         connection.execute(
             text(
                 "INSERT INTO patch_workspace (id, finding_id, asset_id, requested_by, status, "
-                "repository, branch, ecosystem, package, from_version, to_version, "
+                "repository, base_branch, base_commit, branch, ecosystem, package, from_version, "
+                "to_version, "
                 "advisory_revision, changed_files, scope_ok, diff, diff_sha256, test_outcome, "
                 "test_exit_code, dry_run, digest, evidence) VALUES (:id, :finding, :asset, "
-                "'user:x', :status, :repo, :branch, 'pypi', 'lib', '1.0.0', '1.0.1', :revision, "
+                "'user:x', :status, :repo, 'main', :base_commit, :branch, 'pypi', 'lib', '1.0.0', "
+                "'1.0.1', :revision, "
                 "'[\"requirements.txt\"]'::jsonb, true, :diff, :diff_sha, 'passed', 0, "
                 '\'{}\'::jsonb, :digest, \'[{"kind": "osv_fix", "fixed": "1.0.1"}]\'::jsonb)'
             ),
@@ -394,6 +406,7 @@ def _workspace(engine, finding, *, status="proposed", advisory_revision=1):
                 "asset": finding["asset"],
                 "status": status,
                 "repo": repository,
+                "base_commit": base_commit,
                 "branch": branch,
                 "revision": advisory_revision,
                 "diff": diff,
@@ -417,8 +430,19 @@ def test_a_proposed_patch_workspace_becomes_a_proposal(engine, api, users, findi
     assert proposal["patch_workspace_id"] == str(workspace_id)
     assert proposal["diff"] == diff
     assert change["action"] == "forge.open_pull_request"
-    assert change["target"] == "https://github.com/example/service"
-    assert change["parameters"] == {"branch": "athena/pypi/lib-1.0.1", "diff_sha256": diff_sha}
+    assert change["target"] == "github.com/example/service"
+    assert change["parameters"] == {
+        "branch": "athena/pypi/lib-1.0.1",
+        "base": "main",
+        "base_commit": BASE_COMMIT,
+        "diff": diff,
+        "diff_sha256": diff_sha,
+        "title": "Update lib from 1.0.0 to 1.0.1",
+        "body": change["parameters"]["body"],
+        "egress": ["api.github.com"],
+        "credentials": ["forge.github.com"],
+    }
+    assert str(finding["finding"]) in change["parameters"]["body"]
     assert change["finding_id"] == str(finding["finding"])
     with engine.connect() as connection:
         stored = connection.execute(
@@ -444,6 +468,14 @@ def test_a_proposed_patch_workspace_becomes_a_proposal(engine, api, users, findi
     stale = operator.post(f"/api/v1/approvals/proposals/from-workspace/{outdated}")
     assert stale.status_code == 409
     assert "revised" in stale.json()["detail"]
+    unbased, _, _ = _workspace(engine, finding, base_commit=None)
+    no_base = operator.post(f"/api/v1/approvals/proposals/from-workspace/{unbased}")
+    assert no_base.status_code == 409
+    assert "base commit" in no_base.json()["detail"]
+    elsewhere, _, _ = _workspace(engine, finding, repository="git.example.org/a/b")
+    unknown = operator.post(f"/api/v1/approvals/proposals/from-workspace/{elsewhere}")
+    assert unknown.status_code == 409
+    assert "not a configured forge" in unknown.json()["detail"]
     missing = operator.post(f"/api/v1/approvals/proposals/from-workspace/{uuid.uuid4()}")
     assert missing.status_code == 404
 
@@ -463,24 +495,74 @@ def test_a_proposed_patch_workspace_becomes_a_proposal(engine, api, users, findi
     assert planned.status_code == 422
 
 
+def _pull_request_parameters(**override):
+    diff = override.pop("diff", "diff --git a/x b/x\n")
+    values = {
+        "branch": "athena/x",
+        "base": "main",
+        "base_commit": BASE_COMMIT,
+        "diff": diff,
+        "diff_sha256": hashlib.sha256(diff.encode()).hexdigest(),
+        "title": "Update x from 1 to 2",
+        "body": "body",
+        "egress": ["api.github.com"],
+        "credentials": ["forge.github.com"],
+    }
+    values.update(override)
+    return values
+
+
 def test_the_pull_request_planner_matches_the_workspace_digest():
     from athena.approvals.plans import dry_run
     from athena.remediation.workspace import dry_run_digest
 
-    digest = hashlib.sha256(b"diff").hexdigest()
-    plan, planned = dry_run(
-        "forge.open_pull_request",
-        "https://github.com/a/b",
-        {"branch": "athena/x", "diff_sha256": digest},
-    )
+    parameters = _pull_request_parameters()
+    plan, planned = dry_run("forge.open_pull_request", "github.com/a/b", parameters)
     assert planned == dry_run_digest(
-        repository="https://github.com/a/b", branch="athena/x", diff_sha256=digest
+        repository="github.com/a/b", branch="athena/x", diff_sha256=parameters["diff_sha256"]
     )
     for bad in (
-        {"branch": "athena/x"},
-        {"branch": "../x", "diff_sha256": digest},
-        {"branch": "athena/x", "diff_sha256": "XYZ"},
-        {"branch": "athena/x", "diff_sha256": digest, "extra": 1},
+        {"branch": "../x"},
+        {"diff_sha256": "XYZ"},
+        {"diff_sha256": "0" * 64},
+        {"base_commit": "abc"},
+        {"title": "a\nb"},
+        {"egress": []},
+        {"credentials": []},
+        {"extra": 1},
     ):
         with pytest.raises(ValueError):
-            dry_run("forge.open_pull_request", "https://github.com/a/b", bad)
+            dry_run("forge.open_pull_request", "github.com/a/b", _pull_request_parameters(**bad))
+    trimmed = _pull_request_parameters()
+    del trimmed["body"]
+    with pytest.raises(ValueError):
+        dry_run("forge.open_pull_request", "github.com/a/b", trimmed)
+
+
+def test_core_and_executor_compute_the_same_pull_request_digest():
+    from athena_executor.actions.base import ActionRequest
+    from athena_executor.actions.forge import OpenPullRequest
+    from athena_executor.runner import plan_digest
+
+    from athena.approvals.plans import dry_run
+    from athena.remediation.workspace import diff_digest, dry_run_digest
+
+    diff = (
+        "diff --git a/requirements.txt b/requirements.txt\n"
+        "index 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222"
+        " 100644\n"
+        "--- a/requirements.txt\n"
+        "+++ b/requirements.txt\n"
+        "@@ -1 +1 @@\n"
+        "-lib==1.0.0\n"
+        "+lib==1.0.1\n"
+    )
+    parameters = _pull_request_parameters(diff=diff, branch="athena/pypi/lib-1.0.1")
+    target = "github.com/acme/app"
+    core_plan, core_digest = dry_run("forge.open_pull_request", target, parameters)
+    executor_plan = OpenPullRequest().plan(ActionRequest(target, parameters))
+    assert executor_plan == core_plan
+    assert plan_digest(executor_plan) == core_digest
+    assert core_digest == dry_run_digest(
+        repository=target, branch="athena/pypi/lib-1.0.1", diff_sha256=diff_digest(diff)
+    )

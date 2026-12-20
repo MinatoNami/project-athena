@@ -19,10 +19,72 @@ def _migrate() -> int:
     settings = get_settings()
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", settings.database_url)
+    _warn_if_superuser(settings.database_url)
     command.upgrade(cfg, "head")
     log.info("migrate.complete")
     if settings.db_role_secrets_dir:
         _provision_service_logins(settings.database_url, settings.db_role_secrets_dir)
+    return 0
+
+
+def _warn_if_superuser(database_url: str) -> None:
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine(database_url, future=True)
+    try:
+        with engine.connect() as connection:
+            user, superuser = connection.execute(
+                text("SELECT current_user, rolsuper FROM pg_roles WHERE rolname = current_user")
+            ).one()
+    finally:
+        engine.dispose()
+    if superuser:
+        log.warning(
+            "migrate.superuser",
+            user=user,
+            hint="run `athena db-bootstrap` once and migrate as athena_migrate",
+        )
+
+
+def _db_bootstrap() -> int:
+    from pathlib import Path
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    from athena.audit import record
+    from athena.db.roles import MIGRATE_PASSWORD_FILE, bootstrap_migrate_role
+
+    settings = get_settings()
+    if not settings.db_role_secrets_dir:
+        print("ATHENA_DB_ROLE_SECRETS_DIR names no directory", file=sys.stderr)
+        return 2
+    source = Path(settings.db_role_secrets_dir) / MIGRATE_PASSWORD_FILE
+    password = source.read_text(encoding="utf-8").strip() if source.is_file() else ""
+    if not password:
+        print(f"{source} is missing or empty; run gen-secrets.sh", file=sys.stderr)
+        return 2
+    engine = create_engine(settings.database_url, future=True)
+    try:
+        with engine.begin() as connection:
+            try:
+                outcome = bootstrap_migrate_role(connection, password)
+            except PermissionError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            if connection.execute(text("SELECT to_regclass('public.audit_event')")).scalar():
+                with Session(bind=connection) as session:
+                    record(
+                        session,
+                        actor="host:db-bootstrap",
+                        action="DB_MIGRATE_ROLE_BOOTSTRAPPED",
+                        subject=f"role:{outcome['role']}",
+                        detail=outcome,
+                    )
+                    session.flush()
+    finally:
+        engine.dispose()
+    log.info("db_bootstrap.complete", **outcome)
     return 0
 
 
@@ -354,7 +416,24 @@ def _role_checks() -> list[tuple[str, bool, str]]:
             else f"all present, login enabled for {len(status['login'])}",
         ),
         ("database identity", not status["privileged"], identity),
+        _migration_owner_check(),
     ]
+
+
+def _migration_owner_check() -> tuple[str, bool, str]:
+    from athena.db.base import session_scope
+    from athena.db.roles import MIGRATE, migration_owner_status
+
+    with session_scope() as session:
+        status = migration_owner_status(session.connection())
+    if status["superuser_owners"]:
+        return (
+            "migration owner",
+            False,
+            f"tables owned by superuser {', '.join(status['superuser_owners'])}: migrate runs "
+            f"as a superuser; run `athena db-bootstrap` and migrate as {MIGRATE}",
+        )
+    return ("migration owner", True, f"tables owned by {', '.join(status['owners']) or 'nobody'}")
 
 
 def _report(checks: list[tuple[str, bool, str]]) -> int:
@@ -377,6 +456,35 @@ def _keygen() -> int:
     from athena.crypto.envelope import generate_master_key
 
     print(generate_master_key())
+    return 0
+
+
+def _seal_credential(*, name: str, public_key_file: str, secret_file: str | None) -> int:
+    import base64
+    import json
+    from pathlib import Path
+
+    from athena.executor_credentials import SealingError, key_id, parse_public_key, seal
+
+    try:
+        public_key = parse_public_key(Path(public_key_file).read_bytes())
+        if secret_file:
+            plaintext = Path(secret_file).read_bytes()
+        else:
+            plaintext = sys.stdin.buffer.read().rstrip(b"\r\n")
+        sealed = seal(public_key, name, plaintext)
+    except (OSError, SealingError) as exc:
+        print(f"seal-credential: {exc}", file=sys.stderr)
+        return 2
+    print(
+        json.dumps(
+            {
+                "name": name,
+                "key_id": key_id(public_key).hex(),
+                "sealed": base64.b64encode(sealed).decode("ascii"),
+            }
+        )
+    )
     return 0
 
 
@@ -404,12 +512,15 @@ def main(argv: list[str] | None = None) -> int:
             "    athena scheduler   periodic work (leader-elected)\n"
             "    athena egress-proxy allowlisting proxy for networked scanner sandboxes\n"
             "    athena sandbox-runner the only service that launches scanner sandboxes\n"
+            "    athena db-bootstrap create the athena_migrate owner role (bootstrap superuser)\n"
             "    athena migrate     apply database migrations\n"
             "    athena bootstrap   mint a single-use admin bootstrap token\n"
             "    athena node-token  mint a single-use node enrolment token\n"
             "    athena break-glass restore an admin (needs --confirm and --reason)\n"
             "    athena doctor      check schema, keys, connectivity, queue health\n"
             "    athena keygen      generate a master key\n"
+            "    athena seal-credential seal a connector credential to the executor\n"
+            "    athena executor-egress allowlisting proxy for executor actions\n"
         ),
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -419,8 +530,10 @@ def main(argv: list[str] | None = None) -> int:
         "worker",
         "scheduler",
         "egress-proxy",
+        "executor-egress",
         "sandbox-runner",
         "migrate",
+        "db-bootstrap",
         "bootstrap",
         "doctor",
         "keygen",
@@ -438,6 +551,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     break_glass.add_argument(
         "--create", action="store_true", help="create the admin if no account has this email"
+    )
+    seal_credential = sub.add_parser(
+        "seal-credential",
+        help="seal a credential to the executor public key; reads the secret from stdin",
+    )
+    seal_credential.add_argument("--name", required=True)
+    seal_credential.add_argument("--public-key-file", required=True)
+    seal_credential.add_argument(
+        "--secret-file", help="read the secret from this file instead of stdin, byte for byte"
     )
     rescore = sub.add_parser("rescore")
     rescore.add_argument("--dry-run", action="store_true",
@@ -463,6 +585,17 @@ def main(argv: list[str] | None = None) -> int:
         run_egress_proxy()
         return 0
 
+    if args.command == "executor-egress":
+        from athena.scanners.executor_egress import run as run_executor_egress
+
+        run_executor_egress()
+        return 0
+
+    if args.command == "seal-credential":
+        return _seal_credential(
+            name=args.name, public_key_file=args.public_key_file, secret_file=args.secret_file
+        )
+
     if args.command == "sandbox-runner":
         from athena.scanners.sandbox_runner import run as run_sandbox_runner
 
@@ -483,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     return {
         "serve": _serve,
         "migrate": _migrate,
+        "db-bootstrap": _db_bootstrap,
         "bootstrap": _bootstrap,
         "doctor": _doctor,
         "keygen": _keygen,

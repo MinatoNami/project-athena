@@ -15,6 +15,7 @@ from sqlalchemy import Connection, Engine, text
 
 from athena_executor import audit
 from athena_executor.canonical import canonical_json
+from athena_executor.credentials import ContextFactory
 from athena_executor.grants import (
     GrantExpired,
     GrantRejected,
@@ -62,7 +63,14 @@ FINALIZE_RECORD = text(
     "WHERE id = :id AND claimed_by_grant = :grant AND state = 'applying'"
 )
 ACTION_LOCK = text("SELECT pg_advisory_xact_lock(hashtext(:key))")
-CONCURRENCY_LIMIT = text("SELECT max_concurrent FROM action_autonomy WHERE action_class = :action")
+AUTONOMY = text(
+    "SELECT max_concurrent, requires_window FROM action_autonomy WHERE action_class = :action"
+)
+ACTIVE_WINDOW = text(
+    "SELECT reason FROM change_window WHERE kind = :kind AND cancelled_at IS NULL "
+    "AND starts_at <= now() AND ends_at > now() "
+    "AND (action_class IS NULL OR action_class = :action) ORDER BY starts_at LIMIT 1"
+)
 IN_FLIGHT = text(
     "SELECT count(*) FROM change_record WHERE action = :action AND id <> :id "
     "AND (state = 'applying' OR (state = 'verified' AND health_state = 'watching'))"
@@ -143,12 +151,13 @@ class Executor:
         registry: ActionRegistry,
         *,
         hook: Hook = _no_hook,
+        contexts: ContextFactory | None = None,
         health_interval: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._engine = engine
         self._verifier = verifier
-        self._runner = Runner(registry)
+        self._runner = Runner(registry, contexts)
         self._hook = hook
         self._health_interval = health_interval
         self._clock = clock
@@ -252,9 +261,19 @@ class Executor:
 
     def _deferral(self, connection: Connection, record: Any) -> tuple[str, str] | None:
         connection.execute(ACTION_LOCK, {"key": f"executor-claim:{record.action}"})
-        limit = connection.execute(
-            CONCURRENCY_LIMIT, {"action": record.action}
-        ).scalar_one_or_none()
+        frozen = connection.execute(
+            ACTIVE_WINDOW, {"kind": "freeze", "action": record.action}
+        ).first()
+        if frozen is not None:
+            return ("frozen", f"a change freeze is in force: {frozen.reason}")
+        autonomy = connection.execute(AUTONOMY, {"action": record.action}).first()
+        if autonomy is not None and autonomy.requires_window:
+            open_window = connection.execute(
+                ACTIVE_WINDOW, {"kind": "maintenance", "action": record.action}
+            ).first()
+            if open_window is None:
+                return ("outside_window", f"{record.action} runs only in a maintenance window")
+        limit = autonomy.max_concurrent if autonomy is not None else None
         if limit is not None:
             busy = connection.execute(
                 IN_FLIGHT, {"action": record.action, "id": record.id}
@@ -394,6 +413,7 @@ class Executor:
                 "record_state": record_state,
                 "health_state": health,
                 "steps": list(result.steps),
+                "credentials": list(result.credentials),
                 "reason": result.reason,
             },
         )
@@ -476,6 +496,7 @@ class Executor:
                 "result": result.status.value,
                 "record_state": record_state,
                 "steps": list(result.steps),
+                "credentials": list(result.credentials),
                 "reason": result.reason,
                 "health_window_seconds": (
                     window.total_seconds() if window is not None else None

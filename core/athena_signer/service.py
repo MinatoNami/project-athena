@@ -18,6 +18,15 @@ from athena.audit import record
 from athena.control import halt_state, lock_controls
 from athena_signer.canonical import b64url_encode, canonical_json, sha256_hex
 from athena_signer.keys import GrantKey, MandateKey, distinct_keys
+from athena_signer.mandates import (
+    Mandate,
+    MandateInvalid,
+    MandatePolicy,
+    check_finding_scope,
+    check_narrows,
+    check_policy,
+    parse_mandate,
+)
 from athena_signer.webauthn import (
     RelyingParty,
     WebAuthnError,
@@ -36,6 +45,23 @@ CREDENTIAL_ROLES = frozenset(APPROVER_ROLES)
 OPEN_STATES = ("proposed", "approved")
 ENROLMENT_LOCK = "athena.signer.enrolment"
 MAX_MANDATE_BYTES = 65536
+MAX_REASON_CHARS = 500
+DEFAULT_MANDATE_POLICY = MandatePolicy(
+    allowed_tools=frozenset(
+        {
+            "get_asset",
+            "list_listening_ports",
+            "get_component",
+            "get_advisory",
+            "count_affected_assets",
+            "get_related_findings",
+        }
+    ),
+    evidence_ids=frozenset(),
+    max_calls=8,
+    max_calls_per_tool=3,
+    max_ttl=timedelta(hours=1),
+)
 _CHANGE_RECORD = (
     "SELECT id, action, target, parameters, finding_id, advisory_revision, dry_run_output, "
     "dry_run_digest, requester_id, state, claimed_by_grant FROM change_record WHERE id = :id"
@@ -84,12 +110,14 @@ class SignerService:
         challenge_ttl: timedelta = timedelta(minutes=2),
         grant_ttl: timedelta = timedelta(minutes=5),
         mandate_key: MandateKey | None = None,
+        mandate_policy: MandatePolicy = DEFAULT_MANDATE_POLICY,
     ) -> None:
         if grant_ttl <= timedelta(0) or challenge_ttl <= timedelta(0):
             raise ValueError("lifetimes must be positive")
         distinct_keys(key, mandate_key)
         self.key = key
         self.mandate_key = mandate_key
+        self.mandate_policy = mandate_policy
         self.rp = relying_party
         self._sessions = session_factory
         self._clock = clock
@@ -113,14 +141,16 @@ class SignerService:
             raise
 
     def _audit_refusal(self, action: str, actor: str, subject: str, refusal: SignerRefusal) -> None:
+        self.audit(
+            actor=actor,
+            action=action,
+            subject=subject,
+            detail={"reason": refusal.reason, **refusal.detail},
+        )
+
+    def audit(self, *, actor: str, action: str, subject: str, detail: dict[str, Any]) -> None:
         with self._sessions() as session, session.begin():
-            record(
-                session,
-                actor=actor,
-                action=action,
-                subject=subject,
-                detail={"reason": refusal.reason, **refusal.detail},
-            )
+            record(session, actor=actor, action=action, subject=subject, detail=detail)
 
     def _change_record(self, session: Session, record_id: uuid.UUID, *, lock: bool) -> Any:
         statement = _LOCKED_CHANGE_RECORD if lock else _CHANGE_RECORD
@@ -451,7 +481,7 @@ class SignerService:
             "signature": signed.signature,
         }
 
-    def sign_mandate(self, body: bytes) -> dict[str, Any]:
+    def sign_mandate(self, body: bytes, *, caller: str = "worker") -> dict[str, Any]:
         digest = hashlib.sha256(body).hexdigest()
 
         def work(session: Session) -> dict[str, Any]:
@@ -471,20 +501,57 @@ class SignerService:
                 raise SignerRefusal("the mandate is not canonical JSON", 400) from None
             if canonical != body:
                 raise SignerRefusal("the mandate is not canonical JSON", 400)
+            try:
+                mandate = parse_mandate(parsed)
+            except MandateInvalid as exc:
+                raise SignerRefusal(f"the mandate is malformed: {exc}", 400) from None
             lock_controls(session, exclusive=False)
             if halt_state(session).halted:
                 raise SignerRefusal("Athena is halted; the signer signs no mandates", 423)
+            now = self._now()
+            self._check_mandate(session, mandate, now)
             signature = self.mandate_key.sign_bytes(body)
-            detail: dict[str, Any] = {"sha256": digest, "key_id": self.mandate_key.key_id}
-            for name in ("mandate_id", "finding_id", "investigation_id", "expires_at"):
-                value = parsed.get(name)
-                if isinstance(value, str) and len(value) <= 128:
-                    detail[name] = value
+            inserted = session.execute(
+                text(
+                    "INSERT INTO signed_mandate (id, parent_id, finding_id, investigation_id, "
+                    "body, digest, key_id, caller, expires_at, signed_at) VALUES (:id, :parent, "
+                    ":finding, :investigation, :body, :digest, :key_id, :caller, :expires, :now) "
+                    "ON CONFLICT DO NOTHING"
+                ),
+                {
+                    "id": mandate.mandate_id,
+                    "parent": mandate.parent_mandate_id,
+                    "finding": mandate.finding_id,
+                    "investigation": mandate.investigation_id,
+                    "body": body.decode("utf-8"),
+                    "digest": digest,
+                    "key_id": self.mandate_key.key_id,
+                    "caller": caller,
+                    "expires": mandate.expires_at,
+                    "now": now,
+                },
+            ).rowcount
+            if inserted != 1:
+                raise SignerRefusal("a mandate with this id was already signed", 409)
+            detail: dict[str, Any] = {
+                "sha256": digest,
+                "key_id": self.mandate_key.key_id,
+                "mandate_id": str(mandate.mandate_id),
+                "finding_id": str(mandate.finding_id),
+                "expires_at": mandate.expires_at.isoformat(),
+                "allowed_tools": sorted(mandate.allowed_tools),
+                "evidence_ids": sorted(mandate.evidence_ids),
+                "caller": caller,
+            }
+            if mandate.investigation_id is not None:
+                detail["investigation_id"] = str(mandate.investigation_id)
+            if mandate.parent_mandate_id is not None:
+                detail["parent_mandate_id"] = str(mandate.parent_mandate_id)
             record(
                 session,
                 actor=SIGNER_ACTOR,
-                action="MANDATE_SIGNED",
-                subject=f"mandate:{digest[:16]}",
+                action="MANDATE_DELEGATED" if mandate.parent_mandate_id else "MANDATE_SIGNED",
+                subject=f"finding:{mandate.finding_id}",
                 detail=detail,
             )
             return {
@@ -492,7 +559,95 @@ class SignerService:
                 "key_id": self.mandate_key.key_id,
             }
 
-        return self._transaction("MANDATE_REFUSED", SIGNER_ACTOR, f"mandate:{digest[:16]}", work)
+        return self._transaction(
+            "MANDATE_REFUSED", f"service:{caller}", f"mandate:{digest[:16]}", work
+        )
+
+    def _check_mandate(self, session: Session, mandate: Mandate, now: datetime) -> None:
+        try:
+            check_policy(mandate, self.mandate_policy, now)
+        except MandateInvalid as exc:
+            raise SignerRefusal(f"the mandate exceeds the signer policy: {exc}", 403) from None
+        finding = session.execute(
+            text("SELECT id, asset_id, component_id FROM finding WHERE id = :id"),
+            {"id": mandate.finding_id},
+        ).first()
+        if finding is None:
+            raise SignerRefusal("the mandate names a finding that does not exist", 404)
+        if session.execute(
+            text("SELECT 1 FROM signed_mandate WHERE id = :id"), {"id": mandate.mandate_id}
+        ).first():
+            raise SignerRefusal("a mandate with this id was already signed", 409)
+        try:
+            if mandate.parent_mandate_id is None:
+                check_finding_scope(mandate, finding.asset_id, finding.component_id)
+                return
+            parent_row = session.execute(
+                text("SELECT body, key_id FROM signed_mandate WHERE id = :id"),
+                {"id": mandate.parent_mandate_id},
+            ).first()
+            if parent_row is None:
+                raise SignerRefusal("the parent mandate was not signed by this signer", 403)
+            parent = parse_mandate(json.loads(parent_row.body))
+            if parent.expires_at <= now:
+                raise SignerRefusal("the parent mandate has expired", 403)
+            check_narrows(mandate, parent)
+        except MandateInvalid as exc:
+            raise SignerRefusal(f"the mandate is out of scope: {exc}", 403) from None
+
+    def revoke_grant(
+        self, grant_id: uuid.UUID, revoker_id: uuid.UUID, reason: str
+    ) -> dict[str, Any]:
+        def work(session: Session) -> dict[str, Any]:
+            cleaned = " ".join(reason.split())
+            if not cleaned or len(cleaned) > MAX_REASON_CHARS:
+                raise SignerRefusal(
+                    f"a revocation needs a reason of at most {MAX_REASON_CHARS} characters", 400
+                )
+            user = self._ensure_user_active(session, revoker_id)
+            if user.role not in APPROVER_ROLES:
+                raise SignerRefusal("only an approver or admin may revoke a grant", 403)
+            grant = session.execute(
+                text(
+                    "SELECT id, change_record_id, state, expires_at FROM approval_grant "
+                    "WHERE id = :id FOR UPDATE"
+                ),
+                {"id": grant_id},
+            ).first()
+            if grant is None:
+                raise SignerRefusal("grant not found", 404)
+            if grant.state != "issued":
+                raise SignerRefusal(f"the grant is {grant.state} and cannot be revoked", 409)
+            now = self._now()
+            session.execute(
+                text(
+                    "UPDATE approval_grant SET state = 'revoked', outcome = :outcome WHERE id = :id"
+                ),
+                {"id": grant.id, "outcome": f"revoked by user:{revoker_id}: {cleaned}"},
+            )
+            record(
+                session,
+                actor=f"user:{revoker_id}",
+                action="GRANT_REVOKED",
+                subject=f"change_record:{grant.change_record_id}",
+                detail={
+                    "grant_id": str(grant.id),
+                    "reason": cleaned,
+                    "revoked_at": now.isoformat(),
+                    "expired": now >= grant.expires_at,
+                    "revoked_by": SIGNER_ACTOR,
+                },
+            )
+            return {
+                "grant_id": str(grant.id),
+                "change_record_id": str(grant.change_record_id),
+                "state": "revoked",
+                "revoked_at": now.isoformat(),
+            }
+
+        return self._transaction(
+            "GRANT_REVOKE_REFUSED", f"user:{revoker_id}", f"approval_grant:{grant_id}", work
+        )
 
     def request_enrolment_challenge(
         self,

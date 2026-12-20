@@ -36,7 +36,17 @@ COLUMN_GRANTS = {
     SCHEDULER: {"change_record": {"UPDATE": ("attention_notified_at",)}},
     EXECUTOR: {
         "change_record": {"UPDATE": ("health_state", "window_ends_at")},
-        "action_autonomy": {"SELECT": ("action_class", "max_concurrent")},
+        "action_autonomy": {"SELECT": ("action_class", "max_concurrent", "requires_window")},
+        "change_window": {
+            "SELECT": (
+                "kind",
+                "action_class",
+                "starts_at",
+                "ends_at",
+                "reason",
+                "cancelled_at",
+            )
+        },
         "approval_proposal": {
             "SELECT": ("change_record_id", "rollout_group", "rollout_stage", "state")
         },

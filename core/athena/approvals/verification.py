@@ -17,6 +17,7 @@ from athena.findings.kinds import CLOSED_STATES
 from athena.notify.approvals import notify_change
 from athena.notify.message import VERIFY_FAILED_KIND
 from athena.queue import enqueue, publish
+from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
 
 ACTOR = "system:verify"
 SCANNING = "scanning"
@@ -25,6 +26,7 @@ REOPENED = "reopened"
 INCONCLUSIVE = "inconclusive"
 UNTOUCHED_STATES = (*CLOSED_STATES, "unmatched")
 BATCH = 50
+AWAITS_MERGE = frozenset({OPEN_PULL_REQUEST})
 
 _RUN_COLUMNS = (
     "id, change_record_id, finding_id, asset_id, scan_kind, prior_state, state, scan_run_id, "
@@ -66,7 +68,9 @@ def runs_for(session: Session, record_id: uuid.UUID | str) -> list[dict[str, Any
     return [run_dict(r) for r in rows]
 
 
-def _request_rescan(session: Session, asset: Asset | None, run_id: uuid.UUID) -> Rescan:
+def _request_rescan(
+    session: Session, asset: Asset | None, run_id: uuid.UUID, round_key: str = ""
+) -> Rescan:
     from athena.api.routers.assets import COLLECT, _scan_offer
     from athena.nodes.dispatch import enqueue_collection
 
@@ -81,7 +85,7 @@ def _request_rescan(session: Session, asset: Asset | None, run_id: uuid.UUID) ->
     enqueue(
         session,
         kind=offer.action,
-        key=f"verify:{run_id}",
+        key=f"verify:{run_id}{round_key}",
         payload={"asset_id": str(asset.id)},
         priority=3,
     )
@@ -91,7 +95,7 @@ def _request_rescan(session: Session, asset: Asset | None, run_id: uuid.UUID) ->
 def start_verifications(session: Session) -> list[dict[str, Any]]:
     changes = session.execute(
         text(
-            "SELECT c.id, c.finding_id FROM change_record c "
+            "SELECT c.id, c.finding_id, c.action FROM change_record c "
             "JOIN finding f ON f.id = c.finding_id "
             "WHERE c.state = 'verified' AND c.health_state IN ('none', 'passed') "
             "AND NOT EXISTS (SELECT 1 FROM verification_run v WHERE v.change_record_id = c.id) "
@@ -100,7 +104,9 @@ def start_verifications(session: Session) -> list[dict[str, Any]]:
         {"batch": BATCH},
     ).all()
     started = []
-    deadline = timedelta(minutes=get_settings().verify_deadline_minutes)
+    settings = get_settings()
+    deadline = timedelta(minutes=settings.verify_deadline_minutes)
+    merge_deadline = timedelta(days=settings.verify_merge_deadline_days)
     for change in changes:
         finding = session.get(Finding, change.finding_id, with_for_update=True)
         if finding is None:
@@ -128,7 +134,7 @@ def start_verifications(session: Session) -> list[dict[str, Any]]:
                 "state": state,
                 "open": state == SCANNING,
                 "reason": rescan.reason,
-                "deadline": deadline,
+                "deadline": merge_deadline if change.action in AWAITS_MERGE else deadline,
             },
         ).one()
         if rescan.kind is None:
@@ -190,7 +196,9 @@ def _observed(session: Session, run: Any, finding: Finding) -> tuple[bool | None
 def complete_verifications(session: Session) -> list[dict[str, Any]]:
     runs = session.execute(
         text(
-            f"SELECT {_RUN_COLUMNS}, now() > deadline_at AS overdue "  # noqa: S608
+            f"SELECT {_RUN_COLUMNS}, now() > deadline_at AS overdue, "  # noqa: S608
+            "(SELECT c.action FROM change_record c "
+            "WHERE c.id = verification_run.change_record_id) AS action "
             "FROM verification_run WHERE state = 'scanning' ORDER BY created_at, id "
             "LIMIT :batch FOR UPDATE SKIP LOCKED"
         ),
@@ -202,6 +210,9 @@ def complete_verifications(session: Session) -> list[dict[str, Any]]:
         if finding is None:
             continue
         observed, scan = _observed(session, run, finding)
+        if run.action in AWAITS_MERGE and observed is not False and not run.overdue:
+            _rescan_hourly(session, run)
+            continue
         if observed is None and not run.overdue:
             continue
         if observed is False:
@@ -318,3 +329,9 @@ def sweep(session: Session) -> dict[str, int]:
     started = start_verifications(session)
     finished = complete_verifications(session)
     return {"started": len(started), "finished": len(finished)}
+
+
+def _rescan_hourly(session: Session, run: Any) -> None:
+    asset = session.get(Asset, run.asset_id) if run.asset_id else None
+    hour = int(datetime.now(UTC).timestamp() // 3600)
+    _request_rescan(session, asset, run.id, f":{hour}")

@@ -26,6 +26,7 @@ x-core: &core
     ATHENA_TRUSTED_PROXIES: ${ATHENA_TRUSTED_PROXIES:-web}
     ATHENA_AUTH_RATE_LIMIT_ATTEMPTS: ${ATHENA_AUTH_RATE_LIMIT_ATTEMPTS:-20}
     ATHENA_AUTH_RATE_LIMIT_WINDOW_SECONDS: ${ATHENA_AUTH_RATE_LIMIT_WINDOW_SECONDS:-300}
+    ATHENA_FORGE_HOSTS: ${ATHENA_FORGE_HOSTS:-github.com=github,gitlab.com=gitlab}
   secrets: [master_key, node_signing_key]
   group_add:
     - "${ATHENA_SECRET_GID:-0}"
@@ -42,12 +43,25 @@ services:
     secrets: [db_password]
     volumes:
       - athena-db:/var/lib/postgresql/data
-    networks: [private]
+    networks: [private, executoregress]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U athena -d athena"]
       interval: 5s
       timeout: 3s
       retries: 20
+
+  db-bootstrap:
+    <<: *core
+    restart: "no"
+    healthcheck:
+      disable: true
+    command: ["db-bootstrap"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/db_password
+      ATHENA_DB_ROLE_SECRETS_DIR: /run/secrets
+    secrets: [db_password, migrate_db_password]
 
   migrate:
     <<: *core
@@ -57,11 +71,11 @@ services:
     command: ["migrate"]
     environment:
       <<: *core-env
-      ATHENA_DB_USER: athena
-      ATHENA_DB_PASSWORD_FILE: /run/secrets/db_password
+      ATHENA_DB_USER: athena_migrate
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/migrate_db_password
       ATHENA_DB_ROLE_SECRETS_DIR: /run/secrets
     secrets:
-      - db_password
+      - migrate_db_password
       - api_db_password
       - worker_db_password
       - scheduler_db_password
@@ -69,6 +83,12 @@ services:
       - executor_db_password
       - egress_proxy_db_password
       - sandbox_runner_db_password
+      - executor_egress_db_password
+    depends_on:
+      db:
+        condition: service_healthy
+      db-bootstrap:
+        condition: service_completed_successfully
 
   api:
     <<: *core
@@ -77,7 +97,10 @@ services:
       <<: *core-env
       ATHENA_DB_USER: athena_api
       ATHENA_DB_PASSWORD_FILE: /run/secrets/api_db_password
-    secrets: [api_db_password, master_key, node_signing_key, mandate_public_key]
+      ATHENA_SIGNER_CALLER: api
+      ATHENA_SIGNER_SECRET_FILE: /run/secrets/signer_api_secret
+      ATHENA_EXECUTOR_PUBLIC_KEY_FILE: /run/secrets/executor_public_key
+    secrets: [api_db_password, master_key, node_signing_key, mandate_public_key, signer_api_secret, executor_public_key]
     networks: [private, nodechannel]
     ports:
       - "${ATHENA_API_BIND:-127.0.0.1}:${ATHENA_API_PORT:-8000}:8000"
@@ -107,16 +130,19 @@ services:
       ATHENA_WORK_VOLUME: athena-work
       ATHENA_SANDBOX_NETWORK: athena-sandbox
       ATHENA_SANDBOX_EGRESS_PROXY: egress-proxy:3128
-      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org}
+      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org,registry.npmjs.org,pypi.org,files.pythonhosted.org,proxy.golang.org,sum.golang.org}
       ATHENA_DOCKER_PROXY_HOST: tcp://docker-proxy:2375
       ATHENA_SANDBOX_RUNNER_URL: http://sandbox-runner:8700
       ATHENA_SANDBOX_RUNNER_SECRET_FILE: /run/secrets/sandbox_runner_secret
+      ATHENA_FORGE_READ_TOKEN_FILE: /run/secrets/forge_read_token
       ATHENA_CODE_SCANS_ENABLED: ${ATHENA_CODE_SCANS_ENABLED:-true}
       ATHENA_GITLEAKS_IMAGE: ${ATHENA_GITLEAKS_IMAGE:-}
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
       ATHENA_SYFT_IMAGE: ${ATHENA_SYFT_IMAGE:-}
       ATHENA_GIT_IMAGE: ${ATHENA_GIT_IMAGE:-}
-    secrets: [worker_db_password, master_key, node_signing_key, sandbox_runner_secret, mandate_public_key]
+      ATHENA_SIGNER_CALLER: worker
+      ATHENA_SIGNER_SECRET_FILE: /run/secrets/signer_worker_secret
+    secrets: [worker_db_password, master_key, node_signing_key, sandbox_runner_secret, mandate_public_key, signer_worker_secret, forge_read_token]
     networks: [private, egress, runner]
     volumes:
       - athena-work:/work
@@ -138,7 +164,7 @@ services:
       ATHENA_WORK_VOLUME: athena-work
       ATHENA_SANDBOX_NETWORK: athena-sandbox
       ATHENA_SANDBOX_EGRESS_PROXY: egress-proxy:3128
-      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org}
+      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org,registry.npmjs.org,pypi.org,files.pythonhosted.org,proxy.golang.org,sum.golang.org}
       ATHENA_DOCKER_PROXY_HOST: tcp://docker-proxy:2375
       ATHENA_GITLEAKS_IMAGE: ${ATHENA_GITLEAKS_IMAGE:-}
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
@@ -188,7 +214,12 @@ services:
       ATHENA_SIGNER_MANDATE_PRIVATE_KEY_FILE: /run/secrets/mandate_private_key
       ATHENA_SIGNER_RP_ID: ${ATHENA_SIGNER_RP_ID:-localhost}
       ATHENA_SIGNER_RP_ORIGINS: ${ATHENA_SIGNER_RP_ORIGINS:-http://localhost:8080}
-    secrets: [signer_db_password, grant_private_key, mandate_private_key]
+      ATHENA_SIGNER_API_SECRET_FILE: /run/secrets/signer_api_secret
+      ATHENA_SIGNER_WORKER_SECRET_FILE: /run/secrets/signer_worker_secret
+      ATHENA_SIGNER_MANDATE_EVIDENCE_IDS: ${ATHENA_SIGNER_MANDATE_EVIDENCE_IDS:-}
+      ATHENA_SIGNER_MANDATE_MAX_CALLS: ${ATHENA_SIGNER_MANDATE_MAX_CALLS:-8}
+      ATHENA_SIGNER_MANDATE_MAX_TTL_SECONDS: ${ATHENA_SIGNER_MANDATE_MAX_TTL_SECONDS:-3600}
+    secrets: [signer_db_password, grant_private_key, mandate_private_key, signer_api_secret, signer_worker_secret]
     networks: [private]
     healthcheck:
       test: ["CMD", "python", "-c",
@@ -232,10 +263,36 @@ services:
       ATHENA_DB_USER: athena_executor
       ATHENA_DB_PASSWORD_FILE: /run/secrets/executor_db_password
       ATHENA_GRANT_PUBLIC_KEY_FILE: /run/secrets/grant_public_key
-    secrets: [executor_db_password, grant_public_key]
+      ATHENA_EXECUTOR_PRIVATE_KEY_FILE: /run/secrets/executor_private_key
+      ATHENA_EGRESS_PROXY: executor-egress:3129
+      ATHENA_FORGE_HOSTS: ${ATHENA_FORGE_HOSTS:-github.com=github,gitlab.com=gitlab}
+    secrets: [executor_db_password, grant_public_key, executor_private_key]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"
-    networks: [private]
+    networks: [private, executoregress]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      executor-egress:
+        condition: service_started
+
+  executor-egress:
+    <<: *core
+    command: ["executor-egress"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena_executor_egress
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/executor_egress_db_password
+      ATHENA_EXECUTOR_EGRESS_BIND_PORT: 3129
+    secrets: [executor_egress_db_password]
+    networks: [executoregress, egress]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import socket; socket.create_connection(('127.0.0.1', 3129), timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -306,11 +363,14 @@ networks:
     internal: true
   runner:
     internal: true
+  executoregress:
+    internal: true
   egress: {}
   public: {}
 
 secrets:
   db_password:           { file: ./secrets/db_password }
+  migrate_db_password:   { file: ./secrets/migrate_db_password }
   api_db_password:       { file: ./secrets/api_db_password }
   worker_db_password:    { file: ./secrets/worker_db_password }
   scheduler_db_password: { file: ./secrets/scheduler_db_password }
@@ -318,11 +378,17 @@ secrets:
   executor_db_password:  { file: ./secrets/executor_db_password }
   egress_proxy_db_password: { file: ./secrets/egress_proxy_db_password }
   sandbox_runner_db_password: { file: ./secrets/sandbox_runner_db_password }
+  executor_egress_db_password: { file: ./secrets/executor_egress_db_password }
   sandbox_runner_secret: { file: ./secrets/sandbox_runner_secret }
+  signer_api_secret:     { file: ./secrets/signer_api_secret }
+  signer_worker_secret:  { file: ./secrets/signer_worker_secret }
   master_key:            { file: ./secrets/master_key }
   session_secret:        { file: ./secrets/session_secret }
   grant_public_key:      { file: ./secrets/grant_public_key }
   grant_private_key:     { file: ./secrets/grant_private_key }
+  executor_public_key:   { file: ./secrets/executor_public_key }
+  executor_private_key:  { file: ./secrets/executor_private_key }
   mandate_public_key:    { file: ./secrets/mandate_public_key }
   mandate_private_key:   { file: ./secrets/mandate_private_key }
   node_signing_key:      { file: ./secrets/node_signing_key }
+  forge_read_token:      { file: ./secrets/forge_read_token }

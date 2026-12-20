@@ -356,3 +356,41 @@ def test_the_scheduler_reconciles_once_and_sweeps_changes_on_an_interval(monkeyp
         scheduler._sweep_changes(None, last_run, now)
 
     assert calls == ["reconcile", "escalate", "verify", "escalate", "verify"]
+
+
+def test_a_pull_request_change_waits_for_the_merge_instead_of_reopening(
+    engine, role_engines, requester, repo
+):
+    asset, vulnerable, finding = repo
+    with engine.begin() as connection:
+        change = make_change_record(
+            connection,
+            requester,
+            finding_id=finding.id,
+            advisory_revision=finding.advisory_revision,
+        )
+        connection.execute(text("ALTER TABLE change_record DISABLE TRIGGER USER"))
+        connection.execute(
+            text(
+                "UPDATE change_record SET action = 'forge.open_pull_request', state = 'verified' "
+                "WHERE id = :id"
+            ),
+            {"id": change},
+        )
+        connection.execute(text("ALTER TABLE change_record ENABLE TRIGGER USER"))
+    started = _as(role_engines, SCHEDULER, start_verifications)
+    assert started[0]["state"] == "scanning"
+
+    _rescan(engine, asset, [vulnerable, _STEADY])
+    assert _as(role_engines, SCHEDULER, complete_verifications) == []
+    assert _finding(engine, finding.id).state == "verifying"
+    with engine.connect() as connection:
+        rounds = connection.execute(
+            text("SELECT count(*) FROM job WHERE key LIKE :k"),
+            {"k": f"verify:{started[0]['id']}:%"},
+        ).scalar_one()
+    assert rounds == 1
+
+    _rescan(engine, asset, [_STEADY])
+    finished = _as(role_engines, SCHEDULER, complete_verifications)
+    assert [r["state"] for r in finished] == ["resolved"]

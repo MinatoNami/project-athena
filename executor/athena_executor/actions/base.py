@@ -4,13 +4,17 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
+
+if TYPE_CHECKING:
+    from athena_executor.credentials import ApplyContext
 
 
 @dataclass(frozen=True)
 class ActionRequest:
     target: str
     parameters: Mapping[str, Any] = field(default_factory=dict)
+    context: ApplyContext | None = field(default=None, compare=False, repr=False)
 
 
 class Action(ABC):

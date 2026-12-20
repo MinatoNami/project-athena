@@ -53,7 +53,10 @@ class Settings(BaseSettings):
     node_signing_key_file: str | None = None
     signer_url: str = "http://signer:8100"
     signer_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    signer_caller: str = ""
+    signer_secret_file: str | None = None
     mandate_public_key_file: str | None = None
+    executor_public_key_file: str | None = None
 
     bind_host: str = "0.0.0.0"  # noqa: S104
     bind_port: int = 8000
@@ -77,9 +80,14 @@ class Settings(BaseSettings):
     image_scan_memory: str = "3g"
     sandbox_network: str = "athena-sandbox"
     sandbox_egress_proxy: str = "egress-proxy:3128"
-    sandbox_egress_allow: str = "github.com,gitlab.com,bitbucket.org"
+    sandbox_egress_allow: str = (
+        "github.com,gitlab.com,bitbucket.org,"
+        "registry.npmjs.org,pypi.org,files.pythonhosted.org,proxy.golang.org,sum.golang.org"
+    )
     sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
     sandbox_egress_bind_port: int = 3128
+    executor_egress_bind_host: str = "0.0.0.0"  # noqa: S104
+    executor_egress_bind_port: int = 3129
     docker_proxy_host: str = "tcp://docker-proxy:2375"
     sandbox_runner_url: str = ""
     sandbox_runner_secret_file: str | None = None
@@ -131,6 +139,11 @@ class Settings(BaseSettings):
     patch_fetch_timeout: int = Field(default=900, ge=60)
     patch_test_timeout: int = Field(default=1800, ge=60)
 
+    forge_hosts: str = "github.com=github,gitlab.com=gitlab"
+    forge_read_token_file: str | None = None
+    forge_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    forge_max_pages: int = Field(default=10, ge=1, le=50)
+
     @field_validator(
         "gitleaks_image", "trivy_image", "syft_image", "git_image",
         "node_image", "python_image", "golang_image", mode="before"
@@ -158,6 +171,7 @@ class Settings(BaseSettings):
     notify_delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
 
     verify_deadline_minutes: int = Field(default=240, ge=5)
+    verify_merge_deadline_days: int = Field(default=14, ge=1)
 
     sla_days_critical: int = 7
     sla_days_high: int = 30

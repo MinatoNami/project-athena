@@ -18,6 +18,7 @@ gen() {
 }
 
 gen db_password           openssl rand -base64 32
+gen migrate_db_password   openssl rand -base64 32
 gen api_db_password       openssl rand -base64 32
 gen worker_db_password    openssl rand -base64 32
 gen scheduler_db_password openssl rand -base64 32
@@ -25,7 +26,10 @@ gen signer_db_password    openssl rand -base64 32
 gen executor_db_password  openssl rand -base64 32
 gen egress_proxy_db_password openssl rand -base64 32
 gen sandbox_runner_db_password openssl rand -base64 32
+gen executor_egress_db_password openssl rand -base64 32
 gen sandbox_runner_secret openssl rand -base64 48
+gen signer_api_secret     openssl rand -base64 48
+gen signer_worker_secret  openssl rand -base64 48
 gen session_secret        openssl rand -base64 48
 gen master_key            openssl rand -base64 32
 
@@ -45,11 +49,26 @@ else
     echo "  create  mandate keypair"
 fi
 
+if [[ -s secrets/executor_private_key ]]; then
+    echo "  keep    executor sealing keypair"
+else
+    ( set -o noclobber; openssl genpkey -algorithm x25519 -out secrets/executor_private_key )
+    openssl pkey -in secrets/executor_private_key -pubout -outform DER | tail -c 32 > secrets/executor_public_key
+    echo "  create  executor sealing keypair"
+fi
+
 if [[ -s secrets/node_signing_key ]]; then
     echo "  keep    node signing key"
 else
     ( set -o noclobber; openssl genpkey -algorithm ed25519 -out secrets/node_signing_key )
     echo "  create  node signing key"
+fi
+
+if [[ -e secrets/forge_read_token ]]; then
+    echo "  keep    forge_read_token"
+else
+    : > secrets/forge_read_token
+    echo "  create  forge_read_token (empty: open pull requests are not checked until a read-only token is written here)"
 fi
 
 chmod "$SECRET_MODE" secrets/* 2>/dev/null || true

@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from datetime import timedelta
 
 from athena_executor.actions.base import Action
+from athena_executor.actions.forge import OpenPullRequest
 from athena_executor.actions.noop import NoopAction, fixed_health
 
 
@@ -36,8 +37,15 @@ class ActionRegistry:
 
 
 def default_registry(
-    *, noop_health_window: timedelta = timedelta(0), noop_healthy: bool = True
+    *,
+    noop_health_window: timedelta = timedelta(0),
+    noop_healthy: bool = True,
+    forge_hosts: str = "github.com=github",
+    forge_timeout: float = 20.0,
 ) -> ActionRegistry:
     return ActionRegistry(
-        [NoopAction(health_window=noop_health_window, health_check=fixed_health(noop_healthy))]
+        [
+            NoopAction(health_window=noop_health_window, health_check=fixed_health(noop_healthy)),
+            OpenPullRequest(forge_hosts=forge_hosts, timeout=forge_timeout),
+        ]
     )

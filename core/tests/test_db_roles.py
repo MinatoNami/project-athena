@@ -268,7 +268,11 @@ def test_doctor_role_checks_pass_under_the_api_role(api_as_its_role):
     from athena.cli import _role_checks
 
     checks = {name: ok for name, ok, _ in _role_checks()}
-    assert checks == {"database roles": True, "database identity": True}
+    assert checks == {
+        "database roles": True,
+        "database identity": True,
+        "migration owner": False,
+    }
 
 
 def test_doctor_fails_when_connected_as_a_superuser(engine, monkeypatch):

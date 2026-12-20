@@ -564,3 +564,36 @@ def test_branch_names_are_safe_git_refs():
     assert ws.branch_name(Upgrade("npm", "@scope/pkg", "1", "2.0.0")) == (
         "athena/npm/scope-pkg-2.0.0"
     )
+
+
+def test_an_unreachable_forge_leaves_dedupe_unchecked_and_says_why(monkeypatch, work, npm_repo):
+    from athena.remediation.dedupe import ForgeUnavailable
+
+    npm_sandbox(monkeypatch, work, npm_repo)
+
+    class Down:
+        def open_pull_requests(self, repository):
+            raise ForgeUnavailable("api.github.com answered 503")
+
+    outcome = ws.prepare_workspace(target(LODASH), forge=Down())
+    assert outcome.status == ws.PROPOSED
+    assert outcome.dedupe_checked is False
+    assert {"step": "dedupe", "outcome": "unchecked", "reason": "api.github.com answered 503"} in (
+        outcome.evidence
+    )
+
+
+def test_a_reachable_forge_records_the_checked_dedupe(monkeypatch, work, npm_repo):
+    npm_sandbox(monkeypatch, work, npm_repo)
+    outcome = ws.prepare_workspace(target(LODASH), forge=Forge([]))
+    assert outcome.dedupe_checked is True
+    assert outcome.evidence[0] == {"step": "dedupe", "outcome": "checked", "open_pull_requests": 0}
+
+
+def test_pull_request_text_names_the_upgrade_in_a_dedupe_readable_title():
+    from athena.remediation.dedupe import title_target
+
+    title = ws.pull_request_title(LODASH)
+    assert title_target(title) == LODASH.to_version
+    assert LODASH.package in title
+    assert "finding `f-1`" in ws.pull_request_body(LODASH, "f-1")
