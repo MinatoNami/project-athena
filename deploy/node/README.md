@@ -30,17 +30,24 @@ ATHENA_NODE_INTEGRITY_PATHS='["/etc/passwd","/etc/ssh/sshd_config","/etc/sudoers
 
 Paths must be absolute and canonical. `/proc`, `/sys`, `/dev`, `/home`, `/root` and `/run/user` are refused by both core and the agent. An empty list disables the collector. Files the agent cannot read, such as `/etc/shadow`, are still recorded with their metadata and a `hash_error`.
 
+### Integrity findings
+
+Each watched path has an accepted baseline: its first complete observation, or the state an operator last accepted. Only complete runs are compared with it. A changed hash, mode, owner or type, a watched path that appears or disappears, or a file added to or removed from a watched directory raises a `misconfiguration` finding on the host keyed on the path, audited as `FILE_INTEGRITY_CHANGED`. Changing `ATHENA_NODE_INTEGRITY_PATHS` itself raises nothing. A finding stays open even if the file is changed back; an operator reviews it on the node's **Files** tab and accepts the change as the new baseline (operator role, step-up and a reason, audited as `FILE_INTEGRITY_BASELINE_ACCEPTED`). See [ADR 0031](../../docs/decisions/0031-file-integrity-baseline.md).
+
 ### Enabling authentication events
 
-The agent account cannot read the system journal by default, and `list_auth_events` fails rather than report an empty, misleading result. To opt a host in, add a drop-in:
+`list_auth_events` runs `journalctl --output=json SYSLOG_FACILITY=4 SYSLOG_FACILITY=10` as the agent account, and refuses to run unless that account is root or in a journal-reader group, rather than report an empty, misleading result. The agent account is in none by default.
+
+To opt a host in, pass `--auth-journal` to `install-node.sh`. It installs [`athena-node.service.d/auth-journal.conf`](athena-node.service.d/auth-journal.conf), which adds exactly one setting:
 
 ```
-# /etc/systemd/system/athena-node.service.d/journal.conf
 [Service]
 SupplementaryGroups=systemd-journal
 ```
 
-then `systemctl daemon-reload && systemctl restart athena-node`. This lets the agent read the whole journal, although it only ever asks for the `auth` and `authpriv` facilities.
+`systemd-journal` is the narrowest group that can read the system journal; the unit keeps every other restriction (`ProtectSystem=strict` already leaves `/var/log/journal` and `/run/log/journal` readable, and nothing becomes writable). The group lets the agent read the whole journal, although it only ever asks for the `auth` and `authpriv` facilities and sends core the cursor, timestamp, identifier, pid and message of at most 2,000 entries. `adm` would also work but grants all of `/var/log`, so it is not used.
+
+To do it by hand, copy the file to `/etc/systemd/system/athena-node.service.d/auth-journal.conf` and run `systemctl daemon-reload && systemctl restart athena-node`. To opt out, run the installer with `--no-auth-journal` or delete that file and restart. Running the installer with neither flag leaves the current choice alone.
 
 ## Per-user paths (opt-in, not yet implemented)
 
