@@ -212,9 +212,12 @@ def _csaf_get(client: httpx.Client, url: str) -> httpx.Response:
 
 
 def _csaf_json(client: httpx.Client, url: str) -> dict[str, Any]:
-    response = _csaf_get(client, url)
+    return csaf_json_object(_csaf_get(client, url).content, url)
+
+
+def csaf_json_object(raw: bytes, url: str) -> dict[str, Any]:
     try:
-        body = response.json()
+        body = json.loads(raw)
     except ValueError as exc:
         raise FeedError(f"CSAF {url}: not JSON") from exc
     if not isinstance(body, dict):
@@ -266,3 +269,14 @@ def csaf_document_index(
 
 def fetch_csaf_document(client: httpx.Client, url: str) -> dict[str, Any]:
     return _csaf_json(client, url)
+
+
+def fetch_csaf_raw(client: httpx.Client, url: str) -> bytes:
+    return _csaf_get(client, url).content
+
+
+def fetch_csaf_optional(client: httpx.Client, url: str) -> bytes | None:
+    try:
+        return _csaf_get(client, url).content
+    except FeedError:
+        return None

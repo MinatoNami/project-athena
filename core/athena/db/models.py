@@ -500,6 +500,23 @@ class IntelSource(Base):
     advisories: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
+class CsafDocument(Base):
+    __tablename__ = "csaf_document"
+
+    provider: Mapped[str] = mapped_column(Text, primary_key=True)
+    url: Mapped[str] = mapped_column(Text, primary_key=True)
+    source_record: Mapped[str | None] = mapped_column(Text)
+    integrity: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="unchecked", server_default="unchecked"
+    )
+    integrity_detail: Mapped[str | None] = mapped_column(Text)
+    first_listed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 FINDING_STATES = (
     "discovered", "investigating", "confirmed", "remediation_found", "patch_prepared",
     "awaiting_approval", "remediating", "verifying", "resolved",

@@ -122,9 +122,17 @@ class Settings(BaseSettings):
     csaf_providers: str = ""
     csaf_documents_per_poll: int = Field(default=500, ge=1)
 
+    csaf_signature_required: str = ""
+
     @property
     def csaf_provider_list(self) -> list[str]:
         return [p.strip() for p in self.csaf_providers.split(",") if p.strip()]
+
+    def csaf_requires_signature(self, provider: str) -> bool:
+        from athena.intel.csaf import provider_key
+
+        wanted = {p.strip() for p in self.csaf_signature_required.split(",") if p.strip()}
+        return "*" in wanted or provider_key(provider) in {provider_key(p) for p in wanted}
 
     notify_max_per_window: int = 10
     notify_window_minutes: int = 60

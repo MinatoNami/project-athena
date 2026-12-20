@@ -6,7 +6,7 @@ RUN pip install --no-cache-dir --prefix=/install .
 
 FROM python:3.12-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends docker-cli \
+ && apt-get install -y --no-install-recommends docker-cli gpg \
  && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --uid 10001 athena
 RUN mkdir -p /work && chown athena:athena /work
