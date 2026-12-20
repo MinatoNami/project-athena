@@ -16,7 +16,12 @@ from athena.db.roles import API, EXECUTOR, SIGNER
 from athena_signer.keys import GrantKey, MandateKey
 from athena_signer.service import SignerService
 from athena_signer.webauthn import EDDSA, ES256
-from tests.signer_support import RELYING_PARTY, FakeAuthenticator, wipe_signer_state
+from tests.signer_support import (
+    RELYING_PARTY,
+    FakeAuthenticator,
+    make_change_record,
+    wipe_signer_state,
+)
 
 PASSWORD = "correct-horse-battery"  # noqa: S105
 
@@ -270,7 +275,8 @@ def test_an_unreachable_signer_is_a_bad_gateway(engine, api, users):
     api.dependency_overrides[signer_client] = lambda: SignerClient(
         httpx.Client(base_url="http://signer", transport=httpx.MockTransport(down))
     )
-    record_id = uuid.uuid4()
+    with engine.begin() as connection:
+        record_id = make_change_record(connection, users["operator"][0])
     approver = _client(api, users, "approver")
     answer = approver.post(f"/api/v1/change-records/{record_id}/approval-challenge")
     assert answer.status_code == 502

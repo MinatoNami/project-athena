@@ -59,6 +59,10 @@ def get_change_record(session: Session, record_id: uuid.UUID) -> dict[str, Any] 
     return as_dict(row) if row is not None else None
 
 
+def load_change_record(session: Session, record_id: uuid.UUID) -> Any | None:
+    return session.execute(text(_SELECT), {"id": record_id}).first()
+
+
 def as_dict(row: Any) -> dict[str, Any]:
     return {
         "id": str(row.id),

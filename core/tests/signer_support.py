@@ -155,6 +155,7 @@ def make_change_record(
 
 
 def wipe_signer_state(connection) -> None:
+    connection.execute(text("DELETE FROM approval_proposal"))
     connection.execute(text("ALTER TABLE change_record DISABLE TRIGGER change_record_guard"))
     connection.execute(text("UPDATE change_record SET claimed_by_grant = NULL"))
     connection.execute(text("ALTER TABLE change_record ENABLE TRIGGER change_record_guard"))
