@@ -519,7 +519,7 @@ A scanner crash or timeout writes a partial `scan_run` with the failure recorded
 
 The choice of channel is recorded in [ADR 0010](decisions/0010-sandbox-runner-channel.md).
 
-**Egress.** A `SandboxSpec` cannot pick a network. A scanner that needs one declares an `EgressAllowlist` (purpose, subject, `host:port` destinations). The runner checks it against `ATHENA_SANDBOX_EGRESS_ALLOW` and Athena's own internal services, records a `sandbox_run`, and starts the container on the internal `athena-sandbox` network with a per-run proxy token. `egress-proxy` (`athena egress-proxy`, `core/athena/scanners/egress_proxy.py`) is the only route off that network: it permits a run's own destinations while the run is open, refuses names resolving to loopback, link-local or (for external hosts) private addresses, and records every attempt in `sandbox_connection`. Today the git clone declares its repository host and the Syft image scan declares the Docker socket proxy; every other scanner runs with no network.
+**Egress.** A `SandboxSpec` cannot pick a network. A scanner that needs one declares an `EgressAllowlist` (purpose, subject, `host:port` destinations). The runner checks it against `ATHENA_SANDBOX_EGRESS_ALLOW` and Athena's own internal services, records a `sandbox_run`, and starts the container on the internal `athena-sandbox` network with a per-run proxy token. `egress-proxy` (`athena egress-proxy`, `core/athena/scanners/egress_proxy.py`) is the only route off that network: it permits a run's own destinations while the run is open, refuses names resolving to loopback, link-local or (for external hosts) private addresses, and records every attempt in `sandbox_connection`. Today the git clone declares its repository host, the Syft image scan declares the Docker socket proxy, and the opt-in OSV-Scanner reachability scan declares `api.osv.dev`, `proxy.golang.org` and `sum.golang.org` ([ADR 0047](decisions/0047-osv-scanner-reachability-scan.md)); every other scanner runs with no network.
 
 ---
 
@@ -830,6 +830,10 @@ over the same checkout, in the §12 sandbox with no network. Results land in
 - Only a **succeeded** scan resolves findings it no longer sees, and a code scan never
   refreshes inventory freshness. Only the working tree is searched (the checkout is
   shallow); every run says so.
+- With `ATHENA_REACHABILITY_SCANS_ENABLED`, **OSV-Scanner** runs Go call analysis
+  over the same checkout and queues `reachability.record`. That job correlates the
+  asset, then stores `reachability` evidence for the groups OSV-Scanner analysed. A
+  failed or partial run records nothing ([ADR 0047](decisions/0047-osv-scanner-reachability-scan.md)).
 
 ### Exports
 

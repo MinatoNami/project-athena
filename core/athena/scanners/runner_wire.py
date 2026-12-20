@@ -81,7 +81,13 @@ class SpecRefused(SandboxError):
 
 def allowed_images(settings: Settings) -> frozenset[str]:
     return frozenset(
-        {settings.gitleaks_image, settings.trivy_image, settings.syft_image, settings.git_image}
+        {
+            settings.gitleaks_image,
+            settings.trivy_image,
+            settings.syft_image,
+            settings.git_image,
+            settings.osv_scanner_image,
+        }
     )
 
 
