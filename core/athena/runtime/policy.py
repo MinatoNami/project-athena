@@ -205,7 +205,7 @@ class GeneratedPolicy:
         return json.dumps(self.document, indent=2, ensure_ascii=False) + "\n"
 
     def to_yaml(self) -> str:
-        return yamltext.dump(self.document)
+        return yamltext.dump(self.document, t.YAML_KEY_ORDER)
 
 
 def spec_fingerprint(spec: _Spec) -> str:

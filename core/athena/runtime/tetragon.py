@@ -175,6 +175,37 @@ KERNEL_SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,127}$")
 WILDCARD = re.compile(r"[*?\[\]]")
 
 
+YAML_KEY_ORDER = (
+    "apiVersion",
+    "kind",
+    "metadata",
+    "name",
+    "namespace",
+    "labels",
+    "annotations",
+    "spec",
+    *HOOK_KEYS,
+    "call",
+    "subsystem",
+    "event",
+    "hook",
+    "path",
+    "symbols",
+    "syscall",
+    "return",
+    "args",
+    "index",
+    "type",
+    "operator",
+    "values",
+    "selectors",
+    *sorted(SELECTOR_KEYS - {"matchActions", "matchReturnActions"}),
+    "matchActions",
+    "matchReturnActions",
+    "action",
+)
+
+
 def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 

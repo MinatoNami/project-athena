@@ -75,7 +75,18 @@ def _inline(value: Any) -> str:
     return _scalar(value)
 
 
-def dump(document: Mapping[str, Any]) -> str:
+def _order(value: Any, rank: Mapping[str, int]) -> Any:
+    if isinstance(value, Mapping):
+        keys = sorted(value, key=lambda k: (rank.get(k, len(rank)), str(k)))
+        return {key: _order(value[key], rank) for key in keys}
+    if _is_list(value):
+        return [_order(item, rank) for item in value]
+    return value
+
+
+def dump(document: Mapping[str, Any], key_order: Sequence[str] | None = None) -> str:
+    if key_order is not None:
+        document = _order(document, {key: i for i, key in enumerate(key_order)})
     lines: list[str] = []
     _emit(document, 0, lines)
     return "\n".join(lines) + "\n"
