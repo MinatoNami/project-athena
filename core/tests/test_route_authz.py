@@ -60,6 +60,7 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/approvals/windows/{window_id}/cancel"),
     ("POST", "/api/v1/grants/{grant_id}/revoke"),
     ("POST", "/api/v1/executor/credentials"),
+    ("POST", "/api/v1/reports/{event_id}/stages/{stage}/submitted"),
 }
 
 MUTATION_WORDS = {"apply", "rotate", "block", "isolate", "revoke", "execute", "delete"}

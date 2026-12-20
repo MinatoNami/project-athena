@@ -32,6 +32,7 @@ from athena.api.routers import (
     notify_channels,
     proposals,
     remediation,
+    reports,
     selfwatch,
     suppressions,
     users,
@@ -92,6 +93,7 @@ def create_app() -> FastAPI:
         notifications.router, metrics.router, exports.router, code.router,
         users.router, control.router, notify_channels.router, remediation.router,
         approvals.router, proposals.router, executor.router, selfwatch.router,
+        reports.router,
     ):
         app.include_router(r, prefix="/api/v1")
 
