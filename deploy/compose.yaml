@@ -172,6 +172,7 @@ services:
       NUXT_PUBLIC_APP_NAME: ${ATHENA_APP_NAME:-Athena}
       NUXT_APP_BASE_URL: ${ATHENA_BASE_PATH:-/}
       NUXT_DASHBOARD_ORIGIN: ${ATHENA_DASHBOARD_ORIGIN:-}
+      NUXT_TRUSTED_PROXIES: ${ATHENA_WEB_TRUSTED_PROXIES:-}
     secrets: [session_secret]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"

@@ -18,6 +18,11 @@ export default defineEventHandler(async (event) => {
   const target = `${config.athenaApiUrl}/api/v1/${path}${getRequestURL(event).search}`
 
   const cookie = getHeader(event, 'cookie')
+  const client = clientAddress({
+    peer: event.node.req.socket?.remoteAddress,
+    forwardedFor: getHeader(event, 'x-forwarded-for'),
+    trusted: trustedProxiesFor(config.trustedProxies),
+  })
   const idempotencyKey = getHeader(event, 'idempotency-key')
   const body =
     method === 'GET' || method === 'HEAD'
@@ -26,11 +31,12 @@ export default defineEventHandler(async (event) => {
 
   const response = await fetch(target, {
     method,
-    headers: {
-      'content-type': getHeader(event, 'content-type') || 'application/json',
-      ...(cookie ? { cookie } : {}),
-      ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
-    },
+    headers: upstreamHeaders({
+      contentType: getHeader(event, 'content-type'),
+      cookie,
+      idempotencyKey,
+      clientIp: client,
+    }),
     body,
     redirect: 'manual',
   })
