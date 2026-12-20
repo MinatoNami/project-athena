@@ -148,6 +148,15 @@ function ago(at: string) {
               <li v-for="(s, i) in data.guidance.malicious_package.steps" :key="i">{{ s }}</li>
             </ol>
           </template>
+          <template v-else-if="f.kind === 'supply-chain'">
+            <p class="guide">{{ data.guidance['supply-chain']?.summary }}</p>
+            <p v-if="f.detail.indicator" class="fix">
+              <span class="lbl">Indicator</span> <UntrustedText :text="f.detail.indicator" />
+            </p>
+            <ol v-if="data.guidance['supply-chain']?.steps?.length" class="steps">
+              <li v-for="(s, i) in data.guidance['supply-chain'].steps" :key="i">{{ s }}</li>
+            </ol>
+          </template>
           <template v-else>
             <p v-if="f.detail.message" class="guide"><UntrustedText :text="f.detail.message" /></p>
             <p v-if="f.detail.resolution" class="fix">

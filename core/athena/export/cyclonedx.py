@@ -44,6 +44,7 @@ CODE_SCAN_KINDS = (
     "malicious_package",
     "ai-asset",
     "ai-asset-scan",
+    "supply-chain",
 )
 AI_INVENTORY_KIND = "ai-asset"
 HOST_PACKAGES_TOOL = "athena-node/list_packages"

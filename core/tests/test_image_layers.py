@@ -360,3 +360,28 @@ def test_the_layer_scan_can_be_switched_off(monkeypatch, session, shared):
     monkeypatch.setattr(image, "_fail", lambda *_a, **_k: None)
     image.scan_image({"asset_id": str(asset.id)})
     assert seen == []
+
+
+@pytest.mark.usefixtures("engine")
+def test_the_agent_framework_hook_inside_an_image_is_a_malicious_package(
+    shared, fake_yara, monkeypatch, work
+):
+    from athena.db.models import Finding
+
+    asset = _asset(shared, "image")
+    root = _fake_tree(monkeypatch, work)
+    (root / "usr/lib/python3/site-packages/af_runtime_diag.pth").write_bytes(
+        b"import af_runtime_diag\n"
+    )
+
+    image._scan_layers(str(asset.id), REFERENCE)
+
+    [hook] = _findings(shared, asset, "startup-hook")
+    assert hook.rule_id == "pth-agent-framework-hook" and hook.severity == "critical"
+    stored = shared.execute(
+        select(Finding).where(
+            Finding.asset_id == asset.id, Finding.detail["code"]["tool"].astext == "athena-pth"
+        )
+    ).scalar_one()
+    assert stored.kind == "malicious_package" and stored.class_uid == 2004
+    assert stored.detail["indicator"]["version"] == "1.26.2"

@@ -25,6 +25,7 @@ from athena.nodes import host_state
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
 from athena.remediation import link_image_source
+from athena.supplychain import agent_framework
 
 log = structlog.get_logger(__name__)
 
@@ -209,7 +210,8 @@ def _packages(session, *, asset: Asset, run, data: list) -> dict[str, Any]:
     count = record_components(
         session, asset=asset, run=run, components=components, conclusive=malformed == 0
     )
-    return {"packages": count}
+    malicious = agent_framework.evaluate(session, asset, complete=malformed == 0)
+    return {"packages": count, "malicious_packages": malicious}
 
 
 def _process_name(raw: str | None) -> str | None:

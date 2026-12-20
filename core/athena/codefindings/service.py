@@ -46,6 +46,19 @@ GUIDANCE = {
             "If it was installed anywhere, treat that environment as compromised",
         ],
     },
+    "supply-chain": {
+        "summary": (
+            "The repository shows a trace the wfx-loot campaign left in others: a changed "
+            "workflow, a branch or a file named like the attacker's. A changed workflow is "
+            "often routine; a branch or workflow named like the campaign's rarely is."
+        ),
+        "steps": [
+            "Read the workflow change or the branch's commits and find who pushed them",
+            "Delete attacker branches and workflows, and check the Actions log for runs",
+            "Rotate every secret the repository's workflows could read",
+            "Check the forge for probe pull requests titled 'docs: dependency audit notes'",
+        ],
+    },
     "malicious_package": {
         "summary": (
             "A YARA-X rule shipped with Athena matched this file. A match is evidence of "
