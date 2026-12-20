@@ -140,8 +140,8 @@ func parseTabular(out, source string) ([]Package, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < 2 || fields[0] == "" || fields[1] == "" {
+		fields := strings.Split(strings.TrimRight(line, "\r\n"), "\t")
+		if len(fields) < 2 || len(fields) > 3 || strings.TrimSpace(fields[0]) == "" || strings.TrimSpace(fields[1]) == "" {
 			return nil, fmt.Errorf("unparseable %s package row %q", source, line)
 		}
 		p := Package{Name: fields[0], Version: fields[1], Source: source}

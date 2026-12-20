@@ -22,6 +22,24 @@ func TestParseTabularRejectsADiscardedRow(t *testing.T) {
 	}
 }
 
+func TestParseTabularKeepsTabBoundariesSoAMissingNameIsRejected(t *testing.T) {
+	for _, out := range []string{"\t3.0\tamd64\n", "openssl\t\tamd64\n", " \t3.0\n", "a\t1\tx\textra\n"} {
+		if _, err := parseTabular(out, "deb"); err == nil {
+			t.Fatalf("row %q must fail the whole result", out)
+		}
+	}
+}
+
+func TestParseTabularAcceptsAWindowsLineEndingAndAMissingArch(t *testing.T) {
+	pkgs, err := parseTabular("openssl\t3.0\tamd64\r\nzlib\t1.2\n", "deb")
+	if err != nil || len(pkgs) != 2 {
+		t.Fatalf("got %v %v", pkgs, err)
+	}
+	if pkgs[0].Arch != "amd64" || pkgs[1].Name != "zlib" || pkgs[1].Arch != "" {
+		t.Fatalf("unexpected rows %v", pkgs)
+	}
+}
+
 func TestParseApkEmptyAndMalformed(t *testing.T) {
 	pkgs, err := parseApk("")
 	if err != nil || pkgs == nil || len(pkgs) != 0 {
