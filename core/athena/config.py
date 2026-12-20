@@ -164,6 +164,7 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
     environment: str = Field(default="production")
+    shirudo_lab: bool = False
 
     @model_validator(mode="after")
     def _resolve_secret_files(self) -> Settings:
