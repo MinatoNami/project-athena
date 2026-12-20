@@ -43,3 +43,8 @@ test('a YARA-X scan run is reported as a code scan of rule matches', () => {
   const clean = scanOutcome({ status: 'succeeded', kind: 'malicious_package', stats: { findings: 0 } })
   assert.equal(clean.headline, 'Checked for YARA rule matches: none found.')
 })
+
+test('a complete secret scan says it covered git history too', () => {
+  const clean = scanOutcome({ status: 'succeeded', kind: 'secret', stats: { findings: 0 } })
+  assert.equal(clean.headline, 'Checked for secrets in the working tree and git history: none found.')
+})
