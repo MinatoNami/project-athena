@@ -80,6 +80,9 @@ class InvestigationScope:
     allowed_tools: frozenset[str]
     max_calls: int
     max_calls_per_tool: int
+    evidence_ids: frozenset[str] = frozenset()
+    max_evidence_requests: int = 0
+    mandate_id: str | None = None
 
     @classmethod
     def for_finding(
@@ -91,6 +94,9 @@ class InvestigationScope:
         allowed_tools: Iterable[str],
         max_calls: int,
         max_calls_per_tool: int = 3,
+        evidence_ids: Iterable[str] = (),
+        max_evidence_requests: int = 0,
+        mandate_id: str | None = None,
     ) -> InvestigationScope:
         return cls(
             asset_ids=frozenset({str(asset_id)}),
@@ -99,6 +105,9 @@ class InvestigationScope:
             allowed_tools=frozenset(allowed_tools),
             max_calls=max_calls,
             max_calls_per_tool=max_calls_per_tool,
+            evidence_ids=frozenset(evidence_ids),
+            max_evidence_requests=max_evidence_requests,
+            mandate_id=mandate_id,
         )
 
     def ids_for(self, kind: str) -> frozenset[str]:
