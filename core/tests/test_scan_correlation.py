@@ -46,7 +46,10 @@ def scanned_repository(session, monkeypatch):
         repository,
         "get_settings",
         lambda: SimpleNamespace(
-            work_volume="athena-work", work_dir="/nonexistent", code_scans_enabled=False
+            work_volume="athena-work",
+            work_dir="/nonexistent",
+            code_scans_enabled=False,
+            reachability_scans_enabled=False,
         ),
     )
     monkeypatch.setattr(repository, "clone", lambda url, **_: ("checkout-1", "a" * 40))

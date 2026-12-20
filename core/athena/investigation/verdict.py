@@ -13,9 +13,11 @@ SIGNAL_NAMES = [
     "compensating_controls",
     "reachable_in_code",
     "untrusted_instructions",
+    "indicator_match",
+    "exploitation_events",
 ]
 
-SYSTEM_SIGNALS = frozenset({"untrusted_instructions"})
+SYSTEM_SIGNALS = frozenset({"untrusted_instructions", "indicator_match", "exploitation_events"})
 
 MODEL_SIGNAL_NAMES = [name for name in SIGNAL_NAMES if name not in SYSTEM_SIGNALS]
 
@@ -67,7 +69,6 @@ DISMISSING: dict[str, Any] = {
     "component_present": (False,),
     "version_in_range": (False,),
     "vulnerable_feature_enabled": (False,),
-    "reachable_in_code": ("no", "unlikely"),
     "compensating_controls": (True,),
 }
 

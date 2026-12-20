@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from athena.config import Settings, get_settings
-from athena.scanners import git, misconfig, sandbox, secrets, syft
+from athena.scanners import git, misconfig, osv, sandbox, secrets, syft
 from athena.scanners.egress import Destination, EgressAllowlist
 from athena.scanners.egress_ledger import RunGrant
 from athena.scanners.runner_auth import (
@@ -203,7 +203,8 @@ def test_the_runner_refuses_unpinned_or_unlisted_images(image):
 
 
 def test_every_configured_scanner_image_is_accepted():
-    for image in (SETTINGS.gitleaks_image, SETTINGS.trivy_image, SYFT, GIT):
+    for image in (SETTINGS.gitleaks_image, SETTINGS.trivy_image, SYFT, GIT,
+                  SETTINGS.osv_scanner_image):
         assert spec_from_wire(_wire(image=image), SETTINGS).image == image
 
 
@@ -276,7 +277,7 @@ def scanner_specs(monkeypatch, tmp_path):
         captured.append(spec)
         return SandboxResult(exit_code=0, stdout="{}", stderr="")
 
-    for module in (git, syft, secrets, misconfig):
+    for module in (git, syft, secrets, misconfig, osv):
         monkeypatch.setattr(module, "run_sandboxed", capture)
     monkeypatch.setattr(get_settings(), "work_dir", str(tmp_path), raising=False)
     checkout, _ = git.clone("https://github.com/acme/app.git", work_volume="athena-work")
@@ -285,12 +286,13 @@ def scanner_specs(monkeypatch, tmp_path):
     syft.scan_image("ghcr.io/acme/api:1.0")
     secrets.scan(checkout, work_volume="athena-work")
     misconfig.scan(checkout, work_volume="athena-work")
+    osv.scan(checkout, work_volume="athena-work", subject="repository:acme/app")
     return captured
 
 
 def test_every_scanner_in_athena_passes_the_runner_unchanged(scanner_specs):
     settings = get_settings()
-    assert len(scanner_specs) == 7
+    assert len(scanner_specs) == 8
     for spec in scanner_specs:
         assert spec_from_wire(json.loads(encode(spec_to_wire(spec, settings))), settings) == spec
 

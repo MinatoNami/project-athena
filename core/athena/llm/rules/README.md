@@ -1,15 +1,18 @@
 # Untrusted-text screen rules
 
-`athena-screen.toml` is the rule set `athena/llm/screen.py` runs over untrusted text
-(advisory text, scanner output and tool results) before the investigation loop quotes
-it to the model.
+`athena/llm/screen.py` runs two pinned rule sets over untrusted text (advisory text,
+scanner output and tool results) before the investigation loop quotes it to the model:
+
+- `athena-screen.toml`, Athena's own rules;
+- `atr-subset.toml`, a pinned subset of Agent Threat Rules (ATR) v4.3.1, translated to
+  this format. See `NOTICE-atr.md` for its source, licence and per-rule provenance.
 
 ## What a match does
 
 A match is a **signal and an audit entry, never a verdict**. The loop:
 
-- records an `UNTRUSTED_TEXT_FLAGGED` audit event naming the rule ids, versions, the
-  rule-set version and the SHA-256 of this file;
+- records an `UNTRUSTED_TEXT_FLAGGED` audit event naming the rule ids and versions, and
+  the name, version and SHA-256 of every rule set that ran (`rulesets`);
 - sets the system-owned `untrusted_instructions` signal, which the model cannot set;
 - adds a note after the quoted block telling the model the material contains
   instruction-shaped text.
@@ -39,7 +42,14 @@ attention, so prefer narrow shapes.
 
 ## Provenance
 
-This is Athena's own initial rule set, written for this repository. It is not derived
-from Agent Threat Rules (ATR). Adopting a pinned ATR subset is still open: it needs the
-licence confirmed and each vendored rule attributed here, with its upstream id and
-version, before it is copied in.
+`athena-screen.toml` is Athena's own rule set, written for this repository. It is not
+derived from Agent Threat Rules.
+
+`atr-subset.toml` is vendored from ATR at release v4.3.1 (commit
+`2930afc985d6faec0c16fdf09427d76ad3201472`) under the MIT licence. Its `[upstream]` table
+records the source, and every rule records its `upstream_id`, `upstream_rule_version`,
+`upstream_condition`, `upstream_path`, how it was translated, and the upstream positive
+example it is tested against. To refresh it, review the new upstream release, translate
+the chosen conditions again under the limits above, update `NOTICE-atr.md`, and bump the
+file's `version`. `tests/test_screen.py` checks each rule against its example and every
+line of `tests/fixtures/screen/benign-advisories.txt`.

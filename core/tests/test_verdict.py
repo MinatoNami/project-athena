@@ -180,7 +180,7 @@ def test_a_grounded_dismissal_is_left_alone():
     verdict = parse_verdict(
         _reply(
             verdict="not_applicable", verdict_confidence=0.9,
-            signals={"reachable_in_code": _cited("no", tool="get_component")},
+            signals={"vulnerable_feature_enabled": _cited(False, tool="get_component")},
         ),
         tools_called={"get_component"},
         established={"component_present": True, "version_in_range": True},

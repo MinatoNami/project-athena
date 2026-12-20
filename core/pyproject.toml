@@ -15,10 +15,12 @@ dependencies = [
     "cryptography>=44.0",
     "structlog>=24.4",
     "httpx>=0.28",
+    "cel-expr-python==0.1.4",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest==9.2.0", "ruff==0.17.3", "mypy>=1.13"]
+adversarial = ["pyrit==1.2.1"]
 
 [project.scripts]
 athena = "athena.cli:main"
@@ -32,7 +34,8 @@ build-backend = "setuptools.build_meta"
 include = ["athena*"]
 
 [tool.setuptools.package-data]
-"athena.llm" = ["rules/*.toml"]
+"athena.llm" = ["rules/*.toml", "rules/NOTICE-atr.md", "policies/*.toml"]
+"athena.intel" = ["attack_data/*.toml", "attack_data/*.md"]
 
 [tool.ruff]
 line-length = 100

@@ -21,6 +21,7 @@ from athena.queue import (
 )
 from athena.remediation.workspace import NotPatchable, patch_target
 from athena.workers import (
+    compromise_jobs,  # noqa: F401
     image,  # noqa: F401
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
@@ -28,6 +29,7 @@ from athena.workers import (
     notify_jobs,  # noqa: F401
     repository,  # noqa: F401
     rescore,  # noqa: F401
+    selfwatch_jobs,  # noqa: F401
     suppression_jobs,  # noqa: F401
 )
 from athena.workers.patch_jobs import PREPARE_JOB, prepare_job_key

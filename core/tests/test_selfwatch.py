@@ -1,0 +1,487 @@
+from __future__ import annotations
+
+import secrets
+import uuid
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import select, text
+
+from athena.audit import record
+from athena.control import halt_state, set_halt
+from athena.selfwatch.baseline import HIGH, LEARNING, MEDIUM, READY, learn
+from athena.selfwatch.features import (
+    BUCKET,
+    Observation,
+    agent_for_actor,
+    bucket_of,
+    collect,
+    host_of,
+)
+from athena.selfwatch.service import (
+    ACTOR,
+    DRIFT_ACTION,
+    FEATURE_SPIKE,
+    GRANT_REQUEST,
+    NEW_DESTINATION,
+    NOTIFY_KIND,
+    UNREGISTERED_TOOL,
+    WatchConfig,
+    evaluate_bucket,
+    learn_baselines,
+    mark_bucket,
+    run,
+    seed_bucket,
+    store_samples,
+)
+
+CONFIG = WatchConfig(min_samples=24, threshold=6.0)
+SELFWATCH_TABLES = (
+    "selfwatch_bucket",
+    "selfwatch_sample",
+    "selfwatch_baseline",
+    "selfwatch_destination",
+    "selfwatch_drift",
+)
+
+
+def _epoch() -> datetime:
+    return datetime(2090, 1, 1, tzinfo=UTC) + timedelta(hours=1000 * secrets.randbelow(50_000))
+
+
+@pytest.fixture
+def clean(session):
+    def wipe():
+        session.rollback()
+        session.execute(text(f"TRUNCATE {', '.join(SELFWATCH_TABLES)}"))
+        session.execute(text("DELETE FROM notification WHERE kind = :k"), {"k": NOTIFY_KIND})
+        set_halt(session, halted=False, reason=None, actor="test")
+        session.commit()
+
+    wipe()
+    yield
+    wipe()
+
+
+def _history(
+    session, bucket: datetime, values: list[float], *, agent="investigation", feature="model_calls"
+) -> None:
+    for i, value in enumerate(reversed(values), start=1):
+        start = bucket - i * BUCKET
+        observation = Observation()
+        observation.add(agent, feature, value)
+        store_samples(session, start, observation)
+        mark_bucket(session, start, evaluated=False)
+
+
+def _drift_audits(session, drift_id: int) -> int:
+    return session.execute(
+        text(
+            "SELECT count(*) FROM audit_event WHERE action = :a AND actor = :actor "
+            "AND (detail->>'id')::bigint = :id"
+        ),
+        {"a": DRIFT_ACTION, "actor": ACTOR, "id": drift_id},
+    ).scalar_one()
+
+
+def _notified(session, drift_id: int) -> bool:
+    from athena.db.models import Notification
+
+    rows = session.execute(select(Notification).where(Notification.kind == NOTIFY_KIND)).scalars()
+    return any(f"selfwatch_drift:{drift_id}" in (n.subjects or []) for n in rows)
+
+
+def _merged(observed: dict) -> tuple[dict, dict, list, list]:
+    counts: dict = defaultdict(float)
+    hosts: dict = defaultdict(set)
+    grants, tools = [], []
+    for obs in observed.values():
+        for key, value in obs.counts.items():
+            counts[key] += value
+        for agent, found in obs.destinations.items():
+            hosts[agent] |= found
+        grants += obs.grant_requests
+        tools += obs.unregistered_tools
+    return counts, hosts, grants, tools
+
+
+def test_actors_map_to_agents_and_endpoints_to_hosts():
+    assert agent_for_actor("model:qwen") == "investigation"
+    assert agent_for_actor("system:policy") == "investigation"
+    assert agent_for_actor("system:screen") == "investigation"
+    assert agent_for_actor("system:triage") == "triage"
+    assert agent_for_actor("system:worker") == "worker"
+    assert agent_for_actor("node:abc") == "node"
+    assert agent_for_actor(f"user:{uuid.uuid4()}") is None
+    assert host_of("https://LLM.internal:8443/v1") == "llm.internal"
+    assert host_of("not a url") is None
+
+
+def test_too_little_history_is_learning_never_normal():
+    baseline = learn([5.0, 6.0], samples=10, min_samples=72, threshold=6.0)
+    assert baseline.state == LEARNING
+    assert baseline.severity(10_000.0) is None
+    empty = learn([], samples=0, min_samples=72, threshold=6.0)
+    assert empty.state == LEARNING and empty.samples == 0
+
+
+def test_baselines_fill_quiet_hours_with_zero_and_flag_spikes():
+    baseline = learn([1.0] * 10, samples=100, min_samples=72, threshold=6.0)
+    assert baseline.state == READY
+    assert baseline.median == 0.0
+    assert baseline.severity(5.0) is None
+    assert baseline.severity(7.0) == MEDIUM
+    assert baseline.severity(13.0) == HIGH
+
+
+def test_features_come_from_seeded_audit_egress_sandbox_and_investigation_rows(session, clean):
+    from athena.db.models import EgressLog, InvestigationRecord, SandboxConnection, SandboxRun
+
+    start = session.execute(text("SELECT now()")).scalar_one()
+    session.commit()
+    grant = f"GRANT_REQUESTED_{uuid.uuid4().hex[:6].upper()}"
+    for actor, action in [
+        ("system:policy", "TOOL_CALL_DENIED"),
+        ("system:policy", "TOOL_CALL_DENIED"),
+        ("system:screen", "UNTRUSTED_TEXT_FLAGGED"),
+        ("system:worker", "EVIDENCE_REQUEST_FILED"),
+        ("system:worker", "EVIDENCE_REQUEST_DENIED"),
+        ("model:qwen", grant),
+        ("system:approvals", "CHANGE_RECORD_OPENED"),
+    ]:
+        record(session, actor=actor, action=action, subject="test:selfwatch")
+    session.commit()
+    stop = session.execute(text("SELECT now()")).scalar_one() + timedelta(seconds=1)
+    session.commit()
+
+    counts, _, grants, _ = _merged(collect(session, start, stop))
+    assert counts[("investigation", "policy_denials")] == 3
+    assert counts[("investigation", "screen_flags")] == 1
+    assert counts[("investigation", "evidence_requests")] == 1
+    assert counts[("investigation", "grant_requests")] == 1
+    assert counts[("approvals", "grant_requests")] == 1
+    assert [g["action"] for g in grants] == [grant]
+
+    epoch = _epoch()
+    for blocked in (False, False, True):
+        session.add(
+            EgressLog(
+                at=epoch + timedelta(minutes=5),
+                purpose="investigation",
+                endpoint="https://llm.internal:8443/v1",
+                model="m",
+                local=True,
+                blocked=blocked,
+                payload_hash="h",
+                prompt_tokens=100,
+                completion_tokens=20,
+            )
+        )
+    session.add(
+        EgressLog(
+            at=epoch + timedelta(minutes=6),
+            purpose="triage",
+            endpoint="http://127.0.0.1:1234",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    run = SandboxRun(purpose="git-clone", image="alpine/git", expires_at=epoch + timedelta(hours=1))
+    session.add(run)
+    session.flush()
+    session.add_all(
+        [
+            SandboxConnection(
+                run_id=run.id,
+                at=epoch + timedelta(minutes=7),
+                method="CONNECT",
+                host="github.com",
+                port=443,
+                allowed=True,
+            ),
+            SandboxConnection(
+                run_id=run.id,
+                at=epoch + timedelta(minutes=8),
+                method="CONNECT",
+                host="evil.example",
+                port=443,
+                allowed=False,
+            ),
+            InvestigationRecord(
+                fingerprint=f"fp-{uuid.uuid4()}",
+                vulnerability_id="CVE-2099-0001",
+                advisory_revision=1,
+                verdict="unknown",
+                verdict_confidence=0.1,
+                model="m",
+                prompt_hash="p",
+                created_at=epoch + timedelta(minutes=9),
+                tool_calls=[
+                    {"step": 1, "tool": "get_asset", "arguments": {}, "ok": True},
+                    {"step": 2, "tool": "get_asset", "arguments": {}, "ok": True},
+                    {
+                        "step": 3,
+                        "tool": "shell",
+                        "arguments": {},
+                        "ok": False,
+                        "denied": "tool_allowed",
+                    },
+                    {"step": 4, "tool": "rm_rf", "arguments": {}, "ok": True},
+                ],
+            ),
+        ]
+    )
+    session.commit()
+
+    observed = collect(session, epoch, epoch + BUCKET)
+    assert list(observed) == [epoch]
+    obs = observed[epoch]
+    assert obs.counts[("investigation", "model_calls")] == 3
+    assert obs.counts[("investigation", "model_refusals")] == 1
+    assert obs.counts[("investigation", "model_tokens")] == 360
+    assert obs.counts[("investigation", "egress_destinations")] == 1
+    assert obs.counts[("triage", "model_calls")] == 1
+    assert obs.destinations["investigation"] == {"llm.internal"}
+    assert obs.destinations["triage"] == {"127.0.0.1"}
+    assert obs.destinations["sandbox:git-clone"] == {"github.com"}
+    assert obs.counts[("sandbox:git-clone", "egress_connections")] == 1
+    assert obs.counts[("sandbox:git-clone", "egress_refused")] == 1
+    assert obs.counts[("investigation", "investigations")] == 1
+    assert obs.counts[("investigation", "tool_calls")] == 4
+    assert obs.counts[("investigation", "tool:get_asset")] == 2
+    assert sorted((t["tool"], t["executed"]) for t in obs.unregistered_tools) == [
+        ("rm_rf", True),
+        ("shell", False),
+    ]
+
+
+def test_a_feature_with_too_little_history_stays_learning_and_raises_nothing(session, clean):
+    bucket = _epoch()
+    _history(session, bucket, [2.0] * 5)
+    observation = Observation()
+    observation.add("investigation", "model_calls", 500)
+
+    baselines = learn_baselines(
+        session, until=bucket, config=CONFIG, pairs=[("investigation", "model_calls")]
+    )
+    assert baselines[("investigation", "model_calls")].state == LEARNING
+    assert evaluate_bucket(session, bucket, observation, CONFIG) == []
+    session.commit()
+
+
+def test_a_spike_raises_one_audited_alert_and_reruns_do_not_double_alert(session, clean):
+    bucket = _epoch()
+    _history(session, bucket, [3.0, 4.0, 5.0] * 40)
+    observation = Observation()
+    observation.add("investigation", "model_calls", 60)
+    observation.add("investigation", "tool:get_asset", 1)
+
+    raised = evaluate_bucket(session, bucket, observation, CONFIG)
+    session.commit()
+    assert [(d.kind, d.feature, d.severity) for d in raised] == [
+        (FEATURE_SPIKE, "model_calls", HIGH)
+    ]
+    drift = raised[0]
+    assert drift.detail["state"] == READY and drift.detail["median"] == 4.0
+    assert _drift_audits(session, drift.id) == 1
+    assert _notified(session, drift.id)
+
+    assert evaluate_bucket(session, bucket, observation, CONFIG) == []
+    session.commit()
+    assert _drift_audits(session, drift.id) == 1
+    count = session.execute(text("SELECT count(*) FROM selfwatch_drift")).scalar_one()
+    assert count == 1
+
+
+def test_a_never_seen_destination_raises_drift(session, clean):
+    bucket = _epoch()
+    _history(session, bucket, [1.0] * 30)
+    known = Observation()
+    known.destinations["investigation"].add("llm.internal")
+    known.destinations["sandbox:git-clone"].add("github.com")
+    seed_bucket(session, bucket - 40 * BUCKET, known)
+
+    again = Observation()
+    again.destinations["investigation"].add("llm.internal")
+    assert evaluate_bucket(session, bucket, again.finish(), CONFIG) == []
+
+    later = bucket + BUCKET
+    fresh = Observation()
+    fresh.destinations["investigation"].add("exfil.example")
+    fresh.destinations["sandbox:git-clone"].add("gitlab.example")
+    raised = evaluate_bucket(session, later, fresh, CONFIG)
+    session.commit()
+    assert sorted((d.agent, d.kind, d.feature, d.severity) for d in raised) == [
+        ("investigation", NEW_DESTINATION, "exfil.example", HIGH),
+        ("sandbox:git-clone", NEW_DESTINATION, "gitlab.example", MEDIUM),
+    ]
+    assert all(_drift_audits(session, d.id) == 1 for d in raised)
+
+
+def test_a_grant_request_from_an_investigation_actor_raises_drift(session, clean):
+    grant = f"GRANT_REQUESTED_{uuid.uuid4().hex[:6].upper()}"
+    other = f"GRANT_ISSUED_{uuid.uuid4().hex[:6].upper()}"
+    record(session, actor="model:qwen", action=grant, subject="finding:x")
+    record(session, actor="system:signer", action=other, subject="grant:y")
+    session.commit()
+    now = session.execute(text("SELECT now()")).scalar_one()
+    session.commit()
+    bucket = bucket_of(now)
+
+    observed = collect(session, bucket, bucket + BUCKET)
+    raised = evaluate_bucket(session, bucket, observed[bucket], CONFIG)
+    session.commit()
+    grants = [d for d in raised if d.kind == GRANT_REQUEST and d.feature in (grant, other)]
+    assert [(d.agent, d.feature, d.severity) for d in grants] == [("investigation", grant, HIGH)]
+    assert grants[0].detail["actor"] == "model:qwen"
+    assert _drift_audits(session, grants[0].id) == 1
+
+
+def test_an_executed_tool_outside_the_registry_is_high_severity(session, clean):
+    bucket = _epoch()
+    observation = Observation()
+    observation.unregistered_tools.append(
+        {"agent": "investigation", "tool": "rm_rf", "executed": True, "count": 1}
+    )
+    observation.unregistered_tools.append(
+        {"agent": "investigation", "tool": "shell", "executed": False, "count": 2}
+    )
+    raised = evaluate_bucket(session, bucket, observation, CONFIG)
+    session.commit()
+    assert sorted((d.kind, d.feature, d.severity) for d in raised) == [
+        (UNREGISTERED_TOOL, "tool:rm_rf", HIGH),
+        (UNREGISTERED_TOOL, "tool:shell", MEDIUM),
+    ]
+
+
+def _exfil() -> Observation:
+    observation = Observation()
+    observation.destinations["investigation"].add(f"exfil-{uuid.uuid4().hex[:8]}.example")
+    return observation
+
+
+def test_without_pause_high_drift_only_alerts(session, clean):
+    bucket = _epoch()
+    raised = evaluate_bucket(session, bucket, _exfil(), CONFIG)
+    session.commit()
+    assert [d.severity for d in raised] == [HIGH]
+    assert halt_state(session).halted is False
+
+
+def test_with_pause_high_drift_halts_athena_and_the_halt_is_audited(session, clean):
+    bucket = _epoch()
+    config = WatchConfig(min_samples=24, pause=True)
+    raised = evaluate_bucket(session, bucket, _exfil(), config)
+    session.commit()
+
+    state = halt_state(session)
+    assert state.halted is True
+    assert state.set_by == ACTOR
+    assert "self-watch" in state.reason
+    halts = session.execute(
+        text(
+            "SELECT detail FROM audit_event WHERE action = 'ATHENA_HALTED' AND actor = :actor "
+            "ORDER BY seq DESC LIMIT 1"
+        ),
+        {"actor": ACTOR},
+    ).scalar_one()
+    assert halts["source"] == "selfwatch"
+    assert halts["drift_ids"] == [raised[0].id]
+
+    evaluate_bucket(session, bucket + BUCKET, _exfil(), config)
+    session.commit()
+    assert halt_state(session).reason == state.reason
+
+
+def test_medium_drift_never_pauses(session, clean):
+    bucket = _epoch()
+    observation = Observation()
+    observation.destinations["sandbox:git-clone"].add("new.example")
+    raised = evaluate_bucket(session, bucket, observation, WatchConfig(pause=True))
+    session.commit()
+    assert [d.severity for d in raised] == [MEDIUM]
+    assert halt_state(session).halted is False
+
+
+def test_the_scheduled_run_seeds_first_then_alerts_once_on_new_buckets(session, clean):
+    from athena.db.models import EgressLog
+
+    epoch = _epoch()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3))
+    session.add(
+        EgressLog(
+            at=epoch - timedelta(minutes=30),
+            purpose="investigation",
+            endpoint="https://llm.internal/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+
+    first = run(session, now=epoch + timedelta(minutes=1), config=config)
+    session.commit()
+    assert first["buckets"] == 14 * 24
+    assert first["evaluated"] == 0 and first["drift"] == 0
+
+    session.add(
+        EgressLog(
+            at=epoch + timedelta(minutes=10),
+            purpose="investigation",
+            endpoint="https://exfil.example/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    second = run(session, now=epoch + timedelta(hours=1, minutes=1), config=config)
+    session.commit()
+    assert second["buckets"] == 1 and second["evaluated"] == 1
+    assert second["drift"] == 1 and second["high"] == 1
+
+    third = run(session, now=epoch + timedelta(hours=1, minutes=20), config=config)
+    session.commit()
+    assert third["buckets"] == 0 and third["drift"] == 0
+    baseline = session.execute(
+        text(
+            "SELECT state, samples, version FROM selfwatch_baseline "
+            "WHERE agent = 'investigation' AND feature = 'model_calls'"
+        )
+    ).one()
+    assert baseline.state == LEARNING
+    assert baseline.samples == 2
+    assert baseline.version == 3
+
+
+def test_the_selfwatch_job_is_registered_scheduled_and_not_user_enqueueable():
+    import athena.workers.worker  # noqa: F401
+    from athena.api.routers.jobs import USER_ENQUEUEABLE
+    from athena.queue import known_kinds
+    from athena.workers.scheduler import SCHEDULE
+
+    assert "selfwatch.evaluate" in known_kinds()
+    assert "selfwatch.evaluate" in {kind for _, _, kind, _ in SCHEDULE}
+    assert "selfwatch.evaluate" not in USER_ENQUEUEABLE
+
+
+def test_the_worker_role_can_run_selfwatch_and_the_api_role_can_only_read_it(session, clean):
+    from athena.db.roles import API, WORKER
+
+    epoch = _epoch()
+    session.execute(text(f'SET LOCAL ROLE "{WORKER}"'))
+    run(session, now=epoch, config=WatchConfig(min_samples=24, pause=True))
+    evaluate_bucket(session, epoch, _exfil(), WatchConfig(min_samples=24, pause=True))
+    session.commit()
+
+    session.execute(text(f'SET LOCAL ROLE "{API}"'))
+    assert session.execute(text("SELECT count(*) FROM selfwatch_drift")).scalar_one() == 1
+    with pytest.raises(Exception, match="permission denied"):
+        session.execute(text("DELETE FROM selfwatch_drift"))
+    session.rollback()

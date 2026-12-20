@@ -223,6 +223,9 @@ READ_ROUTES = [
     "/api/v1/export/openvex",
     "/api/v1/control",
     "/api/v1/remediation/workspaces",
+    "/api/v1/selfwatch/baselines",
+    "/api/v1/selfwatch/drift",
+    "/api/v1/selfwatch/destinations",
 ]
 
 DENIED_ONLY_ROUTES = ["/api/v1/events"]

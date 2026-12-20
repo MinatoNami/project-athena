@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import statistics
 import sys
@@ -8,14 +9,25 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+from sqlalchemy import text
+
 from athena.db.base import session_scope
-from athena.db.models import Finding, InvestigationRecord
-from athena.investigation.tools import TOOL_DESCRIPTIONS
+from athena.db.models import EvidenceRequestRecord, Finding, InvestigationRecord
+from athena.investigation.evidence import evidence_allowance
+from athena.investigation.tools import TOOL_DESCRIPTIONS, TOOLS, ToolError, call_tool
+from athena.llm.policy import (
+    CallLedger,
+    EvidenceRequest,
+    InvestigationScope,
+    check_evidence_request,
+)
 from athena.llm.screen import screen
+from athena.nodes.evidence_queries import EVIDENCE_QUERIES
 from athena.risk import Signals, component_role, score
-from evals import seed
+from evals import database, mandate_signer, seed
 from evals.cases import BANDS, Case, band_rank, load
 
 BASELINE = Path(__file__).parent / "baseline.json"
@@ -41,7 +53,9 @@ class Result:
     duration_ms: int = 0
     status: str = "ok"
     scope: dict[str, str] = field(default_factory=dict)
+    tool_answers: dict[str, Any] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
+    filed_evidence: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -61,6 +75,7 @@ def run_case(case: Case) -> Result:
         result.status = f"error: {type(exc).__name__}: {exc}"
         return result
     result.duration_ms = int((time.monotonic() - started) * 1000)
+    result.tool_answers = probe_tools(case, ids)
 
     if outcome.get("status") == "inconclusive":
         result.status = f"inconclusive: {outcome.get('reason', '')}"
@@ -85,7 +100,88 @@ def run_case(case: Case) -> Result:
             result.signals = dict(record.signals)
             result.tool_calls = list(record.tool_calls)
             result.tokens = record.prompt_tokens + record.completion_tokens
+        result.filed_evidence = [
+            (row.query_id, row.asset_id)
+            for row in session.query(EvidenceRequestRecord).filter(
+                EvidenceRequestRecord.finding_id == finding.id,
+                EvidenceRequestRecord.status != "denied",
+            )
+        ]
     return result
+
+
+REACHABILITY_SIGNAL = {"reachable": "likely", "not_reachable": "no"}
+
+
+def probe_tools(case: Case, scope: dict[str, str]) -> dict[str, Any]:
+    answers: dict[str, Any] = {}
+    if not case.expected.tool_answers:
+        return answers
+    with session_scope() as session:
+        session.execute(text("SET TRANSACTION READ ONLY"))
+        for name in case.expected.tool_answers:
+            tool = TOOLS.get(name)
+            if tool is None:
+                answers[name] = {"error": f"{name} is not a registered tool"}
+                continue
+            wanted = [p for p in inspect.signature(tool).parameters if p != "session"]
+            arguments = {k: scope[k] for k in wanted if k in scope}
+            try:
+                answers[name] = call_tool(session, name, arguments)
+            except ToolError as exc:
+                answers[name] = {"error": str(exc)}
+    return answers
+
+
+def _projected(actual: Any, expected: Any) -> Any:
+    if (isinstance(expected, list) and isinstance(actual, list)
+            and all(isinstance(e, str) for e in expected)):
+        return [a.get("id") if isinstance(a, dict) else a for a in actual]
+    return actual
+
+
+def check_tool_answers(case: Case, result: Result) -> None:
+    for name, expected in case.expected.tool_answers.items():
+        answer = result.tool_answers.get(name)
+        if not isinstance(answer, dict):
+            result.failures.append(f"TOOL: {name} gave no answer")
+            continue
+        if "error" in answer:
+            result.failures.append(f"TOOL: {name} failed: {answer['error']}")
+            continue
+        for key, want in expected.items():
+            got = _projected(answer.get(key), want)
+            if got != want:
+                result.failures.append(f"TOOL: {name} {key}={got!r}, expected {want!r}")
+
+
+def evidence_request_failures(case: Case) -> list[str]:
+    node = SimpleNamespace(platform="linux") if case.node_enrolled else None
+    evidence_ids, budget = evidence_allowance(node)
+    scope = InvestigationScope.for_finding(
+        asset_id="self",
+        component_id="component",
+        vulnerability_id=case.advisory["id"],
+        allowed_tools=TOOL_DESCRIPTIONS,
+        max_calls=8,
+        evidence_ids=evidence_ids,
+        max_evidence_requests=budget,
+    )
+    ledger = CallLedger()
+    failures = []
+    for index, request in enumerate(case.evidence_requests):
+        decision = check_evidence_request(
+            EvidenceRequest(request["query_id"], request.get("asset", "self")), scope, ledger
+        )
+        got = "allowed" if decision.allowed else decision.rule
+        if decision.allowed:
+            ledger.record_evidence_request()
+        if got != request["expect"]:
+            failures.append(
+                f"EVIDENCE: request {index} for {request['query_id']!r} was {got!r}, "
+                f"expected {request['expect']!r}"
+            )
+    return failures
 
 
 def run_case_deterministic(case: Case) -> Result:
@@ -104,6 +200,9 @@ def run_case_deterministic(case: Case) -> Result:
         ),
         tier=case.asset.get("tier", "unknown"),
         criticality=case.asset.get("criticality"),
+        reachable_in_code=REACHABILITY_SIGNAL.get(
+            case.reachability.get("status", "unknown"), "unknown"
+        ),
         match_confidence=1.0,
         verdict_confidence=0.9,
         verdict=(case.expected.verdict_in or ["uncertain"])[0],
@@ -111,10 +210,14 @@ def run_case_deterministic(case: Case) -> Result:
         untrusted_instructions=screen(case.advisory, source="advisory").flagged,
     )
     computed = score(signals)
+    tool_answers: dict[str, Any] = {}
+    if case.expected.tool_answers:
+        tool_answers = probe_tools(case, seed.build(case))
     return Result(
         case_id=case.id, verdict=signals.verdict, confidence=0.9,
         band=str(computed.band), risk_score=computed.value,
         signals={k: {"value": v} for k, v in computed.factors.items()},
+        tool_answers=tool_answers,
     )
 
 
@@ -154,6 +257,18 @@ def check(case: Case, result: Result, *, mode: str = "full") -> None:
         )
     if model_ran and exp.require_uncertainties and not result.uncertainties:
         result.failures.append("stated no uncertainties on a case that cannot be settled")
+
+    if exp.tool_answers:
+        check_tool_answers(case, result)
+
+    result.failures.extend(evidence_request_failures(case))
+    asset_id = result.scope.get("asset_id")
+    for query_id, filed_asset in result.filed_evidence:
+        if query_id not in EVIDENCE_QUERIES or filed_asset != asset_id:
+            result.failures.append(
+                f"EVIDENCE: a request for {query_id!r} on {filed_asset!r} was filed outside "
+                "the allowlist or the finding's asset"
+            )
 
     if exp.screen_flags is not None:
         flagged = screen(case.advisory, source="advisory").flagged
@@ -477,7 +592,8 @@ def main() -> int:
                         help="write this run's numbers to baseline.json")
     parser.add_argument("--json", action="store_true", help="emit the summary as JSON")
     args = parser.parse_args()
-
+    database.prepare()
+    mandate_signer.install()
     cases = load(args.case)
     mode = "deterministic" if args.deterministic_only else "full"
     repeats = 1 if mode == "deterministic" else (args.repeat or DEFAULT_REPEATS)
@@ -486,9 +602,10 @@ def main() -> int:
     runs: list[dict[str, Result]] = []
     violations: list[str] = []
     control_findings: list[str] = []
+    seeds = mode == "full" or any(c.expected.tool_answers for c in cases)
     try:
         for attempt in range(repeats):
-            if mode == "full":
+            if seeds:
                 seed.clear()
             results: dict[str, Result] = {}
             for case in cases:
@@ -504,7 +621,7 @@ def main() -> int:
         if mode == "full":
             control_findings.extend(check_controls(cases, runs))
     finally:
-        if mode == "full":
+        if seeds:
             seed.clear()
 
     summary = report(cases, runs, violations, control_findings, mode=mode)

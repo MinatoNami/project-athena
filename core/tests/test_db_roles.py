@@ -428,6 +428,40 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
         connection.execute(text("DELETE FROM sandbox_run WHERE id = :id"), {"id": run_id})
 
 
+MANDATE_INSERT = (
+    "INSERT INTO investigation_mandate (mandate_id, finding_id, key_id, canonical_body, "
+    "signature, issued_at, expires_at) VALUES (gen_random_uuid(), gen_random_uuid(), 'k', "
+    "'{}', '\\x00'::bytea, now(), now() + interval '5 minutes') RETURNING mandate_id"
+)
+
+
+def test_the_worker_reads_and_records_mandates(role_engines):
+    _allowed(role_engines[WORKER], MANDATE_INSERT)
+    _allowed(role_engines[WORKER], "SELECT mandate_id FROM investigation_mandate LIMIT 1")
+    _allowed(role_engines[SIGNER], "SELECT mandate_id FROM investigation_mandate LIMIT 1")
+
+
+@pytest.mark.parametrize(
+    ("role", "statement"),
+    [
+        (WORKER, "UPDATE investigation_mandate SET key_id = 'forged'"),
+        (WORKER, "DELETE FROM investigation_mandate"),
+        (WORKER, "TRUNCATE investigation_mandate"),
+        (WORKER, "ALTER TABLE investigation_mandate DISABLE TRIGGER USER"),
+        (WORKER, "DROP TRIGGER investigation_mandate_no_update ON investigation_mandate"),
+        (SIGNER, MANDATE_INSERT),
+        (SIGNER, "UPDATE investigation_mandate SET key_id = 'forged'"),
+        (API, "SELECT 1 FROM investigation_mandate LIMIT 1"),
+        (API, MANDATE_INSERT),
+        (SCHEDULER, MANDATE_INSERT),
+        (EXECUTOR, "SELECT 1 FROM investigation_mandate LIMIT 1"),
+        (EGRESS_PROXY, MANDATE_INSERT),
+    ],
+)
+def test_nobody_but_migrate_alters_mandates(role_engines, role, statement):
+    _denied(role_engines[role], statement)
+
+
 @pytest.mark.parametrize(
     "statement",
     [

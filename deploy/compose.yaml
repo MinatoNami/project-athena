@@ -134,10 +134,12 @@ services:
       ATHENA_SANDBOX_RUNNER_URL: http://sandbox-runner:8700
       ATHENA_SANDBOX_RUNNER_SECRET_FILE: /run/secrets/sandbox_runner_secret
       ATHENA_CODE_SCANS_ENABLED: ${ATHENA_CODE_SCANS_ENABLED:-true}
+      ATHENA_REACHABILITY_SCANS_ENABLED: ${ATHENA_REACHABILITY_SCANS_ENABLED:-false}
       ATHENA_GITLEAKS_IMAGE: ${ATHENA_GITLEAKS_IMAGE:-}
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
       ATHENA_SYFT_IMAGE: ${ATHENA_SYFT_IMAGE:-}
       ATHENA_GIT_IMAGE: ${ATHENA_GIT_IMAGE:-}
+      ATHENA_OSV_SCANNER_IMAGE: ${ATHENA_OSV_SCANNER_IMAGE:-}
       ATHENA_SIGNER_CALLER: worker
       ATHENA_SIGNER_SECRET_FILE: /run/secrets/signer_worker_secret
     secrets: [worker_db_password, master_key, node_signing_key, sandbox_runner_secret, mandate_public_key, signer_worker_secret]
@@ -168,6 +170,7 @@ services:
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
       ATHENA_SYFT_IMAGE: ${ATHENA_SYFT_IMAGE:-}
       ATHENA_GIT_IMAGE: ${ATHENA_GIT_IMAGE:-}
+      ATHENA_OSV_SCANNER_IMAGE: ${ATHENA_OSV_SCANNER_IMAGE:-}
     secrets: [sandbox_runner_db_password, sandbox_runner_secret]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"

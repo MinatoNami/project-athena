@@ -16,7 +16,9 @@ APPROVAL_KIND = "change.pending_approval"
 KIND_HEADLINES: dict[str, str] = {
     "finding.assessed": "A finding was assessed and needs attention",
     "finding.compromise_assessment": "A possible compromise needs assessing",
+    "finding.compromise_evidence": "Evidence of compromise was found",
     "suppression.invalidated": "A finding you set aside is back",
+    "selfwatch.drift": "Athena's own agents behaved unusually",
     TEST_KIND: "Test message: this channel is connected to Athena",
     TICKET_KIND: "Athena asks for a ticket for a finding",
     DIGEST_KIND: "Athena held routine notifications for a digest",
