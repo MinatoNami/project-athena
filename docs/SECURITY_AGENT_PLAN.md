@@ -134,12 +134,13 @@ Extension patterns used below:
 - **Build:**
   - A separate signer service holds `grant_private_key` and later the mandate key (3.5). Neither key is ever mounted into api or worker.
   - The signer never treats rows the API can write as proof of approval. `step_up_at` and the approval rows are API-writable (`core/athena/api/routers/auth.py:146`), so a compromised API could forge them.
-  - Each approval carries an approver-signed proof: a WebAuthn assertion whose challenge is the hash of the action, target, parameters, finding and advisory revision, and dry-run digest. The signer verifies it against the approver's credential public key. That key is enrolled through a signer-owned table the api role can only read, with enrolment itself needing an existing admin proof.
+  - Each approval carries an approver-signed proof: a WebAuthn assertion over a signer-issued challenge. The signer creates the challenge per approval attempt, binds it to the immutable change record id and the hash of the action, target, parameters, finding and advisory revision, and dry-run digest, and gives it a short expiry and single use. The signer verifies the assertion against the approver's credential public key. It marks the challenge consumed in the same transaction that issues the grant, so a replayed, repeated or concurrent assertion yields at most one grant, and an expired challenge yields none. The same action recurring later gets a new challenge and needs a fresh assertion.
+  - Credential keys live in a signer-owned table the api role can only read. Enrolment needs an existing admin proof, except for the first admin: when the table is empty, a host-local `athena-signer enroll-first-admin` command, run on the signer host over its local socket and unreachable by the api role, enrols one credential for a named application admin (such as the one `athena bootstrap` or break-glass restores). It refuses once any credential exists and writes an audit entry.
   - The signer also checks the approver's role from that signer-owned record, separation of duties, the finding and advisory revision, and the dry-run hash. Role and step-up state in the application tables are advisory only.
   - Grant fields: action, target (asset or node id), parameters, approver, change record id, a hash of the approved dry-run output, `issued_at`, expiry, nonce and `key_id`.
   - The signer signs the canonical JSON that `GrantVerifier` checks.
 - **Touch:** a new service in `deploy/compose.yaml`; the grants table in migration 0022.
-- **Tests:** a sign and verify round trip; refusal of expired, replayed, wrong-target, wrong-key and dry-run-mismatched grants; the signer refuses an approval row inserted directly into the database without a valid approver-signed proof; a signer acceptance test connects as the api role, writes approval, session and `step_up_at` state however it likes, and confirms no grant is issued; proofs bound to a different action, target, parameters or dry-run digest are refused.
+- **Tests:** a sign and verify round trip; refusal of expired, replayed, wrong-target, wrong-key and dry-run-mismatched grants; the signer refuses an approval row inserted directly into the database without a valid approver-signed proof; a signer acceptance test connects as the api role, writes approval, session and `step_up_at` state however it likes, and confirms no grant is issued; proofs bound to a different action, target, parameters or dry-run digest are refused; submitting one assertion repeatedly or concurrently yields at most one grant; an expired challenge yields none; a recurring identical action needs a new challenge; enrolment succeeds from an empty credential table through the host-local command, is rejected through the api role, and needs an existing admin proof once a credential exists.
 
 **0.5 Executor skeleton.**
 
@@ -204,7 +205,7 @@ Extension patterns used below:
     - maintenance windows and change freezes;
     - limits on concurrent actions;
     - grant revocation, checked by the executor and served to nodes;
-    - on startup, the executor reconciles change records left `attempting` after a crash by running `verify` and recording what it finds.
+    - on startup, the executor runs the single recovery path in 1.4 over every grant and change record left `applying`; there is no separate `attempting` state.
 - **Touch:** migration `0024_approvals_change_records`; an approvals page in `web/pages/`.
 - **Tests:**
   - Separation of duties is enforced.
@@ -238,9 +239,9 @@ Extension patterns used below:
 
 **1.4 Rollback and recovery.** Every reversible action has a rollback. It runs automatically when verify fails, including on a health regression within the action's window, or when a human triggers it from the UI. Both paths are audited.
 
-- **Failed or interrupted apply:** the executor records an `applying` state with the grant id before the first side effect. If `apply` errors, it runs `rollback` (compensate) at once. If the executor crashes, on restart it finds every grant left in `applying`, runs `verify` and then `rollback` as the action defines, and audits the outcome.
+- **Failed or interrupted apply:** the executor sets the grant and its change record to `applying` together, in one transaction, before the first side effect. Startup recovery reads both and treats them as one unit. If `apply` errors, it runs `rollback` (compensate) at once. If the executor crashes, on restart it finds every grant left in `applying`, runs `verify` and then `rollback` as the action defines, and audits the outcome. Recovery ends with the grant `consumed` and the change record `rolled_back`, `verified` or `needs_human`; a grant and change record never disagree after it.
 - **Irreversible actions** (credential revocation, rotation, live secret validation) declare `reversible = false` in the registry. Their failed or interrupted applies are not compensated: they move to `needs_human`, alert, and keep the change record open until an operator reconciles it.
-- **Tests:** interrupt a reversible action after its first side effect, restart the executor, and confirm the target is restored and audited; an interrupted irreversible action ends in `needs_human` with no automatic rollback.
+- **Tests:** interrupt a reversible action after its first side effect, restart the executor, and confirm the target is restored, audited, and that the grant and change record end in matching states; an interrupted irreversible action ends in `needs_human` with no automatic rollback.
 
 **1.5 Outbound notifications and ticketing.** Add Slack, Telegram, email and webhook channels to `core/athena/notify/service.py`, which is in-app only today, so approvers are reached. Add ticket creation through a connector. Messages carry ids and links only, never secrets or untrusted text.
 
