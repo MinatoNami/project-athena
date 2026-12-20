@@ -11,7 +11,7 @@ import {
   sourceFreshness,
   tacticRows,
 } from '../../utils/telemetryCoverage.ts'
-import { actionCount, chainVerdict, closeoutPath, days, screenLabel, techniqueLabel } from '../../utils/closeout.ts'
+import { actionCount, chainVerdict, closeoutPath, days, executorLines, screenLabel, techniqueLabel } from '../../utils/closeout.ts'
 
 const NOW = Date.parse('2026-12-21T12:00:00Z')
 
@@ -183,4 +183,21 @@ test('a telemetry event that was not fully screened never reads as screened', ()
   assert.equal(screenLabel({ flagged: false, complete: false, rules: [] }), 'screening incomplete')
   assert.equal(screenLabel({ flagged: true, complete: true, rules: ['injection.override'] }), 'flagged: injection.override')
   assert.equal(screenLabel({ flagged: false, complete: true, rules: [] }), 'screened')
+})
+
+test('executor actions summarise changes, verification, rollbacks and playbooks', () => {
+  const lines = executorLines({
+    source: 'executor',
+    available: true,
+    count: 3,
+    note: '',
+    items: [
+      { type: 'change_record', id: 'c1', action: 'apt.upgrade', target: 'asset:a', state: 'verified', verification_runs: [{ state: 'resolved' }], rollback: { rolled_back: false } },
+      { type: 'change_record', id: 'c2', action: 'noop', target: 'asset:a', state: 'rolled_back', verification_runs: [], rollback: { rolled_back: true } },
+      { type: 'playbook_run', id: 'p1', name: 'Contain', version: 2, state: 'completed', steps: [{ outcome: 'success' }, { outcome: 'failure' }] },
+    ],
+  })
+  assert.deepEqual(lines.map((l) => l.verification), ['verification resolved', 'not verified', '1 of 2 steps succeeded'])
+  assert.equal(lines[1].text, 'noop on asset:a: rolled_back, rolled back')
+  assert.deepEqual(executorLines({ source: 'audit', available: true, count: 1, note: '', items: [{ id: 'x' }] }), [])
 })
