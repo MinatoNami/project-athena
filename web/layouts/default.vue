@@ -25,6 +25,7 @@ const items = computed(() => [
   { to: '/code', label: 'Secrets & config', glyph: 'code' },
   { to: '/intel', label: 'Intelligence', glyph: 'intel' },
   { to: '/metrics', label: 'Metrics', glyph: 'metrics' },
+  { to: '/reports', label: 'Reports', glyph: 'activity' },
   { to: '/activity', label: 'Activity', glyph: 'activity' },
   ...(showsAdminNav(me.value)
     ? [
