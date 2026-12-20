@@ -83,29 +83,20 @@ def _qualifier_rank(value: str) -> tuple[int, str]:
     return len(KNOWN_QUALIFIERS), value
 
 
-def _kind_rank(token: _Token) -> int:
+def _sort_key(token: _Token) -> tuple[int, int, str, int]:
+    if token.null:
+        return 0, KNOWN_QUALIFIERS.index(""), "", 0
     if not token.numeric:
-        return 0
-    if token.value == 0:
-        return 1
-    return 3 if token.separator == DOT else 2
+        index, text = _qualifier_rank(str(token.value))
+        return 0, index, text, 0
+    return (2 if token.separator == DOT else 1), 0, "", int(token.value)
 
 
 def _sign(a: object, b: object) -> int:
     return (a > b) - (a < b)
 
 
-def _compare_tokens(a: _Token, b: _Token) -> int:
-    if not a.numeric and not b.numeric:
-        return _sign(_qualifier_rank(a.value), _qualifier_rank(b.value))
-    rank_a, rank_b = _kind_rank(a), _kind_rank(b)
-    if a.numeric and b.numeric and rank_a == rank_b:
-        return _sign(a.value, b.value)
-    return _sign(rank_a, rank_b)
-
-
-def _padding_for(token: _Token) -> _Token:
-    return _Token(token.separator, 0 if token.numeric else "")
+NULL_TOKEN = _Token(DOT, 0)
 
 
 def canonical_tokens(version: str) -> list[_Token]:
@@ -115,9 +106,9 @@ def canonical_tokens(version: str) -> list[_Token]:
 def compare(a: str, b: str) -> int:
     left, right = canonical_tokens(a), canonical_tokens(b)
     for index in range(max(len(left), len(right))):
-        x = left[index] if index < len(left) else _padding_for(right[index])
-        y = right[index] if index < len(right) else _padding_for(left[index])
-        result = _compare_tokens(x, y)
+        x = left[index] if index < len(left) else NULL_TOKEN
+        y = right[index] if index < len(right) else NULL_TOKEN
+        result = _sign(_sort_key(x), _sort_key(y))
         if result:
             return result
     return 0
