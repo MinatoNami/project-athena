@@ -73,15 +73,15 @@ class Heads:
         return not self.malformed and not self.truncated
 
 
-def _fingerprint(*parts: str) -> str:
+def fingerprint(*parts: str) -> str:
     return hashlib.sha256(":".join((KIND, *parts)).encode("utf-8", "replace")).hexdigest()
 
 
-def _printable(text: str) -> str:
+def printable(text: str) -> str:
     return text.encode("unicode_escape").decode("ascii")[:NAME_LIMIT]
 
 
-def _provenance(indicator: str, **extra: Any) -> dict[str, Any]:
+def provenance(indicator: str, **extra: Any) -> dict[str, Any]:
     return {"campaign": CAMPAIGN, "indicator": indicator, "sources": list(SOURCES), **extra}
 
 
@@ -137,8 +137,8 @@ def workflow_changes(
                 severity="medium",
                 path=path,
                 line=None,
-                fingerprint=_fingerprint(RULE_WORKFLOW_CHANGED, path, before or "", after or ""),
-                detail=_provenance(
+                fingerprint=fingerprint(RULE_WORKFLOW_CHANGED, path, before or "", after or ""),
+                detail=provenance(
                     "changed workflow file",
                     change=change,
                     previous_sha256=before,
@@ -165,8 +165,8 @@ def workflow_names(current: dict[str, str], *, commit: str) -> list[CodeObservat
                 severity="high",
                 path=path,
                 line=None,
-                fingerprint=_fingerprint(RULE_WORKFLOW_NAME, path),
-                detail=_provenance(
+                fingerprint=fingerprint(RULE_WORKFLOW_NAME, path),
+                detail=provenance(
                     "workflow named build-audit-<6 characters>.yml",
                     sha256=digest,
                     commit=commit,
@@ -189,8 +189,8 @@ def probe_file(root: pathlib.Path, *, commit: str) -> list[CodeObservation]:
             severity="medium",
             path=PROBE_FILE,
             line=None,
-            fingerprint=_fingerprint(RULE_PROBE_FILE, PROBE_FILE),
-            detail=_provenance(
+            fingerprint=fingerprint(RULE_PROBE_FILE, PROBE_FILE),
+            detail=provenance(
                 "file added by the probe pull request 'docs: dependency audit notes'",
                 commit=commit,
                 observed_via="default-branch checkout",
@@ -229,7 +229,7 @@ def branches(heads: Heads) -> list[CodeObservation]:
         rule = branch_rule(name)
         if rule is None:
             continue
-        shown = _printable(name)
+        shown = printable(name)
         out.append(
             CodeObservation(
                 kind=KIND,
@@ -238,8 +238,8 @@ def branches(heads: Heads) -> list[CodeObservation]:
                 severity=rule.severity,
                 path=f"{_HEAD_PREFIX}{shown}",
                 line=None,
-                fingerprint=_fingerprint(RULE_BRANCH, name),
-                detail=_provenance(
+                fingerprint=fingerprint(RULE_BRANCH, name),
+                detail=provenance(
                     f"branch named {rule.shape}",
                     branch=shown,
                     branch_commit=sha,
