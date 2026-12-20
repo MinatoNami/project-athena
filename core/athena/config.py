@@ -104,6 +104,17 @@ class Settings(BaseSettings):
             raise ValueError("at most 256 integrity paths may be configured")
         return [validate_system_path(path) for path in value]
 
+    athena_networks: list[str] = Field(default_factory=list)
+
+    @field_validator("athena_networks")
+    @classmethod
+    def _athena_networks_are_networks(cls, value: list[str]) -> list[str]:
+        import ipaddress
+
+        if len(value) > 64:
+            raise ValueError("at most 64 Athena networks may be configured")
+        return [str(ipaddress.ip_network(item, strict=False)) for item in value]
+
     code_scans_enabled: bool = True
     reachability_scans_enabled: bool = False
     gitleaks_image: str = (

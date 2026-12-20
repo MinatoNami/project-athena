@@ -28,6 +28,7 @@ class RunResult:
     plan_digest: str | None = None
     reason: str | None = None
     credentials: tuple[str, ...] = ()
+    observation: Any = None
 
 
 @dataclass(frozen=True)
@@ -61,9 +62,13 @@ class Runner:
         digest: str | None = None
         context: ApplyContext | None = None
 
-        def result(status: RunStatus, reason: str | None = None) -> RunResult:
+        def result(
+            status: RunStatus, reason: str | None = None, observation: Any = None
+        ) -> RunResult:
             opened = tuple(context.opened) if context is not None else ()
-            return RunResult(status, grant.action, tuple(steps), digest, reason, opened)
+            return RunResult(
+                status, grant.action, tuple(steps), digest, reason, opened, observation
+            )
 
         try:
             action = self._registry.get(grant.action)
@@ -96,7 +101,9 @@ class Runner:
 
             steps.append("verify")
             if _verified(action, applying, plan, applied):
-                return result(RunStatus.VERIFIED)
+                return result(
+                    RunStatus.VERIFIED, None, _observed(action, applying, plan, applied)
+                )
             if not action.reversible:
                 return result(RunStatus.NEEDS_HUMAN, "verify failed")
             return self._compensate(
@@ -154,6 +161,15 @@ class Runner:
         except Exception as exc:
             return result(RunStatus.ROLLBACK_FAILED, f"rollback failed: {type(exc).__name__}")
         return result(RunStatus.ROLLED_BACK, reason)
+
+
+def _observed(action: Action, request: ActionRequest, plan: Any, applied: Any) -> Any:
+    try:
+        observed = action.observation(request, plan, applied)
+        sha256_hex(observed)
+    except Exception:
+        return None
+    return observed
 
 
 def _verified(action: Action, request: ActionRequest, plan: Any, applied: Any) -> bool:

@@ -251,20 +251,23 @@ class Executor:
         if moved != 1:
             raise FinalizationLost(f"change_record {record_id} is not applying under {grant_id}")
         self._move_grant(connection, grant_id, "applying", "consumed", result.status.value)
+        detail = {
+            "grant_id": str(grant_id),
+            "action": result.action,
+            "result": result.status.value,
+            "record_state": record_state,
+            "steps": list(result.steps),
+            "credentials": list(result.credentials),
+            "reason": result.reason,
+        }
+        if result.observation is not None:
+            detail["observation"] = result.observation
         audit.record(
             connection,
             actor=ACTOR,
             action=audit_action,
             subject=f"change_record:{record_id}",
-            detail={
-                "grant_id": str(grant_id),
-                "action": result.action,
-                "result": result.status.value,
-                "record_state": record_state,
-                "steps": list(result.steps),
-                "credentials": list(result.credentials),
-                "reason": result.reason,
-            },
+            detail=detail,
         )
         self._hook("finalize_before_commit", grant_id)
 
