@@ -498,6 +498,38 @@ def test_triage_halted_after_claim_writes_no_verdict_and_keeps_the_job(
     assert session.get(Finding, finding.id).triage_disposition is None
 
 
+@pytest.mark.parametrize("control", ["halt", "pause"])
+def test_a_control_committed_while_triage_computes_blocks_the_verdict(
+    session, sweep_ready, monkeypatch, control
+):
+    from types import SimpleNamespace
+
+    import athena.investigation.triage as triage_module
+    from athena.control import Halted
+    from athena.db.base import session_scope
+    from athena.db.models import Finding
+
+    finding = sweep_ready
+
+    def in_flight(_facts):
+        with session_scope() as other:
+            if control == "halt":
+                set_halt(other, halted=True, reason="drill", actor="test")
+            else:
+                pause_investigation(other, finding.id, actor="test")
+        return SimpleNamespace(
+            disposition="investigate", reason="stub", confidence=0.9, forced=False, tokens=0
+        )
+
+    monkeypatch.setattr(triage_module, "triage", in_flight)
+    with pytest.raises(Halted):
+        _run_triage(finding.id)
+
+    session.expire_all()
+    assert session.get(Finding, finding.id).triage_disposition is None
+    assert _open_jobs(session, finding.id) == []
+
+
 @pytest.fixture
 def triaged_to_investigate(session, finding, monkeypatch):
     from types import SimpleNamespace

@@ -517,6 +517,9 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
         if finding is None:
             return {"status": "gone"}
 
+        if is_investigation_blocked(session, finding.id):
+            raise Halted("investigation was halted or paused during triage; verdict not recorded")
+
         finding.triage_disposition = outcome.disposition
         finding.triage_reason = outcome.reason
         finding.triage_confidence = outcome.confidence
@@ -535,11 +538,7 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
             source="triage",
         )
 
-        from athena.control import is_investigation_blocked
-
-        if outcome.disposition == "investigate" and not is_investigation_blocked(
-            session, finding.id
-        ):
+        if outcome.disposition == "investigate":
             from athena.queue import enqueue
 
             enqueue(
