@@ -338,17 +338,29 @@ def test_an_admin_enrols_an_approver_with_an_admin_proof(engine, api, users, aut
     )
 
 
-def _mandate_body(finding_id, asset_id, component_id, **changes):
+def _mandate_body(engine, key_id, finding_id, asset_id, component_id, **changes):
     from datetime import UTC, datetime
 
+    with engine.connect() as connection:
+        vulnerability_id = connection.execute(
+            text("SELECT vulnerability_id FROM finding WHERE id = :id"), {"id": finding_id}
+        ).scalar_one()
+    now = datetime.now(UTC)
     body = {
         "mandate_id": str(uuid.uuid4()),
         "finding_id": str(finding_id),
-        "asset_scope": {"asset_ids": [str(asset_id)], "component_ids": [str(component_id)]},
-        "allowed_tools": ["get_asset", "get_advisory"],
+        "asset_ids": [str(asset_id)],
+        "component_ids": [str(component_id)],
+        "vulnerability_ids": [vulnerability_id],
+        "allowed_tools": ["get_advisory", "get_asset"],
         "evidence_ids": [],
-        "budget": {"max_calls": 4, "max_calls_per_tool": 2},
-        "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+        "max_calls": 4,
+        "max_calls_per_tool": 2,
+        "max_evidence_requests": 0,
+        "issued_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=10)).isoformat(),
+        "parent_mandate_id": None,
+        "key_id": key_id,
     }
     body.update(changes)
     return json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), body
@@ -367,7 +379,10 @@ def test_the_mandate_signer_signs_through_the_signer_and_verifies(
 def _sign_mandates(engine, signer_http, mandate_key, grant_key, finding_id, asset_id, component_id):
     from athena.signing.client import MandateSigner, SignerClient, SignerError
 
-    body, parsed = _mandate_body(finding_id, asset_id, component_id)
+    def fresh():
+        return _mandate_body(engine, mandate_key.key_id, finding_id, asset_id, component_id)[0]
+
+    body, parsed = _mandate_body(engine, mandate_key.key_id, finding_id, asset_id, component_id)
     worker = SignerClient(signer_http, caller="worker", secret=WORKER_SECRET)
     signer = MandateSigner(worker, public_key=mandate_key.public_key)
     signature, key_id = signer.sign(body)
@@ -393,20 +408,20 @@ def _sign_mandates(engine, signer_http, mandate_key, grant_key, finding_id, asse
         worker, public_key=Ed25519PrivateKey.generate().public_key().public_bytes_raw()
     )
     with pytest.raises(SignerError, match="does not trust"):
-        untrusting.sign(_mandate_body(finding_id, asset_id, component_id)[0])
+        untrusting.sign(fresh())
 
     api_caller = MandateSigner(
         SignerClient(signer_http, caller="api", secret=API_SECRET),
         public_key=mandate_key.public_key,
     )
     with pytest.raises(SignerError) as forbidden:
-        api_caller.sign(_mandate_body(finding_id, asset_id, component_id)[0])
+        api_caller.sign(fresh())
     assert forbidden.value.status == 403
 
     with engine.begin() as connection:
         connection.execute(text("UPDATE control_state SET halted = true, reason = 'drill'"))
     with pytest.raises(SignerError) as halted:
-        signer.sign(_mandate_body(finding_id, asset_id, component_id)[0])
+        signer.sign(fresh())
     assert halted.value.status == 423
     with engine.connect() as connection:
         refused = connection.execute(
