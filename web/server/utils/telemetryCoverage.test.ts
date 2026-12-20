@@ -11,7 +11,7 @@ import {
   sourceFreshness,
   tacticRows,
 } from '../../utils/telemetryCoverage.ts'
-import { actionCount, chainVerdict, closeoutPath, days, techniqueLabel } from '../../utils/closeout.ts'
+import { actionCount, chainVerdict, closeoutPath, days, screenLabel, techniqueLabel } from '../../utils/closeout.ts'
 
 const NOW = Date.parse('2026-12-21T12:00:00Z')
 
@@ -177,4 +177,10 @@ test('an unavailable action source says so instead of reporting zero', () => {
 test('the close-out path encodes the finding id', () => {
   assert.equal(closeoutPath('a/b'), 'findings/a%2Fb/closeout')
   assert.equal(closeoutPath('x', 'markdown'), 'findings/x/closeout?format=markdown')
+})
+
+test('a telemetry event that was not fully screened never reads as screened', () => {
+  assert.equal(screenLabel({ flagged: false, complete: false, rules: [] }), 'screening incomplete')
+  assert.equal(screenLabel({ flagged: true, complete: true, rules: ['injection.override'] }), 'flagged: injection.override')
+  assert.equal(screenLabel({ flagged: false, complete: true, rules: [] }), 'screened')
 })

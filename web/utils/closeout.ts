@@ -74,6 +74,7 @@ export interface CloseoutReport {
   evidence: {
     items: { id: string; finding_id: string; kind: string; claim: string; source_ref: string | null; observed_at: string }[]
     investigations: { id: string; verdict: string; verdict_confidence: number; model: string; rationale: string | null; created_at: string }[]
+    telemetry?: CloseoutTelemetry
   }
   attack: {
     catalogue: { available: boolean; source: string | null; note: string }
@@ -109,4 +110,30 @@ export function days(value: number | null): string {
 export function closeoutPath(findingId: string, format: 'json' | 'markdown' = 'json'): string {
   const id = encodeURIComponent(findingId)
   return format === 'markdown' ? `findings/${id}/closeout?format=markdown` : `findings/${id}/closeout`
+}
+
+export interface CloseoutTelemetryEvent {
+  id: number
+  time: string
+  source_id: string
+  hostname: string | null
+  class_uid: number
+  product: string
+  screen: { flagged: boolean; complete: boolean; rules: string[] }
+  referenced_by: string[]
+}
+
+export interface CloseoutTelemetry {
+  referenced: number
+  events: CloseoutTelemetryEvent[]
+  missing: { id: number; time: string; referenced_by: string[] }[]
+  invalid_refs: number
+  truncated: boolean
+  note: string
+}
+
+export function screenLabel(screen: CloseoutTelemetryEvent['screen']): string {
+  if (!screen.complete) return 'screening incomplete'
+  if (screen.flagged) return `flagged: ${screen.rules.join(', ') || 'unnamed rule'}`
+  return 'screened'
 }
