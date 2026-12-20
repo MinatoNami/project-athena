@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from alembic import op
 
+from athena.db.roles import WORKER, grant_privileges, revoke_privileges
+
 revision = "0029"
 down_revision = "0027"
 branch_labels = None
 depends_on = None
+
+HOST_TABLES = ("host_process", "host_service", "host_file", "host_binary", "host_auth_event")
+GRANTS = {WORKER: {table: ("SELECT", "INSERT", "UPDATE", "DELETE") for table in HOST_TABLES}}
 
 
 def upgrade() -> None:
@@ -92,9 +97,11 @@ def upgrade() -> None:
         """
     )
     op.execute("CREATE INDEX host_auth_event_asset_time ON host_auth_event (asset_id, occurred_at)")
+    grant_privileges(op.get_bind(), GRANTS)
 
 
 def downgrade() -> None:
+    revoke_privileges(op.get_bind(), GRANTS)
     op.execute("DROP TABLE IF EXISTS host_auth_event")
     op.execute("DROP TABLE IF EXISTS host_binary")
     op.execute("DROP TABLE IF EXISTS host_file")
