@@ -42,7 +42,7 @@ services:
     secrets: [db_password]
     volumes:
       - athena-db:/var/lib/postgresql/data
-    networks: [private]
+    networks: [private, executoregress]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U athena -d athena"]
       interval: 5s
@@ -69,6 +69,7 @@ services:
       - executor_db_password
       - egress_proxy_db_password
       - sandbox_runner_db_password
+      - executor_egress_db_password
 
   api:
     <<: *core
@@ -77,7 +78,8 @@ services:
       <<: *core-env
       ATHENA_DB_USER: athena_api
       ATHENA_DB_PASSWORD_FILE: /run/secrets/api_db_password
-    secrets: [api_db_password, master_key, node_signing_key, mandate_public_key]
+      ATHENA_EXECUTOR_PUBLIC_KEY_FILE: /run/secrets/executor_public_key
+    secrets: [api_db_password, master_key, node_signing_key, mandate_public_key, executor_public_key]
     networks: [private, nodechannel]
     ports:
       - "${ATHENA_API_BIND:-127.0.0.1}:${ATHENA_API_PORT:-8000}:8000"
@@ -232,10 +234,35 @@ services:
       ATHENA_DB_USER: athena_executor
       ATHENA_DB_PASSWORD_FILE: /run/secrets/executor_db_password
       ATHENA_GRANT_PUBLIC_KEY_FILE: /run/secrets/grant_public_key
-    secrets: [executor_db_password, grant_public_key]
+      ATHENA_EXECUTOR_PRIVATE_KEY_FILE: /run/secrets/executor_private_key
+      ATHENA_EGRESS_PROXY: executor-egress:3129
+    secrets: [executor_db_password, grant_public_key, executor_private_key]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"
-    networks: [private]
+    networks: [private, executoregress]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      executor-egress:
+        condition: service_started
+
+  executor-egress:
+    <<: *core
+    command: ["executor-egress"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena_executor_egress
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/executor_egress_db_password
+      ATHENA_EXECUTOR_EGRESS_BIND_PORT: 3129
+    secrets: [executor_egress_db_password]
+    networks: [executoregress, egress]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import socket; socket.create_connection(('127.0.0.1', 3129), timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -306,6 +333,8 @@ networks:
     internal: true
   runner:
     internal: true
+  executoregress:
+    internal: true
   egress: {}
   public: {}
 
@@ -318,11 +347,14 @@ secrets:
   executor_db_password:  { file: ./secrets/executor_db_password }
   egress_proxy_db_password: { file: ./secrets/egress_proxy_db_password }
   sandbox_runner_db_password: { file: ./secrets/sandbox_runner_db_password }
+  executor_egress_db_password: { file: ./secrets/executor_egress_db_password }
   sandbox_runner_secret: { file: ./secrets/sandbox_runner_secret }
   master_key:            { file: ./secrets/master_key }
   session_secret:        { file: ./secrets/session_secret }
   grant_public_key:      { file: ./secrets/grant_public_key }
   grant_private_key:     { file: ./secrets/grant_private_key }
+  executor_public_key:   { file: ./secrets/executor_public_key }
+  executor_private_key:  { file: ./secrets/executor_private_key }
   mandate_public_key:    { file: ./secrets/mandate_public_key }
   mandate_private_key:   { file: ./secrets/mandate_private_key }
   node_signing_key:      { file: ./secrets/node_signing_key }

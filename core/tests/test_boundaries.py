@@ -422,3 +422,28 @@ def test_core_can_seal_to_the_executor_but_has_no_code_path_to_open() -> None:
 )
 def test_the_opening_detector_catches_the_usual_routes(source: str) -> None:
     assert _x25519_misuse(source)
+
+
+def test_only_the_executor_mounts_its_private_key() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    holders = {
+        name
+        for name, service in compose["services"].items()
+        for secret in service.get("secrets", [])
+        if (secret if isinstance(secret, str) else secret.get("source")) == "executor_private_key"
+    }
+    assert holders == {"executor"}
+    executor = compose["services"]["executor"]
+    assert executor["networks"] == ["private", "executoregress"]
+    assert "master_key" not in executor["secrets"]
+    egress = compose["services"]["executor-egress"]
+    assert egress["environment"]["ATHENA_DB_USER"] == "athena_executor_egress"
+    assert set(egress["networks"]) == {"executoregress", "egress"}
+    assert compose["networks"]["executoregress"]["internal"] is True
+    sharing = {
+        name
+        for name, service in compose["services"].items()
+        if "executoregress" in service.get("networks", [])
+    }
+    assert sharing == {"db", "executor", "executor-egress"}
