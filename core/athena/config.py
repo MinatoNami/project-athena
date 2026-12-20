@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     signer_caller: str = ""
     signer_secret_file: str | None = None
     mandate_public_key_file: str | None = None
+    executor_public_key_file: str | None = None
 
     bind_host: str = "0.0.0.0"  # noqa: S104
     bind_port: int = 8000
@@ -82,6 +83,8 @@ class Settings(BaseSettings):
     sandbox_egress_allow: str = "github.com,gitlab.com,bitbucket.org"
     sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
     sandbox_egress_bind_port: int = 3128
+    executor_egress_bind_host: str = "0.0.0.0"  # noqa: S104
+    executor_egress_bind_port: int = 3129
     docker_proxy_host: str = "tcp://docker-proxy:2375"
     sandbox_runner_url: str = ""
     sandbox_runner_secret_file: str | None = None

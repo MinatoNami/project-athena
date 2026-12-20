@@ -14,6 +14,7 @@ from sqlalchemy import Connection, Engine, text
 
 from athena_executor import audit
 from athena_executor.canonical import canonical_json
+from athena_executor.credentials import ContextFactory
 from athena_executor.grants import (
     GrantExpired,
     GrantRejected,
@@ -103,10 +104,11 @@ class Executor:
         registry: ActionRegistry,
         *,
         hook: Hook = _no_hook,
+        contexts: ContextFactory | None = None,
     ) -> None:
         self._engine = engine
         self._verifier = verifier
-        self._runner = Runner(registry)
+        self._runner = Runner(registry, contexts)
         self._hook = hook
         self._halt_refused: set[uuid.UUID] = set()
 
@@ -260,6 +262,7 @@ class Executor:
                 "result": result.status.value,
                 "record_state": record_state,
                 "steps": list(result.steps),
+                "credentials": list(result.credentials),
                 "reason": result.reason,
             },
         )
