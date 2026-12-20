@@ -4,6 +4,7 @@ from typing import Any
 
 MAX_CELL = 300
 NOT_AVAILABLE = "not available"
+EXECUTOR_COLUMNS = ["Type", "Id", "What", "Finding", "State", "Verification", "Rollback"]
 _SPECIAL = frozenset("\\`*_{}[]()<>#!|~&")
 _LEADING = frozenset("-+=")
 
@@ -131,6 +132,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         if not source["items"]:
             lines.append(f"None recorded. {md(source['note'], limit=1000)}")
             continue
+        if source["source"] == "executor":
+            lines += _table(EXECUTOR_COLUMNS, [_executor_row(i) for i in source["items"]])
+            continue
         keys = sorted({k for item in source["items"] for k in item})
         lines += _table(keys, [[item.get(k) for k in keys] for item in source["items"]])
 
@@ -232,3 +236,31 @@ def render_markdown(report: dict[str, Any]) -> str:
             else "Not available without the catalogue, unless declared on a finding."
         )
     return "\n".join(lines) + "\n"
+
+
+def _executor_row(item: dict[str, Any]) -> list[Any]:
+    if item.get("type") == "playbook_run":
+        steps = item.get("steps") or []
+        done = sum(1 for st in steps if st.get("outcome") == "success")
+        return [
+            "playbook run",
+            item.get("id"),
+            f"{item.get('name')} v{item.get('version')}",
+            item.get("finding_id"),
+            item.get("state"),
+            f"{done} of {len(steps)} steps succeeded",
+            None,
+        ]
+    runs = item.get("verification_runs") or []
+    rollback = item.get("rollback") or {}
+    return [
+        "change",
+        item.get("id"),
+        f"{item.get('action')} on {item.get('target')}",
+        item.get("finding_id"),
+        f"{item.get('state')} (health {item.get('health_state')})",
+        ", ".join(str(r.get("state")) for r in runs) or "none",
+        "rolled back"
+        if rollback.get("rolled_back")
+        else ("requested" if rollback.get("requested_at") else None),
+    ]

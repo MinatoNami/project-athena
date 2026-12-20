@@ -33,6 +33,13 @@ from athena.findings.kinds import (
     resolve_absent,
 )
 from athena.telemetry.service import events_for_batch, ingest_records
+from tests.action_support import (
+    applied_change,
+    playbook_run,
+    requester,
+    set_change_state,
+    verification_run,
+)
 
 pytestmark = pytest.mark.usefixtures("engine")
 
@@ -158,9 +165,8 @@ def test_suppression_events_and_rows_belong_to_the_finding_that_created_them(ses
     assert [a["source"] for a in report["actions"]] == sorted(by_source)
     assert [i["action"] for i in by_source["audit"]["items"]] == ["FINDING_SUPPRESSED"]
     assert [i["id"] for i in by_source["suppression"]["items"]] == [str(suppression.id)]
-    assert by_source["executor"]["available"] is False
-    assert by_source["executor"]["count"] is None
-    assert "does not mean none" in by_source["executor"]["note"]
+    assert by_source["executor"]["available"] is True
+    assert by_source["executor"]["count"] == 0
 
 
 def test_a_finding_with_no_audit_events_has_no_chain_status_rather_than_a_clean_one(session):
@@ -471,6 +477,35 @@ def test_a_registered_provider_is_included(session):
         _PROVIDERS.pop("zz-test")
 
 
+def test_the_executor_source_lists_changes_verification_rollbacks_and_playbooks(session):
+    asset = _asset(session)
+    finding = _finding(session, asset)
+    other = _finding(session, _asset(session, "other"), key="other")
+    user = requester(session)
+    change = applied_change(session, finding.id, user)
+    verification_run(session, change, finding.id)
+    undone = applied_change(session, finding.id, user)
+    set_change_state(session, undone, "rolled_back")
+    applied_change(session, other.id, user)
+    run = playbook_run(session, finding.id, user)
+
+    executor = {a["source"]: a for a in _report(session, finding)["actions"]}["executor"]
+    assert executor["available"] is True
+    changes = [i for i in executor["items"] if i["type"] == "change_record"]
+    assert sorted(c["id"] for c in changes) == sorted([str(change), str(undone)])
+    by_id = {c["id"]: c for c in changes}
+    assert [r["state"] for r in by_id[str(change)]["verification_runs"]] == ["resolved"]
+    assert by_id[str(undone)]["rollback"]["rolled_back"] is True
+    runs = [i for i in executor["items"] if i["type"] == "playbook_run"]
+    assert [r["id"] for r in runs] == [str(run)]
+    assert runs[0]["steps"][0]["outcome"] == "success"
+
+    text = render_markdown(_report(session, finding))
+    assert "### executor" in text
+    assert "rolled back" in text
+    assert "1 of 1 steps succeeded" in text
+
+
 @pytest.fixture
 def people(engine):
     from sqlalchemy import delete
@@ -559,3 +594,17 @@ def test_an_unknown_finding_or_format_is_refused(people):
     assert client.get(f"/api/v1/findings/{uuid.uuid4()}/closeout").status_code == 404
     assert client.get("/api/v1/findings/not-a-uuid/closeout").status_code == 422
     assert client.get(f"/api/v1/findings/{uuid.uuid4()}/closeout?format=html").status_code == 422
+
+
+def test_the_api_role_can_read_every_action_source(role_engines, stored_finding):
+    from sqlalchemy.orm import Session
+
+    from athena.db.roles import API
+    from athena.findings.history import transitions
+
+    with Session(role_engines[API]) as s:
+        finding = s.get(Finding, stored_finding)
+        report = _report(s, finding)
+        transitions(s, [finding.id])
+        transitions(s)
+    assert {a["source"] for a in report["actions"]} >= {"audit", "executor", "suppression"}
