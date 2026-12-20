@@ -121,11 +121,13 @@ type Package struct {
 	Source  string `json:"source"`
 }
 
+const rpmQueryFormat = "%{NAME}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\t%{ARCH}\n"
+
 func Packages() ([]Package, error) {
 	if out, err := run("dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\n"); err == nil {
 		return parseTabular(out, "deb")
 	}
-	if out, err := run("rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"); err == nil {
+	if out, err := run("rpm", "-qa", "--qf", rpmQueryFormat); err == nil {
 		return parseTabular(out, "rpm")
 	}
 	if out, err := run("apk", "info", "-v"); err == nil {
