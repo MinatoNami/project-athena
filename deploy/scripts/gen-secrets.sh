@@ -24,6 +24,8 @@ gen scheduler_db_password openssl rand -base64 32
 gen signer_db_password    openssl rand -base64 32
 gen executor_db_password  openssl rand -base64 32
 gen egress_proxy_db_password openssl rand -base64 32
+gen sandbox_runner_db_password openssl rand -base64 32
+gen sandbox_runner_secret openssl rand -base64 48
 gen session_secret        openssl rand -base64 48
 gen master_key            openssl rand -base64 32
 

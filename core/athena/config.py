@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
     sandbox_egress_bind_port: int = 3128
     docker_proxy_host: str = "tcp://docker-proxy:2375"
+    sandbox_runner_url: str = ""
+    sandbox_runner_secret_file: str | None = None
+    sandbox_runner_bind_host: str = "0.0.0.0"  # noqa: S104
+    sandbox_runner_bind_port: int = 8700
+    sandbox_runner_max_skew_seconds: int = Field(default=60, ge=5, le=600)
+    sandbox_runner_max_concurrency: int = Field(default=8, ge=1, le=64)
 
     node_integrity_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_INTEGRITY_PATHS))
 

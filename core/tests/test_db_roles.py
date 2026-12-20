@@ -13,6 +13,7 @@ from athena.db.roles import (
     API,
     EGRESS_PROXY,
     EXECUTOR,
+    SANDBOX_RUNNER,
     SCHEDULER,
     SERVICE_ROLES,
     SIGNER,
@@ -26,7 +27,7 @@ from athena.db.roles import (
 
 INSUFFICIENT_PRIVILEGE = "42501"
 UNGRANTED_TABLES = {"secret"}
-AUDIT_WRITERS = {API, WORKER, SCHEDULER, SIGNER, EXECUTOR}
+AUDIT_WRITERS = {API, WORKER, SCHEDULER, SIGNER, EXECUTOR, SANDBOX_RUNNER}
 
 
 def _dsn_for(dsn: str, user: str, password: str) -> str:
@@ -201,7 +202,7 @@ def test_every_application_table_is_granted_to_some_service(engine):
     )
 
 
-@pytest.mark.parametrize("role", [API, WORKER, SCHEDULER, SIGNER])
+@pytest.mark.parametrize("role", [API, WORKER, SCHEDULER, SIGNER, SANDBOX_RUNNER])
 def test_core_services_append_to_the_audit_chain(role_engines, role):
     from sqlalchemy.orm import Session
 
@@ -427,7 +428,7 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
             base, "_factory", sessionmaker(bind=made, expire_on_commit=False, future=True)
         )
 
-    use(role_engines[WORKER])
+    use(role_engines[SANDBOX_RUNNER])
     run_id = ledger.open_run(allowlist, image="probe", timeout=60)
 
     use(role_engines[EGRESS_PROXY])
@@ -445,7 +446,7 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
     assert connection_id is not None
     ledger.connection_closed(connection_id, bytes_up=10, bytes_down=20)
 
-    use(role_engines[WORKER])
+    use(role_engines[SANDBOX_RUNNER])
     ledger.close_run(run_id, exit_code=0, outcome="ok")
 
     with engine.begin() as connection:
@@ -455,3 +456,31 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
         ).one()
         assert row.bytes_down == 20 and row.closed_at is not None
         connection.execute(text("DELETE FROM sandbox_run WHERE id = :id"), {"id": run_id})
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT 1 FROM finding LIMIT 1",
+        "SELECT 1 FROM job LIMIT 1",
+        "SELECT 1 FROM secret LIMIT 1",
+        "INSERT INTO job (kind, key) VALUES ('system.echo', 'smuggled')",
+        "DELETE FROM sandbox_run",
+        "SELECT 1 FROM sandbox_connection LIMIT 1",
+        "UPDATE audit_event SET actor = actor",
+    ],
+)
+def test_sandbox_runner_touches_only_the_run_ledger_and_the_audit_chain(role_engines, statement):
+    _denied(role_engines[SANDBOX_RUNNER], statement)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO sandbox_run (id, image, purpose, expires_at) "
+        "VALUES (gen_random_uuid(), 'x', 'x', now())",
+        "UPDATE sandbox_run SET finished_at = now()",
+    ],
+)
+def test_the_worker_can_no_longer_write_egress_grants(role_engines, statement):
+    _denied(role_engines[WORKER], statement)
