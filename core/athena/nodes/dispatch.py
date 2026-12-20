@@ -27,10 +27,12 @@ COLLECTION_ORDER = [
 COLLECTION_INTERVAL = timedelta(hours=6)
 
 
-def collection_args(capability: str) -> dict | None:
+def collection_args(capability: str, node: Node | None = None) -> dict | None:
     if capability == "check_file_integrity":
         paths = get_settings().node_integrity_paths
         return {"paths": list(paths)} if paths else None
+    if capability == "list_agent_configs" and node is not None and node.user_paths:
+        return {"user_paths": list(node.user_paths)}
     return {}
 
 
@@ -57,7 +59,7 @@ def enqueue_collection(
             continue
         if capability in pending:
             continue
-        args = collection_args(capability)
+        args = collection_args(capability, node)
         if args is None:
             continue
         session.add(

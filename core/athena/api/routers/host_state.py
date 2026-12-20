@@ -152,6 +152,7 @@ def host_state_summary(
             "arch": node.arch,
             "agent_version": node.agent_version,
             "capabilities": node.capabilities,
+            "user_paths": node.user_paths,
             "enrolled_at": node.enrolled_at,
             "last_seen_at": node.last_seen_at,
             "revoked": node.revoked_at is not None,

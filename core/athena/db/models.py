@@ -276,6 +276,7 @@ class Node(Base):
     platform: Mapped[str | None] = mapped_column(Text)
     arch: Mapped[str | None] = mapped_column(Text)
     capabilities: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    user_paths: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     enrolled_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
