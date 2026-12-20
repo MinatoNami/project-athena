@@ -114,12 +114,15 @@ def test_no_registered_job_kind_names_a_mutation():
         assert not words & MUTATION_WORDS, kind
 
 
-def test_the_jobs_allowlist_is_exactly_the_scan_jobs():
+def test_the_jobs_allowlist_is_exactly_the_scan_jobs_and_patch_preparation():
+    from athena.api.deps import OPERATOR
     from athena.api.routers.assets import SCAN_JOBS
     from athena.api.routers.jobs import USER_ENQUEUEABLE
     from athena.queue import known_kinds
+    from athena.workers.patch_jobs import PREPARE_JOB
 
-    assert set(USER_ENQUEUEABLE) == set(SCAN_JOBS.values())
+    assert set(USER_ENQUEUEABLE) == {*SCAN_JOBS.values(), PREPARE_JOB}
+    assert USER_ENQUEUEABLE[PREPARE_JOB].roles == (OPERATOR,)
     assert set(USER_ENQUEUEABLE) <= set(known_kinds())
 
 
@@ -206,6 +209,7 @@ READ_ROUTES = [
     "/api/v1/code-findings",
     "/api/v1/export/openvex",
     "/api/v1/control",
+    "/api/v1/remediation/workspaces",
 ]
 
 DENIED_ONLY_ROUTES = ["/api/v1/events"]

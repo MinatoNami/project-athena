@@ -818,3 +818,47 @@ class CodeFinding(Base):
     __table_args__ = (
         UniqueConstraint("asset_id", "fingerprint", name="uq_code_finding_identity"),
     )
+
+
+class PatchWorkspace(Base):
+    __tablename__ = "patch_workspace"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    finding_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("finding.id", ondelete="CASCADE"), nullable=False
+    )
+    asset_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), nullable=False
+    )
+    job_id: Mapped[int | None] = mapped_column(BigInteger)
+    requested_by: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    reason: Mapped[str | None] = mapped_column(Text)
+    repository: Mapped[str] = mapped_column(Text, nullable=False)
+    base_branch: Mapped[str | None] = mapped_column(Text)
+    base_commit: Mapped[str | None] = mapped_column(Text)
+    branch: Mapped[str] = mapped_column(Text, nullable=False)
+    ecosystem: Mapped[str] = mapped_column(String(32), nullable=False)
+    package: Mapped[str] = mapped_column(Text, nullable=False)
+    from_version: Mapped[str] = mapped_column(Text, nullable=False)
+    to_version: Mapped[str] = mapped_column(Text, nullable=False)
+    advisory_revision: Mapped[int | None] = mapped_column(Integer)
+    project_dir: Mapped[str | None] = mapped_column(Text)
+    drafted_by: Mapped[str] = mapped_column(String(16), nullable=False, default="deterministic")
+    changed_files: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    scope_ok: Mapped[bool | None] = mapped_column(Boolean)
+    scope_problems: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    diff: Mapped[str | None] = mapped_column(Text)
+    diff_sha256: Mapped[str | None] = mapped_column(Text)
+    test_outcome: Mapped[str | None] = mapped_column(String(16))
+    test_exit_code: Mapped[int | None] = mapped_column(Integer)
+    test_log: Mapped[str | None] = mapped_column(Text)
+    dry_run: Mapped[dict | None] = mapped_column(JSONB)
+    digest: Mapped[str | None] = mapped_column(Text)
+    dedupe_checked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    linked_pr: Mapped[dict | None] = mapped_column(JSONB)
+    evidence: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

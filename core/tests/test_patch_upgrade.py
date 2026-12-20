@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import json
+import os
+
+import pytest
+
+from athena.remediation.dedupe import OpenPullRequest, find_equivalent, title_target
+from athena.remediation.upgrade import (
+    Upgrade,
+    UpgradeRefused,
+    go_mod_edit,
+    npm_edit,
+    plan_upgrade,
+    pyproject_edit,
+    requirements_edit,
+    rewrite_specifier,
+)
+
+LODASH = Upgrade("npm", "lodash", "4.17.20", "4.17.21")
+REQUESTS = Upgrade("pypi", "requests", "2.31.0", "2.32.4")
+XNET = Upgrade("golang", "golang.org/x/net", "0.30.0", "0.33.0")
+
+
+def test_npm_edit_keeps_the_range_operator_and_formatting():
+    before = (
+        '{\n  "name": "app",\n  "dependencies": {\n    "lodash": "^4.17.20",\n'
+        '    "lodash-es": "^4.17.20"\n  },\n  "devDependencies": {\n'
+        '    "lodash": "4.17.20"\n  }\n}\n'
+    )
+    after = npm_edit(before, LODASH)
+    assert json.loads(after)["dependencies"] == {"lodash": "^4.17.21", "lodash-es": "^4.17.20"}
+    assert json.loads(after)["devDependencies"] == {"lodash": "4.17.21"}
+    assert after.replace("4.17.21", "4.17.20") == before
+
+
+@pytest.mark.parametrize("spec", ["*", "latest", ">=4 <5", "npm:other@1.0.0", "file:../x"])
+def test_npm_edit_refuses_specs_it_cannot_rewrite_exactly(spec):
+    with pytest.raises(UpgradeRefused):
+        npm_edit(json.dumps({"dependencies": {"lodash": spec}}), LODASH)
+
+
+def test_npm_edit_refuses_when_the_same_text_appears_outside_the_declarations():
+    before = json.dumps(
+        {"dependencies": {"lodash": "4.17.20"}, "overrides": {"lodash": "4.17.20"}}, indent=2
+    )
+    with pytest.raises(UpgradeRefused, match="elsewhere"):
+        npm_edit(before, LODASH)
+
+
+@pytest.mark.parametrize(
+    ("spec", "rewritten"),
+    [
+        ("==2.31.0", "==2.32.4"),
+        (">=2.0", ">=2.32.4"),
+        (">=2.0,<3", ">=2.32.4,<3"),
+        (">=2.0, <3", ">=2.32.4, <3"),
+        ("~=2.31.0", "~=2.32.4"),
+        ("", ">=2.32.4"),
+    ],
+)
+def test_python_specifiers_raise_the_floor_to_the_fixed_version(spec, rewritten):
+    assert rewrite_specifier(spec, "2.32.4") == rewritten
+
+
+def test_requirements_edit_touches_only_the_matching_line():
+    before = "flask==3.0.0\nRequests[socks]==2.31.0 ; python_version >= '3.8'  # pinned\nurllib3\n"
+    after = requirements_edit(before, REQUESTS, path="requirements.txt")
+    assert after == (
+        "flask==3.0.0\nRequests[socks]==2.32.4 ; python_version >= '3.8'  # pinned\nurllib3\n"
+    )
+
+
+def test_requirements_with_hashes_are_refused():
+    before = "requests==2.31.0 --hash=sha256:abc\n"
+    with pytest.raises(UpgradeRefused, match="hashes"):
+        requirements_edit(before, REQUESTS, path="requirements.txt")
+
+
+def test_pyproject_edit_rewrites_dependencies_and_extras():
+    before = (
+        '[project]\nname = "app"\ndependencies = [\n  "requests>=2.0",\n  "flask",\n]\n\n'
+        '[project.optional-dependencies]\ntest = ["requests==2.31.0", "pytest"]\n'
+    )
+    after = pyproject_edit(before, REQUESTS, path="pyproject.toml")
+    assert '"requests>=2.32.4"' in after
+    assert '"requests==2.32.4"' in after
+    assert '"flask"' in after
+
+
+def test_pyproject_poetry_declarations_are_refused():
+    before = '[tool.poetry.dependencies]\nrequests = "^2.31"\n'
+    with pytest.raises(UpgradeRefused, match="Poetry"):
+        pyproject_edit(before, REQUESTS, path="pyproject.toml")
+
+
+def test_go_mod_edit_rewrites_the_block_requirement():
+    before = (
+        "module example.com/app\n\ngo 1.27\n\nrequire (\n"
+        "\tgithub.com/acme/lib v1.2.3\n\tgolang.org/x/net v0.30.0 // indirect\n)\n"
+    )
+    after = go_mod_edit(before, XNET, path="go.mod")
+    assert "\tgolang.org/x/net v0.33.0 // indirect\n" in after
+    assert "github.com/acme/lib v1.2.3" in after
+
+
+def test_go_mod_edit_rewrites_a_single_line_requirement():
+    before = "module m\n\nrequire golang.org/x/net v0.30.0\n"
+    after = go_mod_edit(before, XNET, path="go.mod")
+    assert after == "module m\n\nrequire golang.org/x/net v0.33.0\n"
+
+
+def test_go_mod_replace_directive_is_refused():
+    before = "module m\n\nrequire golang.org/x/net v0.30.0\n\nreplace golang.org/x/net => ../net\n"
+    with pytest.raises(UpgradeRefused, match="replaces"):
+        go_mod_edit(before, XNET, path="go.mod")
+
+
+def _files(root, files):
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+
+def test_plan_picks_the_only_project_that_declares_the_package(tmp_path):
+    _files(
+        tmp_path,
+        {
+            "web/package.json": json.dumps({"dependencies": {"lodash": "4.17.20"}}),
+            "web/package-lock.json": "{}",
+            "tools/package.json": json.dumps({"dependencies": {"left-pad": "1.0.0"}}),
+            "node_modules/x/package.json": json.dumps({"dependencies": {"lodash": "4.17.20"}}),
+        },
+    )
+    plan = plan_upgrade(tmp_path, LODASH)
+    assert plan.project_dir == "web"
+    assert plan.expected_paths == {"web/package.json", "web/package-lock.json"}
+
+
+def test_plan_refuses_an_ambiguous_monorepo_without_a_hint(tmp_path):
+    _files(
+        tmp_path,
+        {
+            "a/package.json": json.dumps({"dependencies": {"lodash": "4.17.20"}}),
+            "b/package.json": json.dumps({"dependencies": {"lodash": "4.17.20"}}),
+        },
+    )
+    with pytest.raises(UpgradeRefused, match="2 project directories"):
+        plan_upgrade(tmp_path, LODASH)
+    assert plan_upgrade(tmp_path, LODASH, hint="/b/package-lock.json").project_dir == "b"
+
+
+def test_plan_refuses_a_foreign_npm_lockfile(tmp_path):
+    _files(
+        tmp_path,
+        {
+            "package.json": json.dumps({"dependencies": {"lodash": "4.17.20"}}),
+            "yarn.lock": "",
+        },
+    )
+    with pytest.raises(UpgradeRefused, match="yarn.lock"):
+        plan_upgrade(tmp_path, LODASH)
+
+
+def test_plan_refuses_a_python_lockfile_it_cannot_regenerate(tmp_path):
+    _files(tmp_path, {"requirements.txt": "requests==2.31.0\n", "uv.lock": ""})
+    with pytest.raises(UpgradeRefused, match="uv.lock"):
+        plan_upgrade(tmp_path, REQUESTS)
+
+
+def test_plan_does_not_follow_a_symlinked_manifest(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "package.json").write_text(json.dumps({"dependencies": {"lodash": "4.17.20"}}))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    os.symlink(outside / "package.json", repo / "package.json")
+    with pytest.raises(UpgradeRefused, match="declares lodash directly"):
+        plan_upgrade(repo, LODASH)
+
+
+def test_plan_refuses_unsupported_ecosystems(tmp_path):
+    with pytest.raises(UpgradeRefused, match="cargo"):
+        plan_upgrade(tmp_path, Upgrade("cargo", "serde", "1.0.0", "1.0.1"))
+
+
+def _pr(number, title, branch="feature", diff=None):
+    return OpenPullRequest(number=number, title=title, head_branch=branch, diff_sha256=diff)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Update dependency lodash to v4.17.21",
+        "fix(deps): update dependency lodash to v4.17.23",
+        "chore(deps): update lodash to 4.18.0",
+    ],
+)
+def test_a_renovate_pr_that_reaches_the_fix_is_equivalent(title):
+    match = find_equivalent(
+        [_pr(7, title, "renovate/lodash-4.x")],
+        ecosystem="npm",
+        package="lodash",
+        fixed_version="4.17.21",
+        branch="athena/npm/lodash",
+    )
+    assert match is not None
+    assert match.matched_by == "title"
+    assert match.pull_request.number == 7
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Update dependency lodash to v4.17.20",
+        "Update dependency lodash-es to v4.17.21",
+        "Update dependency lodash",
+    ],
+)
+def test_a_pr_that_does_not_reach_the_fix_is_not_equivalent(title):
+    assert (
+        find_equivalent(
+            [_pr(7, title)],
+            ecosystem="npm",
+            package="lodash",
+            fixed_version="4.17.21",
+            branch="athena/npm/lodash",
+        )
+        is None
+    )
+
+
+def test_dedupe_matches_on_branch_then_diff():
+    prs = [_pr(3, "something else", diff="d" * 64), _pr(9, "ours", "athena/npm/lodash-4.17.21")]
+    by_branch = find_equivalent(
+        prs,
+        ecosystem="npm",
+        package="lodash",
+        fixed_version="4.17.21",
+        branch="athena/npm/lodash-4.17.21",
+    )
+    assert (by_branch.pull_request.number, by_branch.matched_by) == (9, "branch")
+    by_diff = find_equivalent(
+        prs[:1],
+        ecosystem="npm",
+        package="lodash",
+        fixed_version="4.17.21",
+        branch="athena/npm/lodash-4.17.21",
+        diff_sha256="d" * 64,
+    )
+    assert (by_diff.pull_request.number, by_diff.matched_by) == (3, "diff")
+
+
+def test_dedupe_normalises_python_names_and_go_modules():
+    assert find_equivalent(
+        [_pr(1, "Update dependency Requests to v2.33.0")],
+        ecosystem="pypi",
+        package="requests",
+        fixed_version="2.32.4",
+        branch="b",
+    )
+    assert find_equivalent(
+        [_pr(2, "fix(deps): update module golang.org/x/net to v0.33.0")],
+        ecosystem="golang",
+        package="golang.org/x/net",
+        fixed_version="0.33.0",
+        branch="b",
+    )
+
+
+def test_title_target_reads_the_version_after_to():
+    assert title_target("Update dependency lodash to v4.17.21 (#12)") == "4.17.21"
+    assert title_target("Update dependency lodash") is None
