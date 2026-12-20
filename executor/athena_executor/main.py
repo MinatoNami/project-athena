@@ -9,7 +9,9 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 
 from athena_executor.config import ExecutorSettings
 from athena_executor.credentials import SealedCredentialStore, context_factory
+from athena_executor.actions.host import NodeHostActions
 from athena_executor.grants import GrantVerifier
+from athena_executor.nodes import NodeChannel
 from athena_executor.registry import default_registry
 from athena_executor.service import Executor, FinalizationLost
 
@@ -50,6 +52,7 @@ def main() -> int:
     settings = ExecutorSettings()
     verifier = GrantVerifier(settings.grant_public_key, max_lifetime=settings.grant_max_lifetime)
     registry = default_registry(
+        host=NodeHostActions(),
         noop_health_window=settings.noop_health_window,
         noop_healthy=settings.noop_healthy,
         forge_hosts=settings.forge_hosts,
@@ -75,9 +78,14 @@ def main() -> int:
         log.error("executor.no_grant_key")
         return 1
 
-    engine = create_engine(settings.database_url(), pool_pre_ping=True, pool_size=2)
+    engine = create_engine(settings.database_url(), pool_pre_ping=True, pool_size=3)
     store = SealedCredentialStore(engine, credential_key) if credential_key else None
-    contexts = context_factory(store, settings.egress_proxy)
+    nodes = NodeChannel(
+        engine,
+        timeout=settings.node_result_timeout,
+        poll_interval=settings.node_poll_interval_seconds,
+    )
+    contexts = context_factory(store, settings.egress_proxy, nodes)
     try:
         serve(
             Executor(

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar, Token
 from typing import Any, Protocol
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from sqlalchemy import Engine, text
 
+from athena_executor.grants import VerifiedGrant
+from athena_executor.nodes import NodeExchange, NodeUnavailable
 from athena_executor.sealed import SealedCredentialError, open_sealed
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
@@ -83,8 +86,12 @@ class ApplyContext:
         *,
         credentials: CredentialSource | None = None,
         egress_proxy: str | None = None,
+        grant: VerifiedGrant | None = None,
+        nodes: NodeExchange | None = None,
     ) -> None:
         self._grant_id = grant_id
+        self._grant = grant
+        self._nodes = nodes
         self._allowed = frozenset(declared_names(parameters, "credentials"))
         self._egress = declared_names(parameters, "egress")
         self._credentials = credentials
@@ -127,15 +134,54 @@ class ApplyContext:
         return f"http://{self._grant_id}:@{self._egress_proxy}"
 
 
-ContextFactory = Callable[[str, Mapping[str, Any]], ApplyContext]
+    @property
+    def grant(self) -> VerifiedGrant | None:
+        return self._grant
+
+    def node_exchange(self, op: str) -> Mapping[str, Any]:
+        if not self._open:
+            raise NodeUnavailable("a node is only reachable while applying a grant")
+        if self._nodes is None:
+            raise NodeUnavailable("the executor has no node channel configured")
+        if self._grant is None:
+            raise NodeUnavailable("no signed grant is bound to this apply")
+        return self._nodes.exchange(self._grant, op)
+
+
+_ACTIVE: ContextVar[ApplyContext | None] = ContextVar("athena_apply_context", default=None)
+
+
+def active_context() -> ApplyContext | None:
+    context = _ACTIVE.get()
+    return context if context is not None and context.active else None
+
+
+def activate(context: ApplyContext) -> Token[ApplyContext | None]:
+    return _ACTIVE.set(context)
+
+
+def deactivate(token: Token[ApplyContext | None]) -> None:
+    _ACTIVE.reset(token)
+
+
+ContextFactory = Callable[..., ApplyContext]
 
 
 def context_factory(
-    credentials: CredentialSource | None = None, egress_proxy: str | None = None
+    credentials: CredentialSource | None = None,
+    egress_proxy: str | None = None,
+    nodes: NodeExchange | None = None,
 ) -> ContextFactory:
-    def make(grant_id: str, parameters: Mapping[str, Any]) -> ApplyContext:
+    def make(
+        grant_id: str, parameters: Mapping[str, Any], grant: VerifiedGrant | None = None
+    ) -> ApplyContext:
         return ApplyContext(
-            grant_id, parameters, credentials=credentials, egress_proxy=egress_proxy
+            grant_id,
+            parameters,
+            credentials=credentials,
+            egress_proxy=egress_proxy,
+            grant=grant,
+            nodes=nodes,
         )
 
     return make

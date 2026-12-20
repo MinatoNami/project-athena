@@ -5,9 +5,11 @@ import ipaddress
 import json
 import re
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
 from athena.approvals.connector_plans import REVOKE, ROTATE, VALIDATE, revoke_plan, validate_plan
+from athena.approvals.helper_plans import HELPER_ACTIONS, helper_plan
 from athena.approvals.host_plans import BLOCK_INDICATOR, PIN_PACKAGE, indicator_plan, pin_plan
 from athena.config import get_settings
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
@@ -162,6 +164,7 @@ PLANNERS: dict[str, Planner] = {
     ROTATE: _rotate,
     BLOCK_INDICATOR: _block_indicator,
     PIN_PACKAGE: pin_plan,
+    **{action: partial(helper_plan, action) for action in sorted(HELPER_ACTIONS)},
 }
 WORKSPACE_ACTIONS: frozenset[str] = frozenset({OPEN_PULL_REQUEST, PIN_PACKAGE})
 IRREVERSIBLE_ACTIONS: frozenset[str] = frozenset({REVOKE, ROTATE})

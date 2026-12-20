@@ -8,7 +8,13 @@ from typing import Any
 
 from athena_executor.actions.base import Action, ActionRequest
 from athena_executor.canonical import sha256_hex
-from athena_executor.credentials import ApplyContext, ContextFactory, context_factory
+from athena_executor.credentials import (
+    ApplyContext,
+    ContextFactory,
+    activate,
+    context_factory,
+    deactivate,
+)
 from athena_executor.grants import VerifiedGrant
 from athena_executor.registry import ActionRegistry, UnknownAction
 
@@ -54,7 +60,7 @@ class Runner:
         return DryRun(action=action_name, plan=plan, digest=plan_digest(plan))
 
     def _context(self, grant: VerifiedGrant) -> ApplyContext:
-        return self._contexts(str(grant.payload.get("grant_id", "")), grant.parameters)
+        return self._contexts(str(grant.payload.get("grant_id", "")), grant.parameters, grant)
 
     def run(self, grant: VerifiedGrant) -> RunResult:
         if not isinstance(grant, VerifiedGrant):
@@ -91,6 +97,7 @@ class Runner:
 
         context = self._context(grant)
         applying = replace(request, context=context)
+        token = activate(context)
         try:
             steps.append("apply")
             try:
@@ -114,6 +121,7 @@ class Runner:
             )
         finally:
             context.close()
+            deactivate(token)
 
     def recover(self, grant: VerifiedGrant, approved_plan: Any) -> RunResult:
         if not isinstance(grant, VerifiedGrant):
@@ -138,6 +146,7 @@ class Runner:
 
         context = self._context(grant)
         request = ActionRequest(target=grant.target, parameters=grant.parameters, context=context)
+        token = activate(context)
         try:
             steps.append("verify")
             if _verified(action, request, approved_plan, None):
@@ -148,6 +157,7 @@ class Runner:
             )
         finally:
             context.close()
+            deactivate(token)
 
     def check_health(self, grant: VerifiedGrant, approved_plan: Any) -> bool:
         if not isinstance(grant, VerifiedGrant):

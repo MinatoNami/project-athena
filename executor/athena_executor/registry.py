@@ -12,6 +12,7 @@ from athena_executor.actions.delegated import (
     PullRequests,
 )
 from athena_executor.actions.forge import OpenPullRequest
+from athena_executor.actions.host import host_actions
 from athena_executor.actions.noop import NoopAction, fixed_health
 from athena_executor.actions.secrets import CredentialRevokeAction, SecretValidateAction
 from athena_executor.http import TransportFactory, proxied
@@ -61,6 +62,7 @@ def default_registry(
         SecretValidateAction(transports),
         CredentialRevokeAction(REVOKE, transports),
         CredentialRevokeAction(ROTATE, transports),
+        *host_actions(),
     ]
     if host is not None:
         actions.append(IndicatorBlockAction(host))

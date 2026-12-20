@@ -34,6 +34,8 @@ class ExecutorSettings(BaseSettings):
 
     forge_hosts: str = "github.com=github,gitlab.com=gitlab"
     forge_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+    node_result_timeout_seconds: int = Field(default=900, gt=0)
+    node_poll_interval_seconds: float = Field(default=2.0, gt=0)
 
     def database_url(self) -> URL:
         password = None
@@ -62,6 +64,10 @@ class ExecutorSettings(BaseSettings):
             return None
         p = Path(self.executor_private_key_file)
         return load_private_key(p.read_bytes()) if p.exists() else None
+
+    @property
+    def node_result_timeout(self) -> timedelta:
+        return timedelta(seconds=self.node_result_timeout_seconds)
 
     @property
     def grant_max_lifetime(self) -> timedelta:

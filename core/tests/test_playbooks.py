@@ -54,9 +54,18 @@ def test_the_kev_playbook_assesses_then_contains():
     first = playbook.steps[playbook.steps[playbook.start].on_completion]
     assert first.kind == "human" and first.name == "Assess"
     assert {s.action for s in playbook.steps.values() if s.kind == "executor"} == {
-        "host.firewall_block",
+        "indicator.block",
         "host.container_isolate",
     }
+
+
+def test_every_catalogued_action_has_a_planner_unless_it_is_awaited():
+    from athena.approvals.plans import PLANNERS
+    from athena.playbooks.actions import AWAITING_PLANNER
+
+    planned = set(EXECUTOR_ACTIONS) - AWAITING_PLANNER
+    assert planned <= set(PLANNERS)
+    assert not AWAITING_PLANNER & set(PLANNERS)
 
 
 def test_the_shipped_json_files_parse_as_bytes():

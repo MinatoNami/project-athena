@@ -21,6 +21,8 @@ WINDOW_KINDS = (MAINTENANCE, FREEZE)
 OCCUPYING_STATES = ("approved", "applying")
 STALE_REVISION = "the finding or advisory was revised since the dry run"
 STALE_FINDING = "the finding no longer exists"
+ISOLATE_CONTAINER = "host.container_isolate"
+LEVEL_CAPS: dict[str, int] = {ISOLATE_CONTAINER: ONE_CLICK}
 
 
 class DeferredLevel(ValueError):
@@ -86,6 +88,12 @@ def configure_autonomy(
     requires_window: bool,
     actor: str,
 ) -> Autonomy:
+    cap = LEVEL_CAPS.get(action_class)
+    if cap is not None and level > cap:
+        raise ValueError(
+            f"{action_class} is capped at level {cap}: isolation runs only under a grant an "
+            "approver signs, never automatically (decision 6.3)"
+        )
     if action_class in IRREVERSIBLE_ACTIONS and level > ONE_CLICK:
         raise ValueError(f"{action_class} is irreversible: autonomy level 0 or 1 only")
     if level == STANDING:

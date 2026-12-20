@@ -204,6 +204,10 @@ def test_the_registry_refuses_duplicates_and_unknown_names():
             "secret.validate",
             "credential.revoke",
             "secret.rotate",
+            "host.firewall_block",
+            "host.service_stop",
+            "host.container_isolate",
+            "host.package_pin",
         }
     )
     with pytest.raises(ValueError, match="already"):

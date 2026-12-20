@@ -4,11 +4,17 @@
   "id": "playbook--61fb045e-562f-4f9c-a69b-1f2477138a3a",
   "name": "Malicious package",
   "description": "A package version known to be malicious was installed. Assess what it could reach, rotate exposed secrets, hunt for persistence through .pth hooks, then pin the clean version. Every executor step is a proposal that a human approves.",
-  "playbook_types": ["remediation", "investigation"],
+  "playbook_types": [
+    "remediation",
+    "investigation"
+  ],
   "created_by": "identity--b5ed9555-f0e0-4769-949b-4fb17df0ddad",
   "created": "2026-12-21T00:00:00Z",
-  "modified": "2026-12-21T00:00:00Z",
-  "labels": ["athena", "malicious-package"],
+  "modified": "2026-12-22T00:00:00Z",
+  "labels": [
+    "athena",
+    "malicious-package"
+  ],
   "extension_definitions": {
     "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
       "type": "extension-definition",
@@ -50,7 +56,9 @@
       "step_extensions": {
         "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
           "d3fend": "D3-FA",
-          "outputs": ["exposed_secrets"]
+          "outputs": [
+            "exposed_secrets"
+          ]
         }
       },
       "on_success": "parallel--6b07ead1-1a9b-4e04-adab-7a7cad0a40a1"
@@ -83,9 +91,10 @@
       "step_extensions": {
         "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
           "d3fend": "D3-CRO",
-          "target": "finding.asset"
+          "target": "finding"
         }
-      }
+      },
+      "description": "The operator supplies the provider, credential name and owner confirmation; the planner refuses anything incomplete."
     },
     "action--a9c71e45-45c5-482b-8689-ab985859680a": {
       "type": "action",
@@ -100,7 +109,9 @@
       "step_extensions": {
         "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
           "d3fend": "D3-SFA",
-          "outputs": ["found_pth_hooks"]
+          "outputs": [
+            "found_pth_hooks"
+          ]
         }
       }
     },
@@ -117,15 +128,11 @@
       "step_extensions": {
         "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
           "d3fend": "D3-SU",
-          "target": "finding.component",
-          "parameters": {
-            "ecosystem": "${finding.component.ecosystem}",
-            "package": "${finding.component.name}",
-            "version": "${finding.fixed_version}"
-          }
+          "target": "finding.component"
         }
       },
-      "on_success": "end--5a21fc0f-b66b-4c11-864f-84c0860ea66c"
+      "on_success": "end--5a21fc0f-b66b-4c11-864f-84c0860ea66c",
+      "description": "Proposed from a patch workspace prepared for this finding; the run links that proposal."
     },
     "end--5a21fc0f-b66b-4c11-864f-84c0860ea66c": {
       "type": "end",

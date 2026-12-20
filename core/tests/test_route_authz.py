@@ -27,6 +27,8 @@ UNAUTHENTICATED_ROUTES = {
     ("POST", "/api/v1/nodes/enrol"),
     ("GET", "/api/v1/nodes/tasks"),
     ("POST", "/api/v1/nodes/results"),
+    ("POST", "/api/v1/nodes/grant-results"),
+    ("GET", "/api/v1/nodes/grant-revocations"),
 }
 
 STEP_UP_ROUTES = {
@@ -65,6 +67,7 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/playbooks/runs"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/advance"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/steps/{step_id}/complete"),
+    ("POST", "/api/v1/playbooks/runs/{run_id}/steps/{step_id}/parameters"),
     ("POST", "/api/v1/playbooks/runs/{run_id}/export/tracecat"),
     ("POST", "/api/v1/reports/{event_id}/stages/{stage}/submitted"),
 }
