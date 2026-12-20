@@ -11,6 +11,7 @@ from athena.correlation import correlate_advisory, correlate_asset
 from athena.correlation.engine import stale_findings
 from athena.db.base import session_scope
 from athena.db.models import Asset, IntelSource, Vulnerability
+from athena.findings.malicious import changed, sync_malicious_packages
 from athena.intel import csaf, csaf_integrity, csaf_ledger, eol, feeds, nvd
 from athena.intel.ingest import (
     apply_epss,
@@ -549,6 +550,9 @@ def correlate_one_advisory(payload: dict[str, Any]) -> dict[str, Any]:
     vulnerability_id = payload["vulnerability_id"]
     with session_scope() as session:
         result = correlate_advisory(session, vulnerability_id)
+        malicious = changed(sync_malicious_packages(session, vulnerability_id=vulnerability_id))
+        if malicious:
+            result["malicious_packages"] = malicious
         assessments = open_compromise_assessments(session, vulnerability_id=vulnerability_id)
         if assessments:
             result["compromise_assessments"] = assessments
@@ -565,7 +569,9 @@ def correlate_one_advisory(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-FINDING_CHANGES = ("created", "reopened", "unmatched", "undecided", "decided")
+FINDING_CHANGES = (
+    "created", "reopened", "unmatched", "undecided", "decided", "malicious_packages",
+)
 
 
 def changed_findings(result: dict[str, Any]) -> bool:
@@ -580,6 +586,9 @@ def correlate_one_asset(payload: dict[str, Any]) -> dict[str, Any]:
         if asset is None:
             return {"status": "unknown_asset"}
         result = correlate_asset(session, asset)
+        malicious = changed(sync_malicious_packages(session, asset_id=asset.id))
+        if malicious:
+            result["malicious_packages"] = malicious
         assessments = open_compromise_assessments(session, asset_id=asset.id)
         if assessments:
             result["compromise_assessments"] = assessments

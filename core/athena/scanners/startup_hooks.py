@@ -17,6 +17,9 @@ TITLE = "A .pth file runs code at every Python start-up"
 KNOWN_HOOK_RULE_ID = "pth-known-hook"
 KNOWN_HOOK_SEVERITY = "low"
 KNOWN_HOOK_TITLE = "A .pth file in a known tool's shape runs code at every Python start-up"
+KNOWN_BAD_RULE_ID = "pth-known-bad"
+KNOWN_BAD_SEVERITY = "critical"
+KNOWN_BAD_TITLE = "A .pth file known to be malicious runs code at every Python start-up"
 
 EVIDENCE_LIMIT = 200
 MAX_BYTES = 1_000_000
@@ -28,6 +31,8 @@ BENIGN_SHA256 = {
         "setuptools distutils-precedence.pth, setuptools 60 to 84"
     ),
 }
+
+KNOWN_BAD_SHA256: dict[str, str] = {}
 
 _EDITABLE_FILE = re.compile(r"__editable__\.[^/]+\.pth")
 _EDITABLE_FINDER = re.compile(r"import (__editable___\w+_finder); \1\.install\(\)")
@@ -92,8 +97,13 @@ def observations_for(
 ) -> list[CodeObservation]:
     file_digest = sha256(content)
     out: list[CodeObservation] = []
+    known_bad = KNOWN_BAD_SHA256.get(file_digest)
     for hit in executable_lines(content):
-        if known_hook is None:
+        if known_bad is not None:
+            identity = f"{KIND}:{path}:{hit.text}"
+            detail = {**_evidence(hit.text), "file_sha256": file_digest, "known_bad": known_bad}
+            rule_id, title, severity = KNOWN_BAD_RULE_ID, KNOWN_BAD_TITLE, KNOWN_BAD_SEVERITY
+        elif known_hook is None:
             identity = f"{KIND}:{path}:{hit.text}"
             detail = {**_evidence(hit.text), "file_sha256": file_digest}
             rule_id, title, severity = RULE_ID, TITLE, SEVERITY

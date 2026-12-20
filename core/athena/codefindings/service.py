@@ -7,8 +7,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from athena.audit import record
-from athena.codefindings.model import CodeObservation
-from athena.db.models import Asset, CodeFinding, ScanRun
+from athena.codefindings.model import CodeObservation, finding_kind_for, finding_severity
+from athena.db.models import VULNERABILITY, Asset, CodeFinding, Finding, ScanRun
+from athena.findings.kinds import CLOSED_STATES, FindingSpec, Subject, record_finding
 
 GUIDANCE = {
     "secret": {
@@ -61,6 +62,37 @@ GUIDANCE = {
 }
 
 
+def _detail(
+    obs: CodeObservation, *, scan_kind: str, tool: str, tool_version: str | None, run: ScanRun,
+    now: datetime,
+) -> dict[str, Any]:
+    return {
+        **obs.detail,
+        "code": {
+            "scan_kind": scan_kind,
+            "tool": tool,
+            "tool_version": tool_version,
+            "rule_id": obs.rule_id,
+            "path": obs.path,
+            "line": obs.line,
+            "fingerprint": obs.fingerprint,
+            "scan_run_id": str(run.id),
+            "last_seen": now.isoformat(),
+        },
+    }
+
+
+def code_findings_scope(asset_id: Any, *, kind: str, tool: str):
+    code = Finding.detail["code"]
+    return select(Finding).where(
+        Finding.kind != VULNERABILITY,
+        Finding.asset_id == asset_id,
+        Finding.detail.has_key("code"),
+        code["scan_kind"].astext == kind,
+        code["tool"].astext == tool,
+    )
+
+
 def record_code_scan(
     session: Session,
     *,
@@ -90,74 +122,68 @@ def record_code_scan(
 
     counts = {"new": 0, "seen": 0, "resolved": 0, "reopened": 0, "held": 0}
     seen: set[str] = set()
+    present: set[str] = set()
     present_groups: set[str] = set()
+    subject = Subject(asset_id=asset.id)
     for obs in observations or []:
         if obs.kind != kind or obs.fingerprint in seen:
             continue
         seen.add(obs.fingerprint)
         if group := obs.detail.get("identity_group"):
             present_groups.add(group)
-        existing = session.execute(
-            select(CodeFinding).where(
-                CodeFinding.asset_id == asset.id, CodeFinding.fingerprint == obs.fingerprint
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            session.add(
-                CodeFinding(
-                    asset_id=asset.id,
-                    kind=obs.kind,
-                    tool=tool,
-                    tool_version=tool_version,
-                    rule_id=obs.rule_id,
-                    title=obs.title,
-                    severity=obs.severity,
-                    path=obs.path,
-                    line=obs.line,
-                    fingerprint=obs.fingerprint,
-                    detail=obs.detail,
-                    scan_run_id=run.id,
-                    first_seen=now,
-                    last_seen=now,
-                )
-            )
+        finding, outcome = record_finding(
+            session,
+            FindingSpec(
+                kind=finding_kind_for(obs),
+                subject=subject,
+                key=obs.fingerprint,
+                title=obs.title,
+                severity=finding_severity(obs.severity),
+                detail=_detail(
+                    obs, scan_kind=kind, tool=tool, tool_version=tool_version, run=run, now=now
+                ),
+            ),
+        )
+        present.add(finding.fingerprint)
+        if outcome == "created":
             counts["new"] += 1
             continue
-        if existing.resolved_at is not None:
-            existing.resolved_at = None
+        if outcome == "regressed":
             counts["reopened"] += 1
         counts["seen"] += 1
-        existing.last_seen = now
-        existing.scan_run_id = run.id
-        existing.line = obs.line
-        existing.title = obs.title
-        existing.severity = obs.severity
-        existing.detail = obs.detail
-        existing.tool_version = tool_version
 
     if status == "succeeded":
         stale = (
             session.execute(
-                select(CodeFinding).where(
-                    CodeFinding.asset_id == asset.id,
-                    CodeFinding.kind == kind,
-                    CodeFinding.tool == tool,
-                    CodeFinding.resolved_at.is_(None),
-                    CodeFinding.fingerprint.notin_(seen or {""}),
-                )
+                code_findings_scope(asset.id, kind=kind, tool=tool)
+                .where(Finding.state.notin_(CLOSED_STATES))
+                .with_for_update()
             )
             .scalars()
             .all()
         )
         for finding in stale:
+            if finding.fingerprint in present:
+                continue
             if (finding.detail or {}).get("identity_group") in present_groups:
                 counts["held"] += 1
                 continue
-            finding.resolved_at = now
+            finding.state = "resolved"
+            finding.state_changed_at = now
+            finding.last_evaluated_at = now
             counts["resolved"] += 1
+            record(
+                session,
+                actor="system:findings",
+                action="FINDING_RESOLVED",
+                subject=f"finding:{finding.id}",
+                detail={"kind": finding.kind, "fingerprint": finding.fingerprint},
+            )
 
     run.stats = {**(stats or {}), "findings": len(seen), **counts}
     session.flush()
+    for cached in [o for o in session.identity_map.values() if isinstance(o, CodeFinding)]:
+        session.expire(cached)
 
     if counts["new"] or counts["reopened"] or counts["resolved"] or status != "succeeded":
         record(
