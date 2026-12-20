@@ -91,6 +91,9 @@ class Settings(BaseSettings):
     notify_max_per_window: int = 10
     notify_window_minutes: int = 60
     notify_quiet_hours: str = ""
+    notify_dashboard_url: str = ""
+    notify_delivery_attempts: int = Field(default=5, ge=1, le=10)
+    notify_delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
 
     sla_days_critical: int = 7
     sla_days_high: int = 30
