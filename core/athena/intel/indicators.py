@@ -194,7 +194,8 @@ class NormalisedIndicator:
         return base_confidence(self.source, self.confidence)
 
     def resolved_valid_until(self) -> datetime:
-        return self.valid_until or default_valid_until(self.type, self.valid_from)
+        anchor = max(self.valid_from, self.resolved_asserted_at())
+        return self.valid_until or default_valid_until(self.type, anchor)
 
     def resolved_asserted_at(self) -> datetime:
         return self.asserted_at or self.valid_from
