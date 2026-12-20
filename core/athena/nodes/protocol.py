@@ -27,7 +27,10 @@ CAPABILITIES: dict[str, str] = {
     "list_agent_configs": "system-wide MCP and agent config files: path, hash, server names",
     "list_binaries": "ELF build IDs of package-owned and running binaries",
     "list_auth_events": "authentication events from the system journal",
+    "run_evidence_query": "one allowlisted read-only osquery query, named by id",
 }
+
+EVIDENCE_CAPABILITY = "run_evidence_query"
 
 
 class ProtocolError(ValueError):
@@ -90,6 +93,8 @@ def build_task_envelope(
 ) -> dict[str, Any]:
     if capability not in CAPABILITIES:
         raise ProtocolError(f"Unknown capability {capability!r}")
+    if capability == EVIDENCE_CAPABILITY:
+        _check_evidence_args(args)
     issued = issued_at or datetime.now(UTC)
     return {
         "task_id": task_id,
@@ -99,3 +104,10 @@ def build_task_envelope(
         "expires_at": (issued + TASK_TTL).isoformat(),
         "nonce": nonce,
     }
+
+
+def _check_evidence_args(args: dict[str, Any]) -> None:
+    from athena.nodes.evidence_queries import EVIDENCE_QUERIES
+
+    if set(args) != {"query_id"} or args.get("query_id") not in EVIDENCE_QUERIES:
+        raise ProtocolError("run_evidence_query takes only an allowlisted query_id")
