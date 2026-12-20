@@ -6,8 +6,11 @@ import {
   b64urlToBytes,
   bytesToB64url,
   canApprove,
+  capDiff,
   creationOptions,
   diffLines,
+  parametersWithoutDiff,
+  proposalDiffText,
   proposalStateLabel,
   requestOptions,
   serializeAssertion,
@@ -157,4 +160,44 @@ test('labels name the proposal state and autonomy level', () => {
   assert.equal(autonomyLabel(1), 'Level 1 · one-click approval')
   assert.equal(autonomyLabel(0), 'Level 0 · recommend only')
   assert.equal(autonomyLabel(undefined), 'Level 0 · recommend only')
+})
+
+test('capDiff leaves a small diff whole', () => {
+  const capped = capDiff('diff --git a/x b/x\n+one\n-two\n')
+  assert.equal(capped.truncated, false)
+  assert.deepEqual(capped.lines.map((l) => l.kind), ['meta', 'add', 'del'])
+  assert.equal(capped.shownChars, capped.totalChars)
+})
+
+test('capDiff cuts at a line boundary under the character cap', () => {
+  const text = Array.from({ length: 50 }, (_, i) => `+line ${i}`).join('\n') + '\n'
+  const capped = capDiff(text, 40)
+  assert.equal(capped.truncated, true)
+  assert.ok(capped.shownChars <= 40)
+  assert.equal(capped.totalChars, text.length)
+  assert.ok(capped.lines.every((l) => /^\+line \d+$/.test(l.text)))
+})
+
+test('capDiff cuts by line count and handles a single huge line', () => {
+  const many = capDiff('+a\n'.repeat(10), 1000, 3)
+  assert.equal(many.truncated, true)
+  assert.equal(many.lines.length, 3)
+  const huge = capDiff('+' + 'x'.repeat(100), 10)
+  assert.equal(huge.truncated, true)
+  assert.equal(huge.lines[0].text.length, 10)
+  assert.deepEqual(capDiff(null), { lines: [], truncated: false, shownChars: 0, totalChars: 0 })
+})
+
+test('capDiff keeps markup as text', () => {
+  const capped = capDiff('+<img src=x onerror=alert(1)>\n')
+  assert.equal(capped.lines[0].text, '+<img src=x onerror=alert(1)>')
+})
+
+test('the diff comes from the change-record parameters first', () => {
+  const p = proposal({ diff: 'stored' }, { parameters: { diff: 'signed', branch: 'b' } })
+  assert.equal(proposalDiffText(p), 'signed')
+  assert.equal(proposalDiffText(proposal({ diff: 'stored' })), 'stored')
+  assert.equal(proposalDiffText(null), '')
+  assert.deepEqual(parametersWithoutDiff({ diff: 'd', branch: 'b' }), { branch: 'b' })
+  assert.deepEqual(parametersWithoutDiff(undefined), {})
 })

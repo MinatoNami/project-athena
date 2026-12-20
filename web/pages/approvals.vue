@@ -3,7 +3,9 @@ import {
   approvalBlocker,
   autonomyLabel,
   creationOptions,
-  diffLines,
+  capDiff,
+  parametersWithoutDiff,
+  proposalDiffText,
   proposalStateLabel,
   requestOptions,
   serializeAssertion,
@@ -74,7 +76,8 @@ const activeWindows = computed(() =>
   (windows.value?.windows ?? []).filter((w) => Date.parse(w.starts_at) <= now && Date.parse(w.ends_at) > now),
 )
 const blocker = computed(() => (selected.value ? approvalBlocker(me.value, selected.value) : null))
-const diff = computed(() => diffLines(selected.value?.diff))
+const diff = computed(() => capDiff(proposalDiffText(selected.value)))
+const otherParameters = computed(() => parametersWithoutDiff(selected.value?.change_record.parameters))
 const canOperate = computed(() => me.value?.role === 'operator' || me.value?.role === 'admin')
 
 function pretty(value: unknown): string {
@@ -330,9 +333,18 @@ function enrolKey() {
         <h3>Dry run</h3>
         <pre class="code"><UntrustedText :text="pretty(selected.change_record.dry_run_output)" /></pre>
 
-        <template v-if="diff.length">
+        <template v-if="Object.keys(otherParameters).length">
+          <h3>Parameters</h3>
+          <pre class="code"><UntrustedText :text="pretty(otherParameters)" /></pre>
+        </template>
+
+        <template v-if="diff.lines.length">
           <h3>Diff</h3>
-          <pre class="code diff"><span v-for="(line, i) in diff" :key="i" :class="line.kind"><UntrustedText :text="line.text" />
+          <p v-if="diff.truncated" class="lead" role="status">
+            Truncated: showing {{ diff.shownChars.toLocaleString() }} of {{ diff.totalChars.toLocaleString() }} characters.
+            The approved grant covers the whole diff, whose digest is in the parameters.
+          </p>
+          <pre class="code diff" tabindex="0" aria-label="Proposed diff"><span v-for="(line, i) in diff.lines" :key="i" :class="line.kind"><UntrustedText :text="line.text" />
 </span></pre>
         </template>
 
