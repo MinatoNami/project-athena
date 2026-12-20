@@ -13,7 +13,7 @@ EXECUTOR_ACTIONS: dict[str, str] = {
     "host.container_isolate": "Detach a container from its networks through the node helper",
 }
 
-AWAITING_PLANNER: frozenset[str] = frozenset({"host.container_isolate"})
+AWAITING_PLANNER: frozenset[str] = frozenset()
 
 TARGETS: dict[str, tuple[str, str]] = {
     "finding": ("finding", "id"),

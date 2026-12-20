@@ -245,15 +245,29 @@ def test_parallel_branches_join_before_continuing(engine, admin, operator, findi
     assert run["state"] == "completed"
 
 
-def test_a_shipped_playbook_blocks_on_an_action_core_cannot_plan_yet(engine, operator, finding):
-    run = _start(operator, finding, playbook_id=KEV)
-    assess = next(s for s in run["steps"] if s["name"] == "Assess")
-    run = _complete(operator, run, assess["step_id"], compromised=True, containerised=True).json()
-    isolate = next(s for s in run["steps"] if s["action"] == "host.container_isolate")
-    assert isolate["state"] == "blocked"
-    assert "no deterministic dry run" in isolate["reason"]
+def test_a_step_blocks_on_an_action_core_cannot_plan_yet(
+    engine, monkeypatch, admin, operator, finding
+):
+    from athena.playbooks import actions
+    from tests.playbook_support import executor_step, linear, sid
+
+    monkeypatch.setitem(actions.EXECUTOR_ACTIONS, "test.unplanned", "A catalogued action")
+    act = sid("action")
+    doc, _ = linear((act, executor_step("test.unplanned")))
+    run = _start(operator, finding, playbook_version_id=_import(admin, doc)["id"])
+    step = _step(run, act)
+    assert step["state"] == "blocked"
+    assert "no deterministic dry run for test.unplanned" in step["reason"]
     assert run["state"] == "active"
     assert _count(engine, "SELECT count(*) FROM change_record") == 0
+
+
+def test_every_shipped_executor_action_has_a_planner():
+    from athena.approvals.plans import PLANNERS
+    from athena.playbooks.actions import AWAITING_PLANNER, EXECUTOR_ACTIONS
+
+    assert AWAITING_PLANNER == frozenset()
+    assert set(EXECUTOR_ACTIONS) <= set(PLANNERS)
 
 
 def test_a_step_without_its_target_blocks_rather_than_guessing(engine, operator, finding):
