@@ -175,6 +175,7 @@ def resolve_absent(
         Finding.kind == kind,
         Finding.kind != VULNERABILITY,
         Finding.state.notin_(CLOSED_STATES),
+        ~Finding.detail.has_key("code"),
     )
     for column, value in (
         (Finding.asset_id, subject.asset_id),

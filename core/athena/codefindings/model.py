@@ -11,6 +11,8 @@ SCAN_KIND_TO_FINDING_KIND = {
     "misconfiguration": "misconfiguration",
     STARTUP_HOOK: "misconfiguration",
     "malicious_package": "malicious_package",
+    "ai-asset": "ai_asset",
+    "ai-asset-scan": "ai_asset",
 }
 
 

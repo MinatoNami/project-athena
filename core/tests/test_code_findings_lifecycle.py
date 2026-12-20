@@ -68,6 +68,8 @@ def test_scan_kinds_map_to_finding_kinds():
     assert finding_kind_for(_obs("startup-hook")) == "misconfiguration"
     assert finding_kind_for(_obs("startup-hook", known_bad="x")) == "malicious_package"
     assert finding_kind_for(_obs("malicious_package")) == "malicious_package"
+    assert finding_kind_for(_obs("ai-asset")) == "ai_asset"
+    assert finding_kind_for(_obs("ai-asset-scan")) == "ai_asset"
     with pytest.raises(ValueError):
         finding_kind_for(_obs("vulnerability"))
     with pytest.raises(ValueError):
@@ -144,6 +146,19 @@ def test_a_code_scan_never_resolves_findings_it_did_not_record(session, repo):
     _scan(session, repo, [], kind="startup-hook", tool="athena-pth")
     _scan(session, repo, [], kind="misconfiguration", tool="trivy")
     assert other.state == "discovered"
+
+
+@pytest.mark.usefixtures("engine")
+def test_another_producers_resolve_absent_never_resolves_a_code_finding(session, repo):
+    from athena.findings.kinds import resolve_absent
+
+    _scan(session, repo, [_obs(kind="ai-asset")], kind="ai-asset", tool="mcp-scanner")
+    [finding] = _findings(session, repo)
+    assert finding.kind == "ai_asset"
+    resolved = resolve_absent(
+        session, kind="ai_asset", subject=Subject(asset_id=repo.id), present=set(), complete=True
+    )
+    assert resolved == 0 and finding.state == "discovered"
 
 
 @pytest.mark.usefixtures("engine")

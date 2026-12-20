@@ -9,15 +9,23 @@ from alembic import op
 from athena.db.roles import API, SCHEDULER, WORKER, grant_privileges, revoke_privileges
 
 revision = "0050"
-down_revision = "0029"
+down_revision = "0051"
 branch_labels = None
 depends_on = None
 
-CLASS_UID = {"secret": 2006, "misconfiguration": 2003, "malicious_package": 2004}
+CLASS_UID = {
+    "secret": 2006,
+    "misconfiguration": 2003,
+    "malicious_package": 2004,
+    "ai_asset": 2007,
+}
 SCAN_KIND_TO_FINDING_KIND = {
     "secret": "secret",
     "misconfiguration": "misconfiguration",
     "startup-hook": "misconfiguration",
+    "malicious_package": "malicious_package",
+    "ai-asset": "ai_asset",
+    "ai-asset-scan": "ai_asset",
 }
 
 VIEW_GRANTS = {role: {"code_finding": ("SELECT",)} for role in (API, WORKER, SCHEDULER)}
