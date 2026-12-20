@@ -34,6 +34,7 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/suppressions/{suppression_id}/revoke"),
     ("POST", "/api/v1/nodes/enrol-token"),
     ("DELETE", "/api/v1/nodes/{node_id}"),
+    ("DELETE", "/api/v1/nodes/{node_id}/user-paths"),
     ("POST", "/api/v1/nodes/{node_id}/files/accept"),
     ("POST", "/api/v1/auth/mfa/enrol"),
     ("POST", "/api/v1/users/invite"),

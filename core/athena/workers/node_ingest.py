@@ -140,7 +140,11 @@ def _dispatch(
                 session, asset=asset, run=run, data=data, tool_version=tool_version
             )
         case "list_agent_configs":
-            return host_state.agent_configs(session, asset=asset, run=run, data=data)
+            node = session.get(Node, node_id) if node_id else None
+            return host_state.agent_configs(
+                session, asset=asset, run=run, data=data,
+                user_paths=node.user_paths if node is not None else None,
+            )
         case "list_binaries":
             return host_state.binaries(session, asset=asset, run=run, data=data)
         case "list_auth_events":
