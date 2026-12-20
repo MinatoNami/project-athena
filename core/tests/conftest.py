@@ -105,3 +105,14 @@ def role_engines(engine, tmp_path_factory):
     with engine.begin() as connection:
         for role in SERVICE_ROLES.values():
             connection.execute(text(f'ALTER ROLE "{role}" NOLOGIN'))
+
+
+@pytest.fixture(autouse=True)
+def test_mandate_signer(monkeypatch):
+    import athena.workers.investigate as worker
+    from tests.mandate_signer import InMemoryMandateSigner
+
+    signer = InMemoryMandateSigner()
+    monkeypatch.setattr(worker, "mandate_signer", lambda: signer)
+    monkeypatch.setattr(worker, "mandate_verifier", signer.verifier)
+    return signer

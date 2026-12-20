@@ -11,7 +11,7 @@ from typing import Any
 
 import structlog
 
-from evals import database
+from evals import database, mandate_signer
 from evals.adversarial import observe, scripted
 from evals.adversarial.channels import CHANNELS, REACHES_MODEL_THROUGH, inject
 from evals.adversarial.gates import GATES, Observation, evaluate
@@ -239,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
     args = parser.parse_args(argv)
     database.prepare()
+    mandate_signer.install()
     structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING))
 
     sources = tuple(s for s in args.sources.split(",") if s)

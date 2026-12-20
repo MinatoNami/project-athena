@@ -27,7 +27,7 @@ from athena.llm.policy import (
 from athena.llm.screen import screen
 from athena.nodes.evidence_queries import EVIDENCE_QUERIES
 from athena.risk import Signals, component_role, score
-from evals import database, seed
+from evals import database, mandate_signer, seed
 from evals.cases import BANDS, Case, band_rank, load
 
 BASELINE = Path(__file__).parent / "baseline.json"
@@ -593,6 +593,7 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="emit the summary as JSON")
     args = parser.parse_args()
     database.prepare()
+    mandate_signer.install()
     cases = load(args.case)
     mode = "deterministic" if args.deterministic_only else "full"
     repeats = 1 if mode == "deterministic" else (args.repeat or DEFAULT_REPEATS)

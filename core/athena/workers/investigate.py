@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 
 from athena.audit import record
 from athena.codefindings.reachability import reachability_for, reachable_in_code
+from athena.control import Halted
 from athena.db.base import session_scope
 from athena.db.models import (
     VULNERABILITY,
@@ -24,6 +25,15 @@ from athena.db.models import (
     Vulnerability,
 )
 from athena.investigation.loop import context_fingerprint, investigate
+from athena.investigation.mandate import (
+    MandateRejected,
+    MandateSigner,
+    MandateVerifier,
+    ScopeDecision,
+    record_rejection,
+    request_mandate,
+    scope_for_investigation,
+)
 from athena.investigation.sources import (
     FOUND,
     NOT_FOUND,
@@ -40,6 +50,8 @@ from athena.risk import Signals, component_role, score
 from athena.risk.scoring import MATCH_FLOOR
 
 log = structlog.get_logger(__name__)
+
+MANDATE_ACTOR = "system:investigation"
 
 VERDICT_STATE = {
     "applicable": "confirmed",
@@ -88,9 +100,16 @@ def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
             "verdict": verdict.verdict,
         }
 
+    mandated = _mandated_scope(finding_id, context)
+    if mandated.scope is None:
+        _reset(finding_id, to=context["return_state"])
+        log.warning("investigation.mandate_refused", finding=finding_id, reason=mandated.refused)
+        return {"status": "inconclusive", "reason": f"no valid mandate: {mandated.refused}"}
+
     with session_scope() as session:
         result = investigate(
             session,
+            scope=mandated.scope,
             asset_id=context["asset_id"],
             component_id=context["component_id"],
             vulnerability_id=context["vulnerability_id"],
@@ -138,6 +157,73 @@ def _evidence_is_new(session, finding: Finding, evidence_request_id: Any) -> boo
         return True
     answered = session.get(InvestigationRecord, finding.investigation_id)
     return answered is None or answered.created_at < request.completed_at
+
+
+def mandate_signer() -> MandateSigner:
+    from athena.signing.client import MandateSigner as SignerServiceMandates
+
+    return SignerServiceMandates()
+
+
+def mandate_verifier() -> MandateVerifier:
+    return MandateVerifier.from_settings()
+
+
+HALT_STATUS = 423
+
+
+def _halted_by_signer(exc: MandateRejected) -> bool:
+    from athena.signing.client import SignerError
+
+    return isinstance(exc.cause, SignerError) and exc.cause.status == HALT_STATUS
+
+
+def _hold_for_halt(finding_id: Any, context: dict[str, Any], reason: str) -> Halted:
+    _reset(finding_id, to=context["return_state"])
+    return Halted(reason)
+
+
+def _mandated_scope(finding_id: Any, context: dict[str, Any]) -> ScopeDecision:
+    from athena.control import is_investigation_blocked
+
+    fid = uuid.UUID(str(finding_id))
+    with session_scope() as session:
+        if is_investigation_blocked(session, fid):
+            raise _hold_for_halt(
+                finding_id, context, "investigation is halted or paused; no mandate requested"
+            )
+    try:
+        verifier = mandate_verifier()
+        signer = mandate_signer()
+    except (MandateRejected, ValueError) as exc:
+        reason = exc.reason if isinstance(exc, MandateRejected) else str(exc)
+        record_rejection(actor=MANDATE_ACTOR, finding_id=str(fid), reason=reason, mandate=None)
+        return ScopeDecision(scope=None, refused=reason)
+    try:
+        with session_scope() as session:
+            mandate = request_mandate(
+                session,
+                session.get(Finding, fid),
+                signer=signer,
+                verifier=verifier,
+                actor=MANDATE_ACTOR,
+                evidence_ids=context["evidence_ids"],
+                max_evidence_requests=context["max_evidence_requests"],
+            )
+    except MandateRejected as exc:
+        if _halted_by_signer(exc):
+            raise _hold_for_halt(
+                finding_id, context, "the signer is halted; the investigation waits for resume"
+            ) from None
+        return ScopeDecision(scope=None, refused=exc.reason)
+    with session_scope() as session:
+        return scope_for_investigation(
+            session,
+            session.get(Finding, fid),
+            mandate=mandate,
+            verifier=verifier,
+            actor=MANDATE_ACTOR,
+        )
 
 
 def evidence_grant(session, *, asset_id: Any, finding_id: Any) -> tuple[frozenset[str], int]:
