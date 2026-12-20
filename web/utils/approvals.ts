@@ -157,6 +157,49 @@ export function diffLines(diff: string | null | undefined, limit = 4000): DiffLi
   })
 }
 
+export const DIFF_CHAR_CAP = 200_000
+export const DIFF_LINE_CAP = 4000
+
+export interface CappedDiff {
+  lines: DiffLine[]
+  truncated: boolean
+  shownChars: number
+  totalChars: number
+}
+
+export function proposalDiffText(proposal: Pick<Proposal, 'change_record' | 'diff'> | null | undefined): string {
+  if (!proposal) return ''
+  const fromParameters = proposal.change_record?.parameters?.diff
+  if (typeof fromParameters === 'string' && fromParameters) return fromParameters
+  return typeof proposal.diff === 'string' ? proposal.diff : ''
+}
+
+export function capDiff(
+  diff: string | null | undefined,
+  maxChars = DIFF_CHAR_CAP,
+  maxLines = DIFF_LINE_CAP,
+): CappedDiff {
+  const text = typeof diff === 'string' ? diff : ''
+  let shown = text
+  let truncated = false
+  if (shown.length > maxChars) {
+    const cut = shown.lastIndexOf('\n', maxChars)
+    shown = shown.slice(0, cut > 0 ? cut + 1 : maxChars)
+    truncated = true
+  }
+  const all = diffLines(shown, Number.MAX_SAFE_INTEGER)
+  if (all.length > maxLines) truncated = true
+  const lines = all.slice(0, maxLines)
+  const shownChars = truncated ? lines.reduce((sum, line) => sum + line.text.length + 1, 0) : text.length
+  return { lines, truncated, shownChars: Math.min(shownChars, text.length), totalChars: text.length }
+}
+
+export function parametersWithoutDiff(parameters: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!parameters) return {}
+  const { diff: _diff, ...rest } = parameters
+  return rest
+}
+
 export function canApprove(me: { id?: string; role?: unknown } | null | undefined, proposal: Proposal): boolean {
   if (!me || (me.role !== 'approver' && me.role !== 'admin')) return false
   if (proposal.change_record.requester_id && proposal.change_record.requester_id === me.id) return false

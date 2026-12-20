@@ -202,8 +202,11 @@ def test_locations_and_grant_scope(monkeypatch):
     scope = grant_scope("github.com/acme/app", Settings())
     assert scope.egress == ("api.github.com",)
     assert scope.credentials == ("forge.github.com",)
-    with pytest.raises(ValueError, match="GitHub forges only"):
-        grant_scope("gitlab.com/acme/app", Settings())
+    gitlab = grant_scope("gitlab.com/group/sub/app", Settings())
+    assert gitlab.egress == ("gitlab.com",)
+    assert gitlab.credentials == ("forge.gitlab.com",)
+    with pytest.raises(ValueError, match="not a configured forge"):
+        grant_scope("bitbucket.org/acme/app", Settings())
 
 
 def test_the_reader_is_built_only_with_a_read_token(tmp_path):
