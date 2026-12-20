@@ -814,3 +814,65 @@ class CodeFinding(Base):
     __table_args__ = (
         UniqueConstraint("asset_id", "fingerprint", name="uq_code_finding_identity"),
     )
+
+
+INDICATOR_TYPES = ("ipv4", "ipv6", "domain", "url", "md5", "sha1", "sha256", "email", "process")
+
+
+class Indicator(Base):
+    __tablename__ = "indicator"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    valid_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    asserted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    attack_ids: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, default=list)
+    labels: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, default=list)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_reason: Mapped[str | None] = mapped_column(Text)
+    content_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    first_seen: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("source", "source_ref", "type", "value", name="indicator_identity_uniq"),
+    )
+
+
+class IndicatorMatch(Base):
+    __tablename__ = "indicator_match"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    indicator_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("indicator.id"), nullable=False
+    )
+    evidence_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    finding_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("finding.id", ondelete="SET NULL")
+    )
+    raised_finding: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    observable_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    observable_value: Mapped[str] = mapped_column(Text, nullable=False)
+    match_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    confidence: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    matched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retracted_reason: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "indicator_id", "evidence_ref", "observable_value", name="indicator_match_uniq"
+        ),
+    )
