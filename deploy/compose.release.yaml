@@ -5,6 +5,8 @@ services:
     image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
   worker:
     image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
+  sandbox-runner:
+    image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
   scheduler:
     image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
   executor:
