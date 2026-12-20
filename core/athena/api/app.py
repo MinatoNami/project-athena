@@ -12,6 +12,7 @@ from athena import __version__
 from athena.api.deps import REQUEST_SESSION_ATTR
 from athena.api.events import broker
 from athena.api.idempotency import idempotent
+from athena.api.ratelimit import install as install_rate_limits
 from athena.api.routers import (
     assets,
     audit,
@@ -50,6 +51,7 @@ def create_app() -> FastAPI:
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
     )
+    install_rate_limits(app.state)
 
     @app.middleware("http")
     async def transaction(request: Request, call_next):

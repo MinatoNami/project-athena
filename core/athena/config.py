@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     mfa_lockout_failures: int = 5
     mfa_lockout_window_seconds: int = 900
     single_use_credential_ttl_hours: int = 72
+    auth_rate_limit_attempts: int = Field(default=20, ge=1)
+    auth_rate_limit_window_seconds: int = Field(default=300, ge=1)
+    trusted_proxies: str = ""
 
     worker_concurrency: int = 4
     job_lease_seconds: int = 300
