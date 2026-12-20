@@ -10,6 +10,7 @@ SCAN_KIND_TO_FINDING_KIND = {
     "secret": "secret",
     "misconfiguration": "misconfiguration",
     STARTUP_HOOK: "misconfiguration",
+    "malicious_package": "malicious_package",
 }
 
 

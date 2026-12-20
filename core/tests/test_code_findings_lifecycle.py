@@ -67,6 +67,7 @@ def test_scan_kinds_map_to_finding_kinds():
     assert finding_kind_for(_obs("misconfiguration")) == "misconfiguration"
     assert finding_kind_for(_obs("startup-hook")) == "misconfiguration"
     assert finding_kind_for(_obs("startup-hook", known_bad="x")) == "malicious_package"
+    assert finding_kind_for(_obs("malicious_package")) == "malicious_package"
     with pytest.raises(ValueError):
         finding_kind_for(_obs("vulnerability"))
     with pytest.raises(ValueError):
@@ -124,6 +125,25 @@ def test_a_scan_only_resolves_its_own_tool(session, repo):
     assert _scan(session, repo, [], tool="gitleaks-history")["resolved"] == 1
     states = {f.detail["code"]["tool"]: f.state for f in _findings(session, repo)}
     assert states == {"gitleaks": "discovered", "gitleaks-history": "resolved"}
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_code_scan_never_resolves_findings_it_did_not_record(session, repo):
+    from athena.findings.kinds import FindingSpec, record_finding
+
+    other, _ = record_finding(
+        session,
+        FindingSpec(
+            kind="misconfiguration",
+            subject=Subject(asset_id=repo.id),
+            key="file-integrity:/etc/passwd",
+            title="changed",
+            severity="medium",
+        ),
+    )
+    _scan(session, repo, [], kind="startup-hook", tool="athena-pth")
+    _scan(session, repo, [], kind="misconfiguration", tool="trivy")
+    assert other.state == "discovered"
 
 
 @pytest.mark.usefixtures("engine")
