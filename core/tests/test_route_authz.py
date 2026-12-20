@@ -27,6 +27,7 @@ UNAUTHENTICATED_ROUTES = {
     ("POST", "/api/v1/nodes/enrol"),
     ("GET", "/api/v1/nodes/tasks"),
     ("POST", "/api/v1/nodes/results"),
+    ("POST", "/api/v1/telemetry/node/batches"),
 }
 
 STEP_UP_ROUTES = {
@@ -211,6 +212,7 @@ READ_ROUTES = [
     "/api/v1/control",
     "/api/v1/runtime-policies",
     "/api/v1/indicators",
+    "/api/v1/telemetry/sources",
 ]
 
 DENIED_ONLY_ROUTES = ["/api/v1/events"]

@@ -187,6 +187,12 @@ class Settings(BaseSettings):
     environment: str = Field(default="production")
     shirudo_lab: bool = False
 
+    telemetry_retention_days: int = Field(default=14, ge=1, le=90)
+    telemetry_source_daily_budget: int = Field(default=1_000_000, ge=1)
+    telemetry_coverage_bucket_seconds: int = Field(default=300, ge=60, le=3600)
+    telemetry_max_future_skew_seconds: int = Field(default=600, ge=0, le=86_400)
+    telemetry_batch_max_records: int = Field(default=5000, ge=1, le=50_000)
+
     @model_validator(mode="after")
     def _resolve_secret_files(self) -> Settings:
         self.db_password = self.db_password or _read_secret_file(self.db_password_file)

@@ -33,6 +33,7 @@ from athena.api.routers import (
     notify_channels,
     runtime_policies,
     suppressions,
+    telemetry,
     users,
 )
 
@@ -94,6 +95,7 @@ def create_app() -> FastAPI:
         closeout.router,
         indicators.router,
         cloud.router,
+        telemetry.router,
     ):
         app.include_router(r, prefix="/api/v1")
 

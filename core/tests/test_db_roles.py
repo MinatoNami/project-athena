@@ -483,3 +483,58 @@ def test_only_the_worker_writes_indicators(role_engines, role):
 def test_the_api_reads_indicators_and_matches(role_engines):
     _allowed(role_engines[API], "SELECT 1 FROM indicator LIMIT 1")
     _allowed(role_engines[API], "SELECT 1 FROM indicator_match LIMIT 1")
+
+
+def test_only_the_worker_may_create_or_drop_telemetry_partitions(role_engines, engine):
+    today = datetime.now(UTC).date()
+    for role in (API, SCHEDULER, SIGNER, EXECUTOR, EGRESS_PROXY):
+        _denied(role_engines[role], "SELECT telemetry_ensure_partition(:d)", {"d": today})
+        _denied(
+            role_engines[role],
+            "SELECT telemetry_drop_partitions_before(:d)",
+            {"d": today - timedelta(days=400)},
+        )
+    with role_engines[WORKER].connect() as connection:
+        name = connection.execute(
+            text("SELECT telemetry_ensure_partition(:d)"), {"d": today}
+        ).scalar_one()
+        connection.commit()
+    assert name == f"telemetry_event_{today:%Y%m%d}"
+    with engine.connect() as connection:
+        public = connection.execute(
+            text(
+                "SELECT bool_or(has_function_privilege('public', p.oid, 'EXECUTE')) "
+                "FROM pg_proc p WHERE p.proname LIKE 'telemetry_%'"
+            )
+        ).scalar_one()
+    assert public is False
+
+
+@pytest.mark.parametrize(
+    ("role", "statement"),
+    [
+        (WORKER, "CREATE TABLE telemetry_part.smuggled (id int)"),
+        (WORKER, "DROP TABLE telemetry_event"),
+        (WORKER, "DELETE FROM telemetry_event"),
+        (
+            WORKER,
+            "INSERT INTO telemetry_batch (id, source_id, format, records, record_count, "
+            "received_by) VALUES (gen_random_uuid(), 's', 'tetragon', '[]', 0, 'x')",
+        ),
+        (API, "INSERT INTO telemetry_source (source_id, format) VALUES ('s', 'tetragon')"),
+        (API, "UPDATE telemetry_source SET accepted = 0"),
+        (API, "DELETE FROM telemetry_coverage"),
+        (SCHEDULER, "SELECT 1 FROM telemetry_event LIMIT 1"),
+    ],
+)
+def test_telemetry_tables_follow_least_privilege(role_engines, role, statement):
+    _denied(role_engines[role], statement)
+
+
+def test_the_api_stages_batches_and_reads_events(role_engines):
+    _allowed(
+        role_engines[API],
+        "INSERT INTO telemetry_batch (id, source_id, format, records, record_count, received_by) "
+        "VALUES (gen_random_uuid(), 's', 'tetragon', '[]', 0, 'x') RETURNING id",
+    )
+    _allowed(role_engines[API], "SELECT id FROM telemetry_event LIMIT 1")

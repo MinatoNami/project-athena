@@ -23,7 +23,14 @@ MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 API_PREFIX = "/api/v1/"
 REPLAY_WITHHELD_HEADER = "X-Athena-Secret-Response"
 EXCLUDED_PREFIXES = ("/api/v1/auth/login", "/api/v1/auth/bootstrap")
-AGENT_PATHS = frozenset({"/api/v1/nodes/enrol", "/api/v1/nodes/tasks", "/api/v1/nodes/results"})
+AGENT_PATHS = frozenset(
+    {
+        "/api/v1/nodes/enrol",
+        "/api/v1/nodes/tasks",
+        "/api/v1/nodes/results",
+        "/api/v1/telemetry/node/batches",
+    }
+)
 
 
 def applies_to(request: Request) -> bool:
