@@ -86,7 +86,9 @@ def _qualifier_rank(value: str) -> tuple[int, str]:
 def _kind_rank(token: _Token) -> int:
     if not token.numeric:
         return 0
-    return 2 if token.separator == DOT else 1
+    if token.value == 0:
+        return 1
+    return 3 if token.separator == DOT else 2
 
 
 def _sign(a: object, b: object) -> int:
@@ -96,10 +98,10 @@ def _sign(a: object, b: object) -> int:
 def _compare_tokens(a: _Token, b: _Token) -> int:
     if not a.numeric and not b.numeric:
         return _sign(_qualifier_rank(a.value), _qualifier_rank(b.value))
-    if a.numeric and b.numeric:
-        if a.separator == b.separator:
-            return _sign(a.value, b.value)
-    return _sign(_kind_rank(a), _kind_rank(b))
+    rank_a, rank_b = _kind_rank(a), _kind_rank(b)
+    if a.numeric and b.numeric and rank_a == rank_b:
+        return _sign(a.value, b.value)
+    return _sign(rank_a, rank_b)
 
 
 def _padding_for(token: _Token) -> _Token:
