@@ -298,6 +298,7 @@ def fetch_eol_product(client: httpx.Client, product: str) -> dict[str, Any]:
         raise FeedError(f"endoflife.date {product}: not JSON") from exc
     if not isinstance(body, dict):
         raise FeedError(f"endoflife.date {product}: not a JSON object")
+    return body
 
 
 NVD_CVES_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
