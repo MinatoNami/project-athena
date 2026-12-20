@@ -517,7 +517,7 @@ A scanner crash or timeout writes a partial `scan_run` with the failure recorded
 - **Ledger ownership.** The runner opens and closes the `sandbox_run` egress grant itself, as the `athena_sandbox_runner` database role. The worker role lost `INSERT` and `UPDATE` on `sandbox_run` (migration 0031), so a compromised worker cannot write itself a wider grant for the egress proxy to honour.
 - **Local mode.** Without `ATHENA_SANDBOX_RUNNER_URL`, `run_sandboxed` runs docker in-process as before. That mode is for development and tests only; the compose deployment always sets the URL and gives the worker no socket.
 
-The choice of channel is recorded in [ADR 0002](decisions/0002-sandbox-runner-channel.md).
+The choice of channel is recorded in [ADR 0010](decisions/0010-sandbox-runner-channel.md).
 
 **Egress.** A `SandboxSpec` cannot pick a network. A scanner that needs one declares an `EgressAllowlist` (purpose, subject, `host:port` destinations). The runner checks it against `ATHENA_SANDBOX_EGRESS_ALLOW` and Athena's own internal services, records a `sandbox_run`, and starts the container on the internal `athena-sandbox` network with a per-run proxy token. `egress-proxy` (`athena egress-proxy`, `core/athena/scanners/egress_proxy.py`) is the only route off that network: it permits a run's own destinations while the run is open, refuses names resolving to loopback, link-local or (for external hosts) private addresses, and records every attempt in `sandbox_connection`. Today the git clone declares its repository host and the Syft image scan declares the Docker socket proxy; every other scanner runs with no network.
 
@@ -766,7 +766,7 @@ Import linting enforces the boundaries in CI — `executor` may not import `llm`
 
 # 23. Open Questions
 
-1. **Sandbox launcher privilege.** Settled: the socket moved from `worker` to a narrow `sandbox-runner` service (§12, [ADR 0002](decisions/0002-sandbox-runner-channel.md)). The runner itself still holds a root-equivalent socket; rootless Podman or gVisor under the runner remain options to shrink it further.
+1. **Sandbox launcher privilege.** Settled: the socket moved from `worker` to a narrow `sandbox-runner` service (§12, [ADR 0010](decisions/0010-sandbox-runner-channel.md)). The runner itself still holds a root-equivalent socket; rootless Podman or gVisor under the runner remain options to shrink it further.
 2. **Reachability analysis.** Call-graph reachability for Python/JS is research-grade. Ship without it and rely on exposure and runtime signals, or restrict it to tractable ecosystems? Materially affects the `reach` factor.
 3. **Repository write access.** Direct PR creation versus diff-only in v1. Diff-only is safer and slower to adopt.
 4. **Minimum viable local model.** Determines whether `local_only` is a real product or a checkbox. Must be measured against the corpus.

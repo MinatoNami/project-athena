@@ -1,4 +1,4 @@
-# 0002 — A sandbox runner reached over a signed HTTP channel
+# 0010 — A sandbox runner reached over a signed HTTP channel
 
 **Status:** Accepted · **Date:** 21 December 2026
 **Related:** [Security Agent Implementation Plan](../SECURITY_AGENT_PLAN.md), item S.1 · [Technical Design](../TECHNICAL_DESIGN.md) §12, §18, §23
