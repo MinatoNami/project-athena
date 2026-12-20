@@ -1,6 +1,6 @@
 # Athena as a general security agent: implementation plan
 
-**Status:** Draft · **Version:** 0.3 · **Date:** 28 November 2026
+**Status:** Draft · **Version:** 0.4 · **Date:** 21 December 2026
 **Related:** [Research, Nov 2026](RESEARCH_2026-11.md) · [PRD](../Athena%20—%20Product%20Requirements%20Document.md) · [Technical Design](TECHNICAL_DESIGN.md) · [Milestones](MILESTONES.md)
 
 ---
@@ -113,7 +113,7 @@ Extension patterns used below:
   - A replayed key returns the original response.
   - Break-glass writes an audit entry.
 - **Done when:** two users with different roles exist, and one cannot approve their own request.
-- **Status, 28 November 2026:** **Partial.** Route roles and step-up are done: 9c6e747, a3ba2f9, 5ed85db, ce4b85c, 48afb8b, a2f790f. TOTP (b7d200d), break-glass (7d07b91), user management (e0ace1f, cf23d01) and BFF CSRF protection (f3bce6c) have landed. `Idempotency-Key` replay landed in 2cc4556, 90bd1f9 and 1bf6189. An independent review then led to five fixes: a TOTP failure lockout (49a9c7c), ASCII-only codes (5733e89), a last-admin guard (1f5c5ba), invite expiry (282a419) and a safe 0021 downgrade (6957176). A second review hardened these paths. `Idempotency-Key` now reserves the key before the handler runs, so an overlapping or post-crash retry gets 409 and never re-executes; credential-bearing responses (invite, MFA enrolment, enrol tokens) are never stored; the query string is part of the fingerprint; and human node mutations replay while agent endpoints stay outside. MFA checks and login take the account's row lock before the lockout count and the password check. Open: the self-approval check, which needs the approvals of 1.1, and IP-level rate limiting in front of login.
+- **Status, 28 November 2026:** **Partial.** Route roles and step-up are done: 9c6e747, a3ba2f9, 5ed85db, ce4b85c, 48afb8b, a2f790f. TOTP (b7d200d), break-glass (7d07b91), user management (e0ace1f, cf23d01) and BFF CSRF protection (f3bce6c) have landed. `Idempotency-Key` replay landed in 2cc4556, 90bd1f9 and 1bf6189. An independent review then led to five fixes: a TOTP failure lockout (49a9c7c), ASCII-only codes (5733e89), a last-admin guard (1f5c5ba), invite expiry (282a419) and a safe 0021 downgrade (6957176). A second review hardened these paths. `Idempotency-Key` now reserves the key before the handler runs, so an overlapping or post-crash retry gets 409 and never re-executes; credential-bearing responses (invite, MFA enrolment, enrol tokens) are never stored; the query string is part of the fingerprint; and human node mutations replay while agent endpoints stay outside. MFA checks and login take the account's row lock before the lockout count and the password check. IP-level rate limiting landed on 21 December 2026 (0aec995, 0c553bf): login, bootstrap, step-up and MFA confirmation share a per-address sliding window that answers 429 with `Retry-After`, audits each trip once, and trusts forwarded addresses only from `ATHENA_TRUSTED_PROXIES`; the BFF always sends the client address it observed. The limiter is in-process, so each additional API process gets its own budget. Open: the self-approval check, which needs the approvals of 1.1.
 
 **0.2 Allowlist the jobs API.**
 
@@ -127,7 +127,7 @@ Extension patterns used below:
 - **Build:**
   - Give each service its own role: migrate (owner), api, worker, scheduler, signer and executor. Only migrate can alter tables or triggers, and every role gets only the DML it needs. `audit_event` is append-only for all of them: SELECT and INSERT, never UPDATE, DELETE or TRUNCATE. SELECT is required because `record()` reads the chain head (`core/athena/audit/chain.py:44`) and the audit routes and `verify_chain()` read the table (`core/athena/api/routers/audit.py`). Roles that only append, such as the executor, may instead get a narrow `SECURITY DEFINER` append function with no direct table access.
   - Create the roles in the migrate step or `deploy/deploy.sh`, not a Postgres init script, because init scripts run only on an empty volume.
-  - On existing installs the conditional grants in `core/athena/db/migrations/versions/0003_executor_role.py` already ran as no-ops, and 0003 grants only SELECT on `job` and INSERT on `audit_event` anyway. So migration `0022_roles_and_grants` re-grants explicitly, including SELECT and UPDATE on the new grants table.
+  - On existing installs the conditional grants in `core/athena/db/migrations/versions/0003_executor_role.py` already ran as no-ops, and 0003 grants only SELECT on `job` and INSERT on `audit_event` anyway. So migration `0024_roles_and_grants` re-grants explicitly, including SELECT and UPDATE on the new grants table.
 - **Touch:** `deploy/compose.yaml` (per-service credentials), `deploy/scripts/gen-secrets.sh`, and `athena doctor` failing when a role is missing.
 - **Tests:** connecting as each role, forbidden statements fail; for example, api cannot `DROP TRIGGER`, and the executor cannot write `finding`. Under the deployed roles, audit appends succeed, `GET /audit` and `GET /audit/verify` pass, and `UPDATE` and `DELETE` on `audit_event` are denied.
 - **Status, 28 November 2026:** **Not started.** Core still connects as the Postgres superuser.
@@ -168,7 +168,7 @@ Extension patterns used below:
 - Only the signer references the private-key paths.
 - The investigation registry stays read-only. Strengthen `core/tests/test_investigation.py`, which checks only names today, to run every tool inside a read-only transaction with outbound network blocked and assert no writes and no remote calls.
 
-**Status, 28 November 2026:** **Partial.** The executor-side checks (3c0793b) and the registry's read-only behaviour (8b66132) are done. Open: the approval and remediation import checks, and the private-key path check, which waits for the signer in 0.4.
+**Status, 21 December 2026:** **Partial.** The executor-side checks (3c0793b), the registry's read-only behaviour (8b66132), and the approval and remediation import checks (bd40458), which follow imports transitively and pick up future approval modules by name, are done. Open: the private-key path check, which waits for the signer in 0.4.
 
 **0.7 Kill switch and pause.**
 
@@ -196,7 +196,7 @@ Extension patterns used below:
 
 **0.10 Sandbox egress.** Give each networked sandbox (the git clone and the Syft image scan) an explicit egress allowlist and record its connections. Any later networked scanner must follow the same pattern.
 
-**Status, 28 November 2026:** **Not started.**
+**Status, 21 December 2026:** **Done in code and tests:** 790132c, e96d5c8. A sandbox has no network unless its spec declares an `EgressAllowlist`; `run_sandboxed` checks the destinations against `ATHENA_SANDBOX_EGRESS_ALLOW`, writes a `sandbox_run` row (migration 0025) and starts the container on the internal `athena-sandbox` network, where the `egress-proxy` service admits only that run's destinations and logs every attempt to `sandbox_connection`. Git clones reach only their repository host over https; ssh clone URLs and private-address Git servers are refused. Open: a live Docker run, including whether Syft's Docker client honours the proxy; an API and view for the connection log.
 
 ### Phase 1: Close the trust loop
 
@@ -260,6 +260,8 @@ Extension patterns used below:
 
 **1.5 Outbound notifications and ticketing.** Add Slack, Telegram, email and webhook channels to `core/athena/notify/service.py`, which is in-app only today, so approvers are reached. Add ticket creation through a connector. Messages carry ids and links only, never secrets or untrusted text.
 
+**Status, 21 December 2026:** **Partial:** a13ab11, be442ae, 9cc5e85. Slack, Telegram, email and signed-webhook channels with secrets sealed in `notification_channel` (migration 0026), admin step-up routes, a retrying `notify.deliver` job with a delivery log, host-pinned https egress, an ids-only message builder, a generic signed-webhook ticket connector, and an admin page. Open: Jira and ServiceNow connectors, recording the external ticket id, digests on outbound channels, refusing webhook hosts that resolve to private addresses, and a network-layer egress allowlist.
+
 ### Phase 2: Identify breadth, low risk (in parallel with Phase 1)
 
 **2.1 A generic finding model.**
@@ -274,6 +276,8 @@ Extension patterns used below:
 - **Touch:** migration `0027_finding_kinds`, `core/athena/db/models.py`, `core/athena/findings/query.py`, `core/athena/correlation/engine.py`, `core/athena/codefindings/service.py`.
 - **Tests:** existing correlation, findings-query and source-withdrawal tests pass unchanged; a fingerprint round trip for each kind; validation against the pinned OCSF schema.
 - **Risks:** `finding` is touched everywhere. Existing queries filter `kind = 'vulnerability'` until each caller is migrated.
+
+**Status, 21 December 2026:** **Partial:** d8559ea, d66cdab. `finding.kind`, `class_uid`, subject columns and per-kind fingerprints landed in migration 0027, with a CHECK that keeps the vulnerability columns required for vulnerabilities; every vulnerability query filters on kind explicitly; `GET /export/ocsf` exports OCSF 1.10 JSON. Open: moving `code_finding` into this lifecycle, producers and views for the new kinds, and checking the OCSF field names against the pinned 1.10 schema.
 
 **2.2 Vulnerability intel breadth.**
 
@@ -294,6 +298,8 @@ Extension patterns used below:
   - CSAF 2.1 is not yet an OASIS Standard, so keep the 2.0 parser.
   - Vulnerability-Lookup is AGPL and its upgrade migrations are breaking.
 
+**Status, 21 December 2026:** **Partial:** 6aea7ea, e3916b2, 0de5e0d, c8023cc, 972416f. CSAF 2.0 and 2.1 ingestion (provider discovery, ROLIE and `changes.csv`, rpm ranges per release, withdrawal of revoked 2.1 documents, providers from `ATHENA_CSAF_PROVIDERS`), the node now reports rpm epochs, and 38 new version vectors, one of which fixed Java update-number ordering. No migration was needed. Open: Vulnerability-Lookup aliases, CISA ADP from CVE Services, end-of-life findings, an NVD feed, retracting CSAF 2.0 documents that disappear, checking `.sha256` and `.asc` signatures, and EUS hosts also matching mainline ranges.
+
 **2.3 Read-only node collectors.**
 
 - **Build:**
@@ -304,6 +310,8 @@ Extension patterns used below:
 - **The /home limit:** the unit's `ProtectHome` hides `/home`, so per-user configs are invisible. By default, collect system-wide paths only. An operator can opt a host in to listed per-user paths through a systemd drop-in granting read-only access to exactly those paths. That widens what the agent can read, so it is recorded on the node's enrolment.
 - **Touch:** `node/internal/collect/collect.go`, `CAPABILITIES`, `COLLECTION_ORDER`, `_dispatch`, and migration `0029_host_state`.
 - **Tests:** Go fixture tests; `core/tests/test_node_ingest.py`; the CI no-shell grep still passes.
+
+**Status, 21 December 2026:** **Partial:** dbcb28a, 97884e9, 37c78d7. Processes, services, file integrity, `.pth` files (classified as code findings), agent and MCP configs (names and hashes only), ELF build IDs and auth events are collected with fixed arguments and stored in migration 0029; only a complete run replaces a host's rows. Open: the journal drop-in for auth events, the per-user opt-in, an API and views for host state, and findings for integrity changes.
 
 **2.4 Supply-chain detections.**
 
@@ -360,10 +368,14 @@ Extension patterns used below:
 
 **3.3 ATR pre-filter.** Run pinned Agent Threat Rules over advisory text, scanner output, tool results and event payloads before they reach the loop, in a new `core/athena/llm/screen.py` called where `core/athena/investigation/loop.py` quotes untrusted text. A match is a signal and an audit entry, never a verdict. Watch for false positives: v4.3.1 narrowed 13 rules.
 
+**Status, 21 December 2026:** **Partial:** c725883, 39ceb94, 5bf422b. `core/athena/llm/screen.py` checks untrusted text against a pinned Athena rule set with linear-time patterns and input caps; a match is audited as `UNTRUSTED_TEXT_FLAGGED` and sets the system-only `untrusted_instructions` signal, which never changes the score or verdict. Open: adopting Agent Threat Rules once its licence is confirmed, and screening event payloads (5.1).
+
 **3.4 Deterministic tool-call and evidence policy.**
 
 - **Build:** CEL expressions over the tool name, its arguments, its results and the mandate, checked before every tool call and every evidence request, in `core/athena/llm/policy.py` and the dispatch in `core/athena/investigation/loop.py`. This is the NeMo Guardrails 0.25 tool-rail pattern. An LLM judge is advisory only, per NIST's tenet that keeps policy apart from reasoning.
 - **Tests:** out-of-scope calls are denied; model-supplied arguments cannot widen scope.
+
+**Status, 21 December 2026:** **Partial:** 39ceb94. `core/athena/llm/policy.py` checks every tool call before dispatch: tool allowed, arguments well formed, ids within a scope built only from the loop's own parameters, and call budgets. A denied call is never run, is audited as `TOOL_CALL_DENIED` and returns to the model as a refusal. Open: CEL as the policy language, the evidence-request policy (3.1) and mandate input (3.5).
 
 **3.5 A mandate for each investigation.** Each investigation gets a mandate: finding id, asset scope, allowed tools and evidence ids, budget and expiry.
 
@@ -468,8 +480,8 @@ Extension patterns used below:
 ### Track S: Self-protection (throughout)
 
 - **S.1 A dedicated sandbox runner.** The worker's read-write Docker socket (`deploy/compose.yaml`, line 94) exists only for `docker run` and `docker pull` in `core/athena/scanners/sandbox.py`. Image reads already go through the read-only proxy, which cannot launch containers (`POST: 0`). A sandbox-runner service takes the socket and exposes one narrow API: run a validated `SandboxSpec` with a pinned digest, an allowlisted network, no privileged mode and no host mounts. The worker loses the socket. This is M8's sandbox-launcher privilege reduction.
-- **S.2 Self-scan.** Athena scans its own repository, images and dependencies on every release. A KEV-listed or malicious hit fails the release.
-- **S.3 SLSA and Sigstore.** SLSA provenance and Sigstore signing for the images and the node binary. Verify them in `deploy/deploy.sh` and `deploy/node/install-node.sh`.
+- **S.2 Self-scan.** Athena scans its own repository, images and dependencies on every release. A KEV-listed or malicious hit fails the release. **Status, 21 December 2026: Done in CI** (3836321): `self-scan.yml` runs OSV-Scanner and Trivy on pull requests, main, daily and releases, gated by `.github/scripts/self_scan_gate.py` with an expiring allowlist; not yet run in GitHub Actions.
+- **S.3 SLSA and Sigstore.** SLSA provenance and Sigstore signing for the images and the node binary. Verify them in `deploy/deploy.sh` and `deploy/node/install-node.sh`. **Status, 21 December 2026: Partial** (42330e6, cad4ee2): a tag-triggered release signs images and the node binary keylessly with provenance, the identity is pinned in `deploy/release-identity.env`, and `deploy.sh --release` and `install-node.sh` verify before use, failing closed unless `--skip-verify REASON` is given and logged. Open: multi-arch images, provenance checks in node install, and a first run in GitHub Actions.
 - **S.4 Behavioural baselines for Athena's own agents.** Build them from the audit chain and egress log: tool mix, model calls, evidence and grant requests, and egress destinations. Drift raises an alert, and optionally a pause (0.7).
 - **S.5 Evaluate OpenShell** (CNCF Sandbox, secondary source) for confining LLM tool execution. Record the decision.
 
