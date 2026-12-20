@@ -446,6 +446,13 @@ def test_maven_dotted_and_hyphenated_qualifiers_do_not_form_a_cycle() -> None:
     assert compare("maven", "1.sp", "1-alpha") == 1
 
 
+def test_maven_a_dotted_qualifier_before_more_tokens_stays_at_its_level() -> None:
+    assert compare("maven", "1.alpha.1", "1-alpha") == -1
+    assert compare("maven", "1-alpha", "1.alpha.1") == 1
+    assert in_affected_range("maven", "1.alpha.1", introduced="0", fixed="1-alpha")
+    assert not in_affected_range("maven", "1-alpha", introduced="0", fixed="1-alpha")
+
+
 def test_maven_range_with_a_dotted_qualifier_as_the_fixed_boundary() -> None:
     assert in_affected_range("maven", "1-alpha", introduced="0", fixed="1.sp")
     assert in_affected_range("maven", "1", introduced="0", fixed="1.sp")

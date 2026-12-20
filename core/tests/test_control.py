@@ -495,6 +495,49 @@ def test_cancel_closes_a_follow_up_job_a_worker_already_claimed(session, finding
     assert claim(session, kinds=["triage.finding"]) is None
 
 
+def test_triage_in_flight_during_cancel_and_resume_records_nothing_and_keeps_the_cancelled_job(
+    session, sweep_ready, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import athena.investigation.triage as triage_module
+    from athena.db.base import session_scope
+    from athena.db.models import Finding, Job
+    from athena.workers import worker
+
+    finding = sweep_ready
+    triage_job = _triage_job(session, finding.id)
+    session.commit()
+    claimed = claim(session, kinds=["triage.finding"])
+    assert claimed is not None and claimed.id == triage_job
+    session.commit()
+
+    def cancel_then_resume(_facts):
+        with session_scope() as other:
+            cancel_investigation(other, finding.id)
+            pause_investigation(other, finding.id, actor="test")
+        with session_scope() as other:
+            resume_investigation(other, finding.id)
+        return SimpleNamespace(
+            disposition="investigate", reason="r", confidence=0.9, forced=False, tokens=0
+        )
+
+    monkeypatch.setattr(triage_module, "triage", cancel_then_resume)
+    monkeypatch.setattr(worker, "claim", lambda _session: session.get(Job, triage_job))
+    worker._run_one()
+
+    session.expire_all()
+    job = session.get(Job, triage_job)
+    assert job.succeeded is False and job.last_error == "cancelled"
+    assert session.get(Finding, finding.id).triage_disposition is None
+    assert (
+        session.execute(
+            text("SELECT count(*) FROM job WHERE kind = 'investigate.finding'")
+        ).scalar()
+        == 0
+    )
+
+
 def test_cancel_removes_a_triage_job_that_is_still_uncommitted_when_cancel_starts(
     session, finding
 ):

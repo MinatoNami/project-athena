@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from athena.audit import record
 from athena.db.base import session_scope
@@ -520,6 +520,14 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
         lock_controls(session, exclusive=False)
         if is_investigation_blocked(session, finding.id):
             raise Halted("investigation was halted or paused during triage; verdict not recorded")
+        job_id = payload.get("job_id")
+        if job_id is not None:
+            closed = session.execute(
+                text("SELECT 1 FROM job WHERE id = :id AND finished_at IS NOT NULL"),
+                {"id": job_id},
+            ).first()
+            if closed is not None:
+                return {"status": "cancelled"}
 
         finding.triage_disposition = outcome.disposition
         finding.triage_reason = outcome.reason

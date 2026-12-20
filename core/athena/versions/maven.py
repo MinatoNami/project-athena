@@ -78,7 +78,12 @@ def _parse(version: str) -> _List:
         if end == start:
             return _Int(0)
         item = _item(is_digit, text[start:end], False)
-        if isinstance(item, _Str) and start > 0 and text[start - 1] == ".":
+        if (
+            isinstance(item, _Str)
+            and end == len(text)
+            and not is_digit
+            and current.items
+        ):
             return _List([item])
         return item
 

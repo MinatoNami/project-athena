@@ -52,6 +52,8 @@ def _run_one() -> bool:
         if job is None:
             return False
         job_id, kind, payload = job.id, job.kind, dict(job.payload)
+        if kind == "triage.finding":
+            payload["job_id"] = str(job_id)
 
     log.info("job.start", job_id=job_id, kind=kind)
     started = time.monotonic()

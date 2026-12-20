@@ -106,6 +106,8 @@ def finish(
     result: dict[str, Any] | None = None,
     error: str | None = None,
 ) -> None:
+    if job.finished_at is not None:
+        return
     if succeeded or job.attempts >= job.max_attempts:
         job.finished_at = datetime.now(UTC)
         job.succeeded = succeeded
