@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import URL
 
 
 class ExecutorSettings(BaseSettings):
@@ -16,8 +17,25 @@ class ExecutorSettings(BaseSettings):
     db_user: str = "athena_executor"
     db_password_file: str | None = None
 
+    poll_interval_seconds: float = Field(default=2.0, gt=0)
+
     grant_public_key_file: str | None = None
     grant_max_lifetime_seconds: int = Field(default=900, gt=0)
+
+    def database_url(self) -> URL:
+        password = None
+        if self.db_password_file:
+            source = Path(self.db_password_file)
+            if source.exists():
+                password = source.read_text(encoding="utf-8").strip()
+        return URL.create(
+            "postgresql+psycopg",
+            username=self.db_user,
+            password=password,
+            host=self.db_host,
+            port=self.db_port,
+            database=self.db_name,
+        )
 
     @property
     def grant_public_key(self) -> bytes | None:
