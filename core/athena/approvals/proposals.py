@@ -336,6 +336,14 @@ def proposal_dict(session: Session, row: Any, *, detail: bool) -> dict[str, Any]
     else:
         out["change_record"] = {
             k: change[k]
-            for k in ("id", "action", "target", "state", "finding_id", "dry_run_digest")
+            for k in (
+                "id",
+                "action",
+                "target",
+                "state",
+                "finding_id",
+                "dry_run_digest",
+                "requester_id",
+            )
         }
     return out

@@ -164,6 +164,7 @@ def test_a_proposal_carries_evidence_and_notifies_approvers(engine, api, users):
     listed = viewer.get("/api/v1/approvals/proposals").json()["proposals"]
     assert [p["id"] for p in listed] == [proposed["id"]]
     assert listed[0]["autonomy_level"] == 1
+    assert listed[0]["change_record"]["requester_id"] == str(users["operator"][0])
     assert "evidence" not in listed[0]
     detail = viewer.get(f"/api/v1/approvals/proposals/{proposed['id']}").json()
     assert detail["evidence"] == proposed["evidence"]
