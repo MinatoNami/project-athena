@@ -327,6 +327,33 @@ def test_a_failure_before_the_replay_record_is_written_never_reruns_the_mutation
     assert _role_changes(session, target.id) == 1
 
 
+def test_a_handler_failure_with_an_unknown_commit_outcome_keeps_the_reservation(app, session):
+    from fastapi import Depends
+    from fastapi.testclient import TestClient
+
+    from athena.api.deps import can_read
+
+    calls = []
+
+    @app.post("/api/v1/lost-ack", dependencies=[Depends(can_read)])
+    def lost_ack():
+        calls.append(1)
+        raise ConnectionError("connection dropped before the commit was acknowledged")
+
+    admin = _make_user(session, "admin")
+    client = _signed_in(app, admin)
+    crashing = TestClient(app, base_url="https://testserver", raise_server_exceptions=False)
+    crashing.cookies.update(client.cookies)
+    key = str(uuid.uuid4())
+
+    first = crashing.post("/api/v1/lost-ack", headers={IDEMPOTENCY_HEADER: key})
+    assert first.status_code == 500
+    retry = crashing.post("/api/v1/lost-ack", headers={IDEMPOTENCY_HEADER: key})
+    assert retry.status_code == 409
+    assert len(calls) == 1
+    assert [row.response_status for row in _stored(session, admin.id)] == [None]
+
+
 def test_credential_responses_are_never_stored_or_replayed(app, session):
     admin = _make_user(session, "admin")
     client = _signed_in(app, admin)

@@ -190,11 +190,7 @@ async def idempotent(request: Request, call_next):
             )
         return _replay(existing.response_status, existing.response_body)
 
-    try:
-        response = await call_next(request)
-    except BaseException:
-        await run_in_threadpool(_release, user_id, key)
-        raise
+    response = await call_next(request)
     withheld = response.headers.get(REPLAY_WITHHELD_HEADER) is not None
     if response.status_code >= 500 or response.headers.get(STEP_UP_HEADER) is not None:
         await run_in_threadpool(_release, user_id, key)
