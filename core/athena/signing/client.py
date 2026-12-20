@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,15 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from athena.config import get_settings
+from athena.scanners.runner_auth import (
+    NONCE_HEADER,
+    RunnerAuthError,
+    sign_request,
+    verify_response,
+)
+from athena.signing.wire import CALLER_HEADER, RESPONSE_SIGNATURE_HEADER
+
+MIN_CALLER_SECRET_BYTES = 32
 
 
 class SignerError(RuntimeError):
@@ -35,10 +45,27 @@ def load_mandate_public_key(path: str | None = None) -> bytes | None:
     return raw
 
 
+def load_caller_secret(path: str | None) -> bytes | None:
+    if not path or not Path(path).is_file():
+        return None
+    secret = Path(path).read_bytes().strip()
+    if len(secret) < MIN_CALLER_SECRET_BYTES:
+        raise ValueError(
+            f"the signer caller secret must be at least {MIN_CALLER_SECRET_BYTES} bytes"
+        )
+    return secret
+
+
 class SignerClient:
-    def __init__(self, client: httpx.Client | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.Client | None = None,
+        *,
+        caller: str | None = None,
+        secret: bytes | None = None,
+    ) -> None:
+        settings = get_settings()
         if client is None:
-            settings = get_settings()
             client = httpx.Client(
                 base_url=settings.signer_url,
                 timeout=settings.signer_timeout_seconds,
@@ -46,12 +73,37 @@ class SignerClient:
                 trust_env=False,
             )
         self._client = client
+        self._caller = caller if caller is not None else settings.signer_caller
+        self._secret = (
+            secret if secret is not None else load_caller_secret(settings.signer_secret_file)
+        )
 
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not self._caller or not self._secret:
+            raise SignerError(503, "this service holds no signer caller credential")
+        raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        headers = sign_request(self._secret, "POST", path, raw)
+        nonce = headers[NONCE_HEADER]
+        headers[CALLER_HEADER] = self._caller
+        headers["Content-Type"] = "application/json"
         try:
-            response = self._client.post(path, json=body)
+            response = self._client.post(path, content=raw, headers=headers)
         except httpx.HTTPError as exc:
             raise SignerError(502, f"the signer is unreachable: {type(exc).__name__}") from None
+        try:
+            verify_response(
+                self._secret,
+                nonce,
+                response.status_code,
+                response.content,
+                response.headers.get(RESPONSE_SIGNATURE_HEADER),
+            )
+        except RunnerAuthError:
+            if response.status_code == 401:
+                raise SignerError(
+                    502, "the signer did not accept this service's credential"
+                ) from None
+            raise SignerError(502, "the signer's answer is not authentic") from None
         try:
             payload = response.json()
         except ValueError:
@@ -113,6 +165,14 @@ class SignerClient:
 
     def sign_mandate(self, body: bytes) -> dict[str, Any]:
         return self._post("/v1/mandates/sign", {"body": base64.b64encode(body).decode("ascii")})
+
+    def revoke_grant(
+        self, grant_id: uuid.UUID, revoker_id: uuid.UUID, reason: str
+    ) -> dict[str, Any]:
+        return self._post(
+            "/v1/grants/revoke",
+            {"grant_id": str(grant_id), "revoker_id": str(revoker_id), "reason": reason},
+        )
 
 
 class MandateSigner:

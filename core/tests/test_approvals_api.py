@@ -12,11 +12,20 @@ from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
 from athena.api import auth as A
-from athena.db.roles import API, SIGNER
+from athena.db.roles import API, EXECUTOR, SIGNER
 from athena_signer.keys import GrantKey, MandateKey
 from athena_signer.service import SignerService
 from athena_signer.webauthn import EDDSA, ES256
-from tests.signer_support import RELYING_PARTY, FakeAuthenticator, wipe_signer_state
+from tests.signer_support import (
+    API_SECRET,
+    RELYING_PARTY,
+    WORKER_SECRET,
+    FakeAuthenticator,
+    caller_authenticator,
+    drop_finding,
+    make_finding,
+    wipe_signer_state,
+)
 
 PASSWORD = "correct-horse-battery"  # noqa: S105
 
@@ -49,7 +58,9 @@ def signer_http(signer_service):
 
     from athena_signer.app import create_app as create_signer_app
 
-    return TestClient(create_signer_app(signer_service), base_url="http://signer")
+    return TestClient(
+        create_signer_app(signer_service, caller_authenticator()), base_url="http://signer"
+    )
 
 
 @pytest.fixture
@@ -65,7 +76,9 @@ def api(role_engines, monkeypatch, signer_http):
         base, "_factory", sessionmaker(bind=api_engine, expire_on_commit=False, future=True)
     )
     app = create_app()
-    app.dependency_overrides[signer_client] = lambda: SignerClient(signer_http)
+    app.dependency_overrides[signer_client] = lambda: SignerClient(
+        signer_http, caller="api", secret=API_SECRET
+    )
     return app
 
 
@@ -180,6 +193,47 @@ def test_a_change_is_requested_approved_and_granted_end_to_end(
     assert _audited(engine, "APPROVAL_SUBMITTED", f"change_record:{record['id']}") == 1
 
 
+def test_the_executor_runs_an_approved_noop_end_to_end_and_the_chain_verifies(
+    engine, role_engines, api, users, authenticators, grant_key
+):
+    from athena_executor.grants import GrantVerifier
+    from athena_executor.registry import default_registry
+    from athena_executor.service import Executor
+
+    operator = _client(api, users, "operator")
+    record = operator.post(
+        "/api/v1/change-records", json={"action": "noop", "target": "asset:fixture"}
+    ).json()
+    approver = _client(api, users, "approver")
+    challenge = approver.post(f"/api/v1/change-records/{record['id']}/approval-challenge").json()
+    granted = approver.post(
+        f"/api/v1/change-records/{record['id']}/approvals",
+        json={
+            "challenge_id": challenge["challenge_id"],
+            "credential": authenticators["approver"].assertion(challenge["challenge"]),
+        },
+    )
+    assert granted.status_code == 200, granted.text
+
+    executor = Executor(
+        role_engines[EXECUTOR], GrantVerifier(grant_key.public_key), default_registry()
+    )
+    assert executor.recover() == []
+    outcome = executor.run_once()
+
+    assert str(outcome.grant_id) == granted.json()["grant_id"]
+    assert outcome.record_state == "verified"
+    assert operator.get(f"/api/v1/change-records/{record['id']}").json()["state"] == "verified"
+    subject = f"change_record:{record['id']}"
+    for action in ("CHANGE_RECORD_CREATED", "APPROVAL_SUBMITTED"):
+        assert _audited(engine, action, subject) == 1
+    for action in ("GRANT_CLAIMED", "CHANGE_APPLIED"):
+        assert _audited(engine, action, subject) == 1
+    verified = operator.get("/api/v1/audit/verify")
+    assert verified.status_code == 200
+    assert verified.json()["intact"] is True
+
+
 def test_only_operators_with_step_up_create_change_records(api, users):
     body = {"action": "noop", "target": "asset:fixture"}
     viewer = _client(api, users, "viewer")
@@ -227,7 +281,9 @@ def test_an_unreachable_signer_is_a_bad_gateway(engine, api, users):
         raise httpx.ConnectError("refused", request=request)
 
     api.dependency_overrides[signer_client] = lambda: SignerClient(
-        httpx.Client(base_url="http://signer", transport=httpx.MockTransport(down))
+        httpx.Client(base_url="http://signer", transport=httpx.MockTransport(down)),
+        caller="api",
+        secret=API_SECRET,
     )
     record_id = uuid.uuid4()
     approver = _client(api, users, "approver")
@@ -280,17 +336,38 @@ def test_an_admin_enrols_an_approver_with_an_admin_proof(engine, api, users, aut
     )
 
 
+def _mandate_body(finding_id, asset_id, component_id, **changes):
+    from datetime import UTC, datetime
+
+    body = {
+        "mandate_id": str(uuid.uuid4()),
+        "finding_id": str(finding_id),
+        "asset_scope": {"asset_ids": [str(asset_id)], "component_ids": [str(component_id)]},
+        "allowed_tools": ["get_asset", "get_advisory"],
+        "evidence_ids": [],
+        "budget": {"max_calls": 4, "max_calls_per_tool": 2},
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+    }
+    body.update(changes)
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), body
+
+
 def test_the_mandate_signer_signs_through_the_signer_and_verifies(
     engine, users, signer_http, mandate_key, grant_key
 ):
+    made = make_finding(engine)
+    try:
+        _sign_mandates(engine, signer_http, mandate_key, grant_key, *made)
+    finally:
+        drop_finding(engine, made)
+
+
+def _sign_mandates(engine, signer_http, mandate_key, grant_key, finding_id, asset_id, component_id):
     from athena.signing.client import MandateSigner, SignerClient, SignerError
 
-    body = json.dumps(
-        {"finding_id": str(uuid.uuid4()), "mandate_id": "m-1", "tools": ["lookup"]},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
-    signer = MandateSigner(SignerClient(signer_http), public_key=mandate_key.public_key)
+    body, parsed = _mandate_body(finding_id, asset_id, component_id)
+    worker = SignerClient(signer_http, caller="worker", secret=WORKER_SECRET)
+    signer = MandateSigner(worker, public_key=mandate_key.public_key)
     signature, key_id = signer.sign(body)
     assert key_id == mandate_key.key_id
     assert key_id != grant_key.key_id
@@ -302,24 +379,32 @@ def test_the_mandate_signer_signs_through_the_signer_and_verifies(
                 "ORDER BY seq DESC LIMIT 1"
             )
         ).scalar_one()
-    assert detail["mandate_id"] == "m-1"
+    assert detail["mandate_id"] == parsed["mandate_id"]
     assert detail["key_id"] == key_id
+    assert detail["caller"] == "worker"
 
     with pytest.raises(SignerError) as caught:
         signer.sign(b'{"b":1, "a":2}')
     assert caught.value.status == 400
 
     untrusting = MandateSigner(
-        SignerClient(signer_http),
-        public_key=Ed25519PrivateKey.generate().public_key().public_bytes_raw(),
+        worker, public_key=Ed25519PrivateKey.generate().public_key().public_bytes_raw()
     )
     with pytest.raises(SignerError, match="does not trust"):
-        untrusting.sign(body)
+        untrusting.sign(_mandate_body(finding_id, asset_id, component_id)[0])
+
+    api_caller = MandateSigner(
+        SignerClient(signer_http, caller="api", secret=API_SECRET),
+        public_key=mandate_key.public_key,
+    )
+    with pytest.raises(SignerError) as forbidden:
+        api_caller.sign(_mandate_body(finding_id, asset_id, component_id)[0])
+    assert forbidden.value.status == 403
 
     with engine.begin() as connection:
         connection.execute(text("UPDATE control_state SET halted = true, reason = 'drill'"))
     with pytest.raises(SignerError) as halted:
-        signer.sign(body)
+        signer.sign(_mandate_body(finding_id, asset_id, component_id)[0])
     assert halted.value.status == 423
     with engine.connect() as connection:
         refused = connection.execute(
@@ -339,3 +424,42 @@ def test_the_signer_needs_a_distinct_mandate_key(grant_key, role_engines):
             relying_party=RELYING_PARTY,
             session_factory=sessionmaker(bind=role_engines[SIGNER]),
         )
+
+
+def test_an_approver_with_step_up_revokes_a_grant_through_the_signer(
+    engine, api, users, authenticators
+):
+    operator = _client(api, users, "operator")
+    record = operator.post(
+        "/api/v1/change-records", json={"action": "noop", "target": "asset:fixture"}
+    ).json()
+    approver = _client(api, users, "approver")
+    challenge = approver.post(f"/api/v1/change-records/{record['id']}/approval-challenge").json()
+    grant_id = approver.post(
+        f"/api/v1/change-records/{record['id']}/approvals",
+        json={
+            "challenge_id": challenge["challenge_id"],
+            "credential": authenticators["approver"].assertion(challenge["challenge"]),
+        },
+    ).json()["grant_id"]
+    path = f"/api/v1/grants/{grant_id}/revoke"
+
+    assert _client(api, users, "viewer").post(path, json={"reason": "x"}).status_code == 403
+    assert operator.post(path, json={"reason": "x"}).status_code == 403
+    stale = _client(api, users, "approver", step_up=False)
+    assert stale.post(path, json={"reason": "x"}).status_code == 403
+
+    revoked = approver.post(path, json={"reason": "target retired"})
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["state"] == "revoked"
+    with engine.connect() as connection:
+        state = connection.execute(
+            text("SELECT state FROM approval_grant WHERE id = :id"), {"id": uuid.UUID(grant_id)}
+        ).scalar_one()
+    assert state == "revoked"
+    assert _audited(engine, "GRANT_REVOCATION_REQUESTED", f"approval_grant:{grant_id}") == 1
+    assert _audited(engine, "GRANT_REVOKED", f"change_record:{record['id']}") == 1
+
+    again = approver.post(path, json={"reason": "twice"})
+    assert again.status_code == 409
+    assert _audited(engine, "GRANT_REVOCATION_DENIED", f"approval_grant:{grant_id}") == 1
