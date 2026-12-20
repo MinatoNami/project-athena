@@ -43,17 +43,31 @@ type AgentConfig struct {
 
 type AgentConfigReport struct {
 	Dirs      []string       `json:"dirs"`
+	UserPaths []string       `json:"user_paths"`
 	Configs   []AgentConfig  `json:"configs"`
 	Errors    []CollectError `json:"errors"`
 	Truncated bool           `json:"truncated"`
 }
 
-func AgentConfigs(map[string]any) (AgentConfigReport, error) {
-	return scanAgentConfigDirs(AgentConfigDirs), nil
+func AgentConfigs(args map[string]any) (AgentConfigReport, error) {
+	requested, err := requestedUserPaths(args)
+	if err != nil {
+		return AgentConfigReport{}, err
+	}
+	report := scanAgentConfigDirs(AgentConfigDirs)
+	if len(requested) == 0 || report.Truncated {
+		return report, nil
+	}
+	local, err := LocalUserPaths()
+	if err != nil {
+		return AgentConfigReport{}, err
+	}
+	scanUserConfigs(&report, requested, local)
+	return report, nil
 }
 
 func scanAgentConfigDirs(dirs []string) AgentConfigReport {
-	report := AgentConfigReport{Dirs: dirs, Configs: []AgentConfig{}, Errors: []CollectError{}}
+	report := AgentConfigReport{Dirs: dirs, UserPaths: []string{}, Configs: []AgentConfig{}, Errors: []CollectError{}}
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if os.IsNotExist(err) {
