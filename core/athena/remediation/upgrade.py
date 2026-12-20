@@ -1,0 +1,612 @@
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import tomllib
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from typing import Any
+
+from athena.inventory.purl import normalise_name
+from athena.scanners.manifests import SKIP_DIRS
+
+NPM = "npm"
+PYPI = "pypi"
+GOLANG = "golang"
+SUPPORTED_ECOSYSTEMS = (NPM, PYPI, GOLANG)
+
+MAX_MANIFEST_BYTES = 2_000_000
+MAX_SEARCH_FILES = 5000
+
+NPM_MANIFEST = "package.json"
+NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies")
+NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
+NPM_FOREIGN_LOCKS = ("yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb")
+NPM_PLACEHOLDER_TEST = 'echo "Error: no test specified" && exit 1'
+
+PYPROJECT = "pyproject.toml"
+PYTHON_LOCKS = ("poetry.lock", "uv.lock", "pdm.lock", "Pipfile.lock")
+PYTHON_TEST_REQUIREMENTS = (
+    "requirements-dev.txt",
+    "requirements-test.txt",
+    "requirements_dev.txt",
+    "requirements_test.txt",
+    "dev-requirements.txt",
+    "test-requirements.txt",
+)
+PYTHON_TEST_EXTRAS = ("test", "tests", "dev")
+
+GO_MOD = "go.mod"
+GO_SUM = "go.sum"
+
+_REQUIREMENTS_FILE = re.compile(
+    r"^(?:[A-Za-z0-9_.-]*[-_])?requirements(?:[-_.][A-Za-z0-9_.-]*)?\.txt$"
+)
+_NPM_SPEC = re.compile(
+    r"^(?P<op>\^|~|>=|=|v)?(?P<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$"
+)
+_REQUIREMENT = re.compile(
+    r"^(?P<lead>\s*)(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)"
+    r"(?P<extras>\s*\[[^\]]*\])?(?P<gap>\s*)(?P<spec>[^;#]*?)"
+    r"(?P<tail>\s*(?:;[^#]*?)?\s*(?:\s#.*)?)$"
+)
+_CLAUSE = re.compile(r"^(?P<op>===|==|~=|>=|<=|!=|<|>)\s*(?P<version>[^\s,]+)$")
+_GO_REQUIRE = re.compile(
+    r"^(?P<lead>\s*(?:require\s+)?)(?P<module>[^\s()]+)(?P<gap>\s+)(?P<version>v[^\s/]+)"
+    r"(?P<tail>\s*(?://.*)?)$"
+)
+
+
+class UpgradeRefused(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Upgrade:
+    ecosystem: str
+    package: str
+    from_version: str
+    to_version: str
+
+
+@dataclass(frozen=True)
+class ManifestEdit:
+    path: str
+    before: str
+    after: str
+
+
+@dataclass(frozen=True)
+class EditPlan:
+    upgrade: Upgrade
+    project_dir: str
+    edits: tuple[ManifestEdit, ...]
+    lockfiles: tuple[str, ...] = ()
+
+    @property
+    def expected_paths(self) -> frozenset[str]:
+        return frozenset([edit.path for edit in self.edits] + list(self.lockfiles))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "project_dir": self.project_dir,
+            "manifests": [edit.path for edit in self.edits],
+            "lockfiles": list(self.lockfiles),
+        }
+
+
+def _join(directory: str, name: str) -> str:
+    return name if directory in ("", ".") else f"{directory}/{name}"
+
+
+def _inside(root: pathlib.Path, relative: str) -> pathlib.Path:
+    if relative.startswith("/") or "\\" in relative:
+        raise UpgradeRefused(f"refusing an unusable path {relative!r}")
+    parts = pathlib.PurePosixPath(relative).parts
+    if any(part in ("..", "") for part in parts):
+        raise UpgradeRefused(f"refusing a path outside the checkout: {relative!r}")
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise UpgradeRefused(f"{relative} goes through a symlink; it is not edited")
+    return current
+
+
+def read_text(root: pathlib.Path, relative: str) -> str | None:
+    path = _inside(root, relative)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise UpgradeRefused(f"{relative} is not a regular file")
+    if path.stat().st_size > MAX_MANIFEST_BYTES:
+        raise UpgradeRefused(f"{relative} is larger than {MAX_MANIFEST_BYTES} bytes")
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UpgradeRefused(f"{relative} is not UTF-8 text") from exc
+
+
+def write_text(root: pathlib.Path, relative: str, text: str) -> None:
+    path = _inside(root, relative)
+    flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(text.encode("utf-8"))
+
+
+def apply_edits(root: pathlib.Path, edits: Iterable[ManifestEdit]) -> None:
+    for edit in edits:
+        current = read_text(root, edit.path)
+        if current != edit.before:
+            raise UpgradeRefused(
+                f"{edit.path} no longer matches the content the edit was planned on"
+            )
+        write_text(root, edit.path, edit.after)
+
+
+def _walk(root: pathlib.Path) -> Iterator[str]:
+    seen = 0
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in SKIP_DIRS and not (pathlib.Path(directory) / d).is_symlink()
+        )
+        for name in sorted(filenames):
+            seen += 1
+            if seen > MAX_SEARCH_FILES:
+                return
+            path = pathlib.Path(directory) / name
+            if path.is_symlink():
+                continue
+            yield path.relative_to(root).as_posix()
+
+
+def _parent(relative: str) -> str:
+    parent = pathlib.PurePosixPath(relative).parent.as_posix()
+    return "." if parent in ("", ".") else parent
+
+
+def _is_manifest(ecosystem: str, name: str) -> bool:
+    if ecosystem == NPM:
+        return name == NPM_MANIFEST
+    if ecosystem == PYPI:
+        return name == PYPROJECT or bool(_REQUIREMENTS_FILE.match(name))
+    return name == GO_MOD
+
+
+def plan_upgrade(root: pathlib.Path, upgrade: Upgrade, *, hint: str | None = None) -> EditPlan:
+    ecosystem = upgrade.ecosystem.lower()
+    if ecosystem not in SUPPORTED_ECOSYSTEMS:
+        raise UpgradeRefused(f"the patch workspace does not edit {ecosystem} manifests yet")
+    if ecosystem == GOLANG and upgrade.package == "stdlib":
+        raise UpgradeRefused(
+            "a Go standard library fix needs a toolchain upgrade, not a go.mod edit"
+        )
+
+    declaring: dict[str, list[str]] = {}
+    for relative in _walk(root):
+        name = pathlib.PurePosixPath(relative).name
+        if not _is_manifest(ecosystem, name):
+            continue
+        try:
+            text = read_text(root, relative)
+        except UpgradeRefused:
+            continue
+        if text is not None and _declares(ecosystem, name, text, upgrade.package):
+            declaring.setdefault(_parent(relative), []).append(relative)
+
+    if not declaring:
+        raise UpgradeRefused(
+            f"no {ecosystem} manifest in the repository declares {upgrade.package} directly"
+        )
+    hinted = _parent(hint.lstrip("/")) if hint else None
+    if hinted in declaring:
+        project_dir = hinted
+    elif len(declaring) == 1:
+        project_dir = next(iter(declaring))
+    else:
+        raise UpgradeRefused(
+            f"{upgrade.package} is declared in {len(declaring)} project directories "
+            f"({', '.join(sorted(declaring))}); choosing one is not deterministic"
+        )
+
+    builder = {NPM: _plan_npm, PYPI: _plan_python, GOLANG: _plan_go}[ecosystem]
+    return builder(root, project_dir, sorted(declaring[project_dir]), upgrade)
+
+
+def _declares(ecosystem: str, name: str, text: str, package: str) -> bool:
+    try:
+        if ecosystem == NPM:
+            data = json.loads(text)
+            return isinstance(data, dict) and any(
+                isinstance(data.get(s), dict) and package in data[s] for s in NPM_SECTIONS
+            )
+        if ecosystem == PYPI:
+            if name == PYPROJECT:
+                return bool(_pyproject_requirements(tomllib.loads(text), package))
+            return any(_requirement_matches(line, package) for line in text.splitlines())
+        return any(module == package for module, _ in _go_requirements(text))
+    except (ValueError, tomllib.TOMLDecodeError):
+        return False
+
+
+def _present(root: pathlib.Path, project_dir: str, names: Iterable[str]) -> list[str]:
+    found = []
+    for name in names:
+        relative = _join(project_dir, name)
+        path = _inside(root, relative)
+        if path.exists() or path.is_symlink():
+            found.append(relative)
+    return found
+
+
+def _plan_npm(
+    root: pathlib.Path, project_dir: str, manifests: list[str], upgrade: Upgrade
+) -> EditPlan:
+    foreign = _present(root, project_dir, NPM_FOREIGN_LOCKS)
+    if foreign:
+        raise UpgradeRefused(
+            f"{', '.join(foreign)} is not an npm lockfile; only npm projects are upgraded"
+        )
+    relative = _join(project_dir, NPM_MANIFEST)
+    before = read_text(root, relative) or ""
+    after = npm_edit(before, upgrade)
+    return EditPlan(
+        upgrade=upgrade,
+        project_dir=project_dir,
+        edits=(ManifestEdit(path=relative, before=before, after=after),),
+        lockfiles=tuple(_present(root, project_dir, NPM_LOCKS)),
+    )
+
+
+def npm_edit(text: str, upgrade: Upgrade) -> str:
+    package, target = upgrade.package, upgrade.to_version
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise UpgradeRefused(f"package.json is not valid JSON: {exc}") from exc
+    sections = [s for s in NPM_SECTIONS if isinstance(data.get(s), dict) and package in data[s]]
+    if not sections:
+        raise UpgradeRefused(f"package.json does not declare {package}")
+    expected = json.loads(text)
+    after = text
+    for section in sections:
+        spec = data[section][package]
+        match = _NPM_SPEC.match(spec.strip()) if isinstance(spec, str) else None
+        if match is None:
+            raise UpgradeRefused(
+                f"{package} is declared as {spec!r} in {section}; only exact, ^, ~ and >= "
+                "versions are rewritten"
+            )
+        op = "" if match["op"] in (None, "v") else match["op"]
+        replacement = f"{op}{target}"
+        expected[section][package] = replacement
+        pattern = re.compile(rf'("{re.escape(package)}"\s*:\s*)"{re.escape(spec)}"')
+        after = pattern.sub(lambda m, r=replacement: f'{m.group(1)}"{r}"', after)
+    try:
+        parsed = json.loads(after)
+    except ValueError as exc:
+        raise UpgradeRefused("the package.json edit did not produce valid JSON") from exc
+    if parsed != expected:
+        raise UpgradeRefused(
+            f"{package} appears elsewhere in package.json with the same version; "
+            "the edit would not be limited to its declarations"
+        )
+    if after == text:
+        raise UpgradeRefused(f"package.json already declares {package} {target}")
+    return after
+
+
+def npm_declared_specs(text: str, package: str) -> dict[str, str]:
+    data = json.loads(text)
+    return {
+        section: data[section][package]
+        for section in NPM_SECTIONS
+        if isinstance(data.get(section), dict) and package in data[section]
+    }
+
+
+def npm_lock_version(text: str, package: str) -> str | None:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    packages = data.get("packages")
+    if isinstance(packages, dict):
+        entry = packages.get(f"node_modules/{package}")
+        if isinstance(entry, dict):
+            return entry.get("version")
+    dependencies = data.get("dependencies")
+    if isinstance(dependencies, dict):
+        entry = dependencies.get(package)
+        if isinstance(entry, dict):
+            return entry.get("version")
+    return None
+
+
+def npm_test_script(text: str) -> str | None:
+    try:
+        scripts = json.loads(text).get("scripts") or {}
+    except (ValueError, AttributeError):
+        return None
+    script = scripts.get("test") if isinstance(scripts, dict) else None
+    if not isinstance(script, str) or not script.strip() or script.strip() == NPM_PLACEHOLDER_TEST:
+        return None
+    return script
+
+
+def _requirement_matches(line: str, package: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith(("#", "-")):
+        return False
+    match = _REQUIREMENT.match(line.rstrip("\r\n").rstrip("\\").rstrip())
+    return bool(match) and normalise_name(PYPI, match["name"]) == normalise_name(PYPI, package)
+
+
+def rewrite_specifier(spec: str, target: str) -> str:
+    clauses = [c.strip() for c in spec.split(",") if c.strip()]
+    if not clauses:
+        return f">={target}"
+    rewritten = []
+    for clause in clauses:
+        match = _CLAUSE.match(clause)
+        if match is None or "*" in match["version"]:
+            raise UpgradeRefused(f"the version clause {clause!r} is not rewritten automatically")
+        op = match["op"]
+        if op in ("==", "==="):
+            rewritten.append(f"=={target}")
+        elif op in (">=", ">"):
+            rewritten.append(f">={target}")
+        elif op == "~=":
+            rewritten.append(f"~={target}")
+        else:
+            rewritten.append(clause)
+    return (", " if ", " in spec else ",").join(rewritten)
+
+
+def rewrite_requirement(requirement: str, upgrade: Upgrade) -> str:
+    if "@" in requirement.split(";", 1)[0] or "://" in requirement:
+        raise UpgradeRefused(f"{upgrade.package} is installed from a direct reference")
+    match = _REQUIREMENT.match(requirement)
+    if match is None:
+        raise UpgradeRefused(f"cannot parse the requirement {requirement!r}")
+    spec = match["spec"].strip()
+    new_spec = rewrite_specifier(spec, upgrade.to_version)
+    gap = match["gap"] if spec else ""
+    return f"{match['lead']}{match['name']}{match['extras'] or ''}{gap}{new_spec}{match['tail']}"
+
+
+def requirements_edit(text: str, upgrade: Upgrade, *, path: str) -> str:
+    lines = text.splitlines(keepends=True)
+    out = []
+    changed = False
+    for line in lines:
+        body = line.rstrip("\r\n")
+        ending = line[len(body) :]
+        if not _requirement_matches(body, upgrade.package):
+            out.append(line)
+            continue
+        if body.rstrip().endswith("\\") or "--hash" in body:
+            raise UpgradeRefused(
+                f"{path} pins {upgrade.package} with hashes; regenerating them needs a lock tool"
+            )
+        new = rewrite_requirement(body, upgrade)
+        changed = changed or new != body
+        out.append(new + ending)
+    if not changed:
+        raise UpgradeRefused(f"{path} already allows only {upgrade.package} {upgrade.to_version}")
+    return "".join(out)
+
+
+def _pyproject_requirements(
+    data: dict[str, Any], package: str
+) -> list[tuple[tuple[str, ...], str]]:
+    found: list[tuple[tuple[str, ...], str]] = []
+    project = data.get("project") or {}
+    groups: list[tuple[tuple[str, ...], Any]] = [
+        (("project", "dependencies"), project.get("dependencies"))
+    ]
+    for extra, values in sorted((project.get("optional-dependencies") or {}).items()):
+        groups.append((("project", "optional-dependencies", extra), values))
+    for group, values in sorted((data.get("dependency-groups") or {}).items()):
+        groups.append((("dependency-groups", group), values))
+    for location, values in groups:
+        if not isinstance(values, list):
+            continue
+        for value in values:
+            if isinstance(value, str) and _requirement_matches(value, package):
+                found.append((location, value))
+    return found
+
+
+def _locate(data: dict[str, Any], location: tuple[str, ...]) -> list[Any]:
+    node: Any = data
+    for key in location:
+        node = node[key]
+    return node
+
+
+def pyproject_edit(text: str, upgrade: Upgrade, *, path: str) -> str:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise UpgradeRefused(f"{path} is not valid TOML: {exc}") from exc
+    poetry = (data.get("tool") or {}).get("poetry") or {}
+    for table in ("dependencies", "dev-dependencies"):
+        if any(
+            normalise_name(PYPI, k) == normalise_name(PYPI, upgrade.package)
+            for k in (poetry.get(table) or {})
+        ):
+            raise UpgradeRefused(
+                f"{path} declares {upgrade.package} through Poetry, which is not edited"
+            )
+    found = _pyproject_requirements(data, upgrade.package)
+    if not found:
+        raise UpgradeRefused(f"{path} does not declare {upgrade.package}")
+    expected = tomllib.loads(text)
+    after = text
+    for location, value in found:
+        new = rewrite_requirement(value, upgrade)
+        values = _locate(expected, location)
+        values[values.index(value)] = new
+        for quote in ('"', "'"):
+            after = after.replace(f"{quote}{value}{quote}", f"{quote}{new}{quote}")
+    try:
+        parsed = tomllib.loads(after)
+    except tomllib.TOMLDecodeError as exc:
+        raise UpgradeRefused(f"the {path} edit did not produce valid TOML") from exc
+    if parsed != expected:
+        raise UpgradeRefused(
+            f"the requirement for {upgrade.package} appears elsewhere in {path}; "
+            "the edit would not be limited to its declarations"
+        )
+    if after == text:
+        raise UpgradeRefused(f"{path} already allows only {upgrade.package} {upgrade.to_version}")
+    return after
+
+
+def _plan_python(
+    root: pathlib.Path, project_dir: str, manifests: list[str], upgrade: Upgrade
+) -> EditPlan:
+    locks = _present(root, project_dir, PYTHON_LOCKS)
+    if locks:
+        raise UpgradeRefused(
+            f"{', '.join(locks)} would need regenerating with its own tool, which the workspace "
+            "does not run yet"
+        )
+    edits = []
+    for relative in manifests:
+        before = read_text(root, relative) or ""
+        if relative.endswith(PYPROJECT):
+            after = pyproject_edit(before, upgrade, path=relative)
+        else:
+            after = requirements_edit(before, upgrade, path=relative)
+        edits.append(ManifestEdit(path=relative, before=before, after=after))
+    return EditPlan(upgrade=upgrade, project_dir=project_dir, edits=tuple(edits))
+
+
+def python_install_arguments(root: pathlib.Path, plan: EditPlan) -> list[str]:
+    arguments: list[str] = []
+    requirement_files = [e.path for e in plan.edits if not e.path.endswith(PYPROJECT)]
+    for name in PYTHON_TEST_REQUIREMENTS:
+        relative = _join(plan.project_dir, name)
+        if relative not in requirement_files and read_text(root, relative) is not None:
+            requirement_files.append(relative)
+    for relative in requirement_files:
+        arguments += ["-r", _relative_to_project(relative, plan.project_dir)]
+    pyproject = _join(plan.project_dir, PYPROJECT)
+    text = read_text(root, pyproject)
+    if text is not None and any(e.path == pyproject for e in plan.edits):
+        extras = sorted(
+            set((tomllib.loads(text).get("project") or {}).get("optional-dependencies") or {})
+            & set(PYTHON_TEST_EXTRAS)
+        )
+        arguments.append(f".[{','.join(extras)}]" if extras else ".")
+    return arguments
+
+
+def _relative_to_project(relative: str, project_dir: str) -> str:
+    if project_dir in ("", "."):
+        return relative
+    return relative[len(project_dir) + 1 :]
+
+
+def go_version(version: str) -> str:
+    return version if version.startswith("v") else f"v{version}"
+
+
+def _go_requirements(text: str) -> Iterator[tuple[str, str]]:
+    in_block = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if in_block:
+            if stripped.startswith(")"):
+                in_block = False
+                continue
+            match = _GO_REQUIRE.match(line)
+            if match:
+                yield match["module"], match["version"]
+        elif stripped.startswith("require") and stripped.rstrip().endswith("("):
+            in_block = True
+        elif stripped.startswith("require "):
+            match = _GO_REQUIRE.match(line)
+            if match:
+                yield match["module"], match["version"]
+
+
+def go_requirements(text: str) -> dict[str, str]:
+    return dict(_go_requirements(text))
+
+
+def go_mod_edit(text: str, upgrade: Upgrade, *, path: str) -> str:
+    module, target = upgrade.package, go_version(upgrade.to_version)
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("replace") and f" {module} " in f" {stripped} ":
+            raise UpgradeRefused(f"{path} replaces {module}; the replacement decides its version")
+    out = []
+    in_block = False
+    edited = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body) :]
+        stripped = body.strip()
+        candidate = in_block or stripped.startswith("require ")
+        if in_block and stripped.startswith(")"):
+            in_block = False
+            candidate = False
+        elif not in_block and stripped.startswith("require") and stripped.endswith("("):
+            in_block = True
+            candidate = False
+        match = _GO_REQUIRE.match(body) if candidate else None
+        if match and match["module"] == module:
+            body = f"{match['lead']}{module}{match['gap']}{target}{match['tail']}"
+            edited += 1
+        out.append(body + ending)
+    if edited != 1:
+        raise UpgradeRefused(f"{path} requires {module} {edited} times; expected exactly once")
+    after = "".join(out)
+    if after == text:
+        raise UpgradeRefused(f"{path} already requires {module} {target}")
+    return after
+
+
+def go_sum_has(text: str, module: str, version: str) -> bool:
+    prefix = f"{module} {go_version(version)} "
+    return any(line.startswith(prefix) for line in text.splitlines())
+
+
+def _plan_go(
+    root: pathlib.Path, project_dir: str, manifests: list[str], upgrade: Upgrade
+) -> EditPlan:
+    relative = _join(project_dir, GO_MOD)
+    before = read_text(root, relative) or ""
+    after = go_mod_edit(before, upgrade, path=relative)
+    return EditPlan(
+        upgrade=upgrade,
+        project_dir=project_dir,
+        edits=(ManifestEdit(path=relative, before=before, after=after),),
+        lockfiles=(_join(project_dir, GO_SUM),),
+    )
+
+
+def same_manifest(relative: str, actual: str, planned: str) -> bool:
+    name = pathlib.PurePosixPath(relative).name
+    try:
+        if name == NPM_MANIFEST:
+            return json.loads(actual) == json.loads(planned)
+        if name == PYPROJECT:
+            return tomllib.loads(actual) == tomllib.loads(planned)
+        if name == GO_MOD:
+            return _go_semantics(actual) == _go_semantics(planned)
+    except (ValueError, tomllib.TOMLDecodeError):
+        return False
+    return actual.splitlines() == planned.splitlines()
+
+
+def _go_semantics(text: str) -> list[str]:
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
