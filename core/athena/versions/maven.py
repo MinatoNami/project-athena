@@ -73,7 +73,12 @@ def _trim(tokens: list[_Token]) -> list[_Token]:
     for group in groups:
         while group and group[-1].null:
             group.pop()
-        trimmed.extend(group)
+        kept: list[_Token] = []
+        for token in reversed(group):
+            if token.numeric and token.value == 0 and kept and not kept[-1].numeric:
+                continue
+            kept.append(token)
+        trimmed.extend(reversed(kept))
     return trimmed
 
 
@@ -94,17 +99,9 @@ def _sign(a: object, b: object) -> int:
 
 
 def _compare_tokens(a: _Token, b: _Token) -> int:
-    if a.null and b.null:
-        return 0
-    if a.numeric and a.null:
-        a = _Token(a.separator, "")
-    if b.numeric and b.null:
-        b = _Token(b.separator, "")
     if not a.numeric and not b.numeric:
         return _sign(_qualifier_rank(a.value), _qualifier_rank(b.value))
     if a.numeric and b.numeric:
-        if a.value == b.value == 0:
-            return 0
         if a.separator == b.separator:
             return _sign(a.value, b.value)
     return _sign(_kind_rank(a), _kind_rank(b))

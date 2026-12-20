@@ -426,6 +426,19 @@ def test_maven_zero_padding_agrees_with_direct_comparison_of_zero_tokens() -> No
     assert compare("maven", "1-0.foo", "1.0.alpha") == 1
 
 
+def test_maven_interior_zero_outranks_a_qualifier_in_a_sublist() -> None:
+    assert compare("maven", "1-sp", "1.0.1") == -1
+    assert compare("maven", "1.0.1", "1-sp") == 1
+    assert compare("maven", "1-sp", "1-0.1") == -1
+    assert compare("maven", "1-1", "1.0.1") == -1
+    assert compare("maven", "1-0.1", "1.0.1") == -1
+
+
+def test_maven_range_with_a_service_pack_below_the_fixed_boundary() -> None:
+    assert in_affected_range("maven", "1-sp", introduced="0", fixed="1.0.1")
+    assert not in_affected_range("maven", "1.0.1", introduced="0", fixed="1.0.1")
+
+
 def test_maven_order_is_transitive_across_mixed_separators_and_qualifiers() -> None:
     import itertools
 
