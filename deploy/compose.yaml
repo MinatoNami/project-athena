@@ -81,7 +81,9 @@ services:
       <<: *core-env
       ATHENA_WORKER_CONCURRENCY: ${ATHENA_WORKER_CONCURRENCY:-4}
       ATHENA_WORK_VOLUME: athena-work
-      ATHENA_SANDBOX_NETWORK: athena-nodechannel
+      ATHENA_SANDBOX_NETWORK: athena-sandbox
+      ATHENA_SANDBOX_EGRESS_PROXY: egress-proxy:3128
+      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org}
       ATHENA_DOCKER_PROXY_HOST: tcp://docker-proxy:2375
       ATHENA_CODE_SCANS_ENABLED: ${ATHENA_CODE_SCANS_ENABLED:-true}
       ATHENA_GITLEAKS_IMAGE: ${ATHENA_GITLEAKS_IMAGE:-}
@@ -104,6 +106,21 @@ services:
     healthcheck:
       disable: true
     command: ["scheduler"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  egress-proxy:
+    <<: *core
+    command: ["egress-proxy"]
+    networks: [private, sandbox, egress, nodechannel]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import socket; socket.create_connection(('127.0.0.1', 3128), timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -187,6 +204,9 @@ networks:
     internal: true
   nodechannel:
     name: athena-nodechannel
+  sandbox:
+    name: athena-sandbox
+    internal: true
   egress: {}
   public: {}
 
