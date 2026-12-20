@@ -10,6 +10,8 @@ from athena.config import get_settings
 GENERIC_KIND = "notification"
 TEST_KIND = "channel.test"
 TICKET_KIND = "finding.ticket"
+DIGEST_KIND = "notification.digest"
+APPROVAL_KIND = "change.pending_approval"
 
 KIND_HEADLINES: dict[str, str] = {
     "finding.assessed": "A finding was assessed and needs attention",
@@ -17,6 +19,8 @@ KIND_HEADLINES: dict[str, str] = {
     "suppression.invalidated": "A finding you set aside is back",
     TEST_KIND: "Test message: this channel is connected to Athena",
     TICKET_KIND: "Athena asks for a ticket for a finding",
+    DIGEST_KIND: "Athena held routine notifications for a digest",
+    APPROVAL_KIND: "A change is waiting for an approver",
     GENERIC_KIND: "Athena has a new notification",
 }
 
@@ -115,6 +119,17 @@ def facts_for_test(delivery_id) -> MessageFacts:
         kind=TEST_KIND,
         severity="routine",
         occurrences=0,
+        link=_dashboard_base(),
+    )
+
+
+def facts_for_digest(digest_id, count: int) -> MessageFacts:
+    reference = str(uuid.UUID(str(digest_id)))
+    return MessageFacts(
+        reference=reference,
+        kind=DIGEST_KIND,
+        severity="routine",
+        occurrences=count if type(count) is int and count >= 0 else 0,
         link=_dashboard_base(),
     )
 
