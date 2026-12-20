@@ -198,7 +198,16 @@ def test_the_runner_takes_only_admitted_grants():
 def test_the_registry_refuses_duplicates_and_unknown_names():
     registry = default_registry()
     assert registry.names() == frozenset(
-        {"noop", "secret.validate", "credential.revoke", "secret.rotate"}
+        {
+            "noop",
+            "secret.validate",
+            "credential.revoke",
+            "secret.rotate",
+            "host.firewall_block",
+            "host.service_stop",
+            "host.container_isolate",
+            "host.package_pin",
+        }
     )
     with pytest.raises(ValueError, match="already"):
         registry.register(NoopAction())

@@ -161,6 +161,12 @@ func Run(state *State, stop <-chan struct{}) error {
 }
 
 func executeAndReport(c *client.Client, task client.Task) {
+	if task.Capability == HelperCapability {
+		if err := handleGrantTask(c, task, helperSocket()); err != nil {
+			slog.Error("could not report grant result", "task", task.TaskID, "error", err)
+		}
+		return
+	}
 	if err := task.Verify(c.CorePublicKey); err != nil {
 		slog.Error("refusing task", "task", task.TaskID, "error", err)
 		_ = c.SubmitResult(client.Result{

@@ -75,10 +75,14 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
       - run: CGO_ENABLED=0 go build -o /tmp/athena-node ./cmd/athena-node
-      - name: Agent exposes no shell capability
+      - run: CGO_ENABLED=0 go build -o /tmp/athena-helper ./cmd/athena-helper
+      - name: Agent and helper expose no shell capability
         run: |
-          if grep -rn '"run_shell"\|exec.Command(cmd\|/bin/sh' internal/collect/; then
-            echo "::error::the agent must not expose a generic execution path"; exit 1
+          if grep -rn --include='*.go' --exclude='*_test.go' '"run_shell"\|exec.Command(cmd\|/bin/sh\|"bash"\|"sh"' internal/collect/ internal/agent/ internal/helper/ cmd/; then
+            echo "::error::the agent and helper must not expose a generic execution path"; exit 1
+          fi
+          if grep -rln --include='*.go' 'exec.Command' internal/helper/ cmd/athena-helper/ | grep -v '^internal/helper/exec.go$'; then
+            echo "::error::the helper runs binaries only through its allowlisted runner in internal/helper/exec.go"; exit 1
           fi
           echo "no generic execution path"
 

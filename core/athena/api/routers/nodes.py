@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, text
@@ -19,6 +22,7 @@ from athena.nodes.keys import task_signing_key, task_signing_public_key
 from athena.nodes.protocol import (
     CAPABILITIES,
     EVIDENCE_CAPABILITY,
+    HELPER_CAPABILITY,
     MAX_CLOCK_SKEW,
     ProtocolError,
     b64,
@@ -33,6 +37,30 @@ router = APIRouter(prefix="/nodes", tags=["nodes"])
 ENROLMENT_TTL = timedelta(minutes=15)
 MAX_NODE_REQUEST_BYTES = 32 * 1024 * 1024
 OBSERVE_CAPABILITIES = sorted(CAPABILITIES)
+MAX_GRANT_RESULT_BYTES = 1024 * 1024
+REVOCATION_LOOKBACK = timedelta(hours=1)
+
+PENDING_GRANT_TASKS = text(
+    "SELECT id, grant_id, op, grant_payload, grant_signature, nonce, created_at "
+    "FROM node_grant_task WHERE node_id = :node AND dispatched_at IS NULL "
+    "AND completed_at IS NULL AND expires_at > :now AND NOT (op = 'apply' AND :halted) "
+    "ORDER BY created_at, id LIMIT 10 FOR UPDATE SKIP LOCKED"
+)
+MARK_GRANT_DISPATCHED = text("UPDATE node_grant_task SET dispatched_at = :now WHERE id = ANY(:ids)")
+GRANT_TASK_ROW = text(
+    "SELECT id, grant_id, node_id, op, dispatched_at, completed_at FROM node_grant_task "
+    "WHERE id = :id FOR UPDATE"
+)
+COMPLETE_GRANT_TASK = text(
+    "UPDATE node_grant_task SET completed_at = :now, result_payload = :payload, "
+    "result_signature = :signature WHERE id = :id AND completed_at IS NULL"
+)
+REVOKED_GRANTS = text(
+    "SELECT g.id FROM approval_grant g WHERE g.target = :target AND g.expires_at > :since "
+    "AND (g.state = 'revoked' OR (g.state IN ('consumed', 'expired') AND NOT EXISTS ("
+    "SELECT 1 FROM node_grant_task t WHERE t.grant_id = g.id AND t.op = 'apply'))) "
+    "ORDER BY g.id"
+)
 
 
 def _hash(token: str) -> bytes:
@@ -278,7 +306,7 @@ def poll_tasks(node: Node = Depends(authenticated_node), session: Session = Depe
             pending = [task for task in pending if task.capability != EVIDENCE_CAPABILITY]
 
     key = task_signing_key()
-    envelopes = []
+    envelopes = _grant_envelopes(session, node, now, key)
     for task in pending:
         task.dispatched_at = now
         envelopes.append(
@@ -294,6 +322,123 @@ def poll_tasks(node: Node = Depends(authenticated_node), session: Session = Depe
             )
         )
     return {"tasks": envelopes}
+
+
+def _grant_envelopes(session: Session, node: Node, now: datetime, key) -> list[dict[str, Any]]:
+    from athena.control import is_halted
+
+    rows = session.execute(
+        PENDING_GRANT_TASKS, {"node": node.id, "now": now, "halted": is_halted(session)}
+    ).all()
+    if not rows:
+        return []
+    session.execute(MARK_GRANT_DISPATCHED, {"now": now, "ids": [row.id for row in rows]})
+    envelopes = []
+    for row in rows:
+        envelopes.append(
+            sign_envelope(
+                build_task_envelope(
+                    task_id=str(row.id),
+                    capability=HELPER_CAPABILITY,
+                    args={
+                        "op": row.op,
+                        "grant_id": str(row.grant_id),
+                        "grant_payload": row.grant_payload,
+                        "grant_signature": row.grant_signature,
+                    },
+                    nonce=row.nonce.strip(),
+                    issued_at=row.created_at,
+                ),
+                key,
+            )
+        )
+        record(
+            session,
+            actor=f"node:{node.id}",
+            action="NODE_GRANT_DELIVERED",
+            subject=f"node:{node.id}",
+            detail={"task_id": str(row.id), "grant_id": str(row.grant_id), "op": row.op},
+        )
+    return envelopes
+
+
+class GrantResult(BaseModel):
+    task_id: uuid.UUID
+    payload: str = Field(max_length=MAX_GRANT_RESULT_BYTES)
+    signature: str = Field(max_length=256)
+
+
+@router.post("/grant-results")
+def submit_grant_result(
+    body: GrantResult, node: Node = Depends(authenticated_node), session: Session = Depends(db)
+) -> dict:
+    row = session.execute(GRANT_TASK_ROW, {"id": body.task_id}).first()
+    if row is None or row.node_id != node.id or row.dispatched_at is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such grant task for this node")
+    if row.completed_at is not None:
+        return {"accepted": False, "reason": "already completed"}
+    try:
+        Ed25519PublicKey.from_public_bytes(node.public_key).verify(
+            unb64(body.signature), body.payload.encode("utf-8")
+        )
+        result = json.loads(body.payload)
+    except (InvalidSignature, ProtocolError, ValueError) as exc:
+        record_isolated(
+            actor=f"node:{node.id}",
+            action="NODE_GRANT_RESULT_REJECTED",
+            subject=f"node:{node.id}",
+            detail={"task_id": str(row.id), "reason": type(exc).__name__},
+        )
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "The grant result is not signed by this node"
+        ) from exc
+    bound = (
+        isinstance(result, dict)
+        and result.get("task_id") == str(row.id)
+        and result.get("node_id") == str(node.id)
+        and result.get("grant_id") == str(row.grant_id)
+        and result.get("op") == row.op
+        and isinstance(result.get("helper"), dict)
+    )
+    if not bound:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "The grant result names another task"
+        )
+    session.execute(
+        COMPLETE_GRANT_TASK,
+        {
+            "now": datetime.now(UTC),
+            "payload": body.payload,
+            "signature": body.signature,
+            "id": row.id,
+        },
+    )
+    helper = result["helper"]
+    record(
+        session,
+        actor=f"node:{node.id}",
+        action="NODE_GRANT_RESULT",
+        subject=f"node:{node.id}",
+        detail={
+            "task_id": str(row.id),
+            "grant_id": str(row.grant_id),
+            "op": row.op,
+            "status": str(helper.get("status"))[:64],
+            "reason": str(helper.get("reason") or "")[:500] or None,
+        },
+    )
+    return {"accepted": True}
+
+
+@router.get("/grant-revocations")
+def grant_revocations(
+    node: Node = Depends(authenticated_node), session: Session = Depends(db)
+) -> dict:
+    since = datetime.now(UTC) - REVOCATION_LOOKBACK
+    revoked = session.execute(
+        REVOKED_GRANTS, {"target": f"node:{node.id}", "since": since}
+    ).scalars()
+    return {"revoked": [str(grant_id) for grant_id in revoked]}
 
 
 class TaskResult(BaseModel):

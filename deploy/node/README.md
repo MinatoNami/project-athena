@@ -56,3 +56,27 @@ BindReadOnlyPaths=-/home/alice/.claude.json -/home/alice/.cursor/mcp.json
 ```
 
 `ProtectHome=tmpfs` mounts an empty tmpfs over the home directories and `BindReadOnlyPaths=` binds in only the named files (a leading `-` ignores a path that does not exist). Because this widens what the agent can read, the opt-in must be recorded on the node's enrolment in core before the collectors use it. Neither the recording nor per-user collection is implemented yet: today the agent collects system-wide paths only, and this drop-in alone changes nothing it reports.
+
+## Privileged helper (opt-in)
+
+The agent never changes the host. Host actions run in a separate binary, `athena-helper`, installed only when you pass `--with-helper`:
+
+```
+sudo ./install-node.sh --core https://athena.example --token <token> \
+    --with-helper --helper-binary ./athena-helper \
+    --grant-public-key ./grant.pub \
+    --helper-actions host.firewall_block,indicator.block,host.service_stop
+```
+
+- `--grant-public-key` is the **signer's grant public key** (raw 32 bytes or base64). The helper refuses to start if it equals the node-task key core signs tasks with.
+- `--helper-actions` limits which actions the helper accepts; without it every action below is enabled. The list is written to `/etc/athena-helper/helper.json`.
+- The helper has its own unit (`athena-helper.service`), runs as root with a reduced capability bounding set, and listens only on `/run/athena-helper/helper.sock` (mode 0660, group `athena-node`). It has no shell and runs only allowlisted absolute binaries with fixed arguments.
+
+| Action | What the helper does | Refuses | Inverse |
+|---|---|---|---|
+| `host.firewall_block`, `indicator.block` | adds a `drop` rule to its own nftables table `inet athena_helper` (`input`, `output` or both) | Athena's core host (from the agent's core URL, resolved at apply time; fail closed), extra `protected_hosts`, loopback, networks wider than /8 or /16 | deletes the rule by handle |
+| `host.service_stop` | `systemctl stop` and optionally `disable` | sshd/ssh, the agent, the helper, docker, containerd, dbus, polkit, networking, `systemd-*`, `getty@*`, extra `protected_units` | `enable` and `start` back to the snapshot |
+| `host.container_isolate` | disconnects the container from every network via the Docker API socket | containers named `athena*`, compose project `athena`, `org.athena.*` labels, host-network containers, extra `protected_containers` | reconnects each network with its aliases and IPAM config |
+| `host.package_pin` | `apt-get install pkg=ver` and `apt-mark hold`, or `dnf -y install pkg-ver` | packages that are not installed | unhold, and reinstall the previous version only if the grant says `reinstall_previous` |
+
+Every grant is verified by the helper itself: signature against the pinned key, `key_id`, `target` equal to `node:<this node>`, a 15-minute maximum lifetime, expiry, a nonce cache persisted in `/var/lib/athena-helper/state.json`, and the revocation list the agent fetches from core just before each delivery. The helper snapshots before applying, verifies afterwards, and rolls back with the inverse when verification fails; its journal lets the executor ask for a verify or rollback later, even after the grant has expired. Results travel back signed by the node's enrolment key.
