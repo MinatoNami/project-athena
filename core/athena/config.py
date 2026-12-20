@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     db_password: str | None = None
 
     db_role: str = "app"
+    db_role_secrets_dir: str | None = None
 
     master_key_file: str | None = None
     master_key: str | None = None

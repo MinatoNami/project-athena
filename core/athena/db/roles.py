@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import re
+import secrets
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+
+from sqlalchemy import text
+from sqlalchemy.engine import Connection
+
+API = "athena_api"
+WORKER = "athena_worker"
+SCHEDULER = "athena_scheduler"
+SIGNER = "athena_signer"
+EXECUTOR = "athena_executor"
+
+SERVICE_ROLES: dict[str, str] = {
+    "api": API,
+    "worker": WORKER,
+    "scheduler": SCHEDULER,
+    "signer": SIGNER,
+    "executor": EXECUTOR,
+}
+
+AUDIT_TABLE = "audit_event"
+AUDIT_PRIVILEGES = frozenset({"SELECT", "INSERT"})
+ALLOWED_PRIVILEGES = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"})
+
+Grants = Mapping[str, Mapping[str, Iterable[str]]]
+
+_IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_SCRAM_ITERATIONS = 4096
+
+
+def _identifier(name: str) -> str:
+    if not _IDENTIFIER.match(name):
+        raise ValueError(f"not a plain identifier: {name!r}")
+    return f'"{name}"'
+
+
+def _privileges(table: str, privileges: Iterable[str]) -> list[str]:
+    wanted = sorted({p.upper() for p in privileges})
+    unknown = set(wanted) - ALLOWED_PRIVILEGES
+    if unknown:
+        raise ValueError(f"privileges {sorted(unknown)} are never granted to a service role")
+    if table == AUDIT_TABLE and not set(wanted) <= AUDIT_PRIVILEGES:
+        raise ValueError("audit_event is append-only: only SELECT and INSERT may be granted")
+    return wanted
+
+
+def _role_exists(bind: Connection, role: str) -> bool:
+    return bool(
+        bind.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :role"), {"role": role}).scalar()
+    )
+
+
+def ensure_roles(bind: Connection, roles: Iterable[str]) -> None:
+    for role in roles:
+        quoted = _identifier(role)
+        if not _role_exists(bind, role):
+            bind.execute(text(f"CREATE ROLE {quoted} NOLOGIN"))
+
+
+def _owned_sequences(bind: Connection, table: str) -> list[str]:
+    return list(
+        bind.execute(
+            text(
+                "SELECT s.relname FROM pg_class s "
+                "JOIN pg_depend d ON d.objid = s.oid AND d.classid = 'pg_class'::regclass "
+                "JOIN pg_class t ON t.oid = d.refobjid "
+                "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                "WHERE s.relkind = 'S' AND d.deptype IN ('a', 'i') "
+                "AND n.nspname = 'public' AND t.relname = :table "
+                "ORDER BY s.relname"
+            ),
+            {"table": table},
+        ).scalars()
+    )
+
+
+def grant_privileges(bind: Connection, grants: Grants) -> None:
+    for role, tables in grants.items():
+        quoted_role = _identifier(role)
+        bind.execute(text(f"GRANT USAGE ON SCHEMA public TO {quoted_role}"))
+        for table, privileges in tables.items():
+            wanted = _privileges(table, privileges)
+            if not wanted:
+                continue
+            bind.execute(
+                text(f"GRANT {', '.join(wanted)} ON {_identifier(table)} TO {quoted_role}")
+            )
+            if "INSERT" in wanted:
+                for sequence in _owned_sequences(bind, table):
+                    bind.execute(
+                        text(f"GRANT USAGE ON SEQUENCE {_identifier(sequence)} TO {quoted_role}")
+                    )
+
+
+def revoke_privileges(bind: Connection, grants: Grants) -> None:
+    for role, tables in grants.items():
+        quoted_role = _identifier(role)
+        for table, privileges in tables.items():
+            wanted = _privileges(table, privileges)
+            if not wanted:
+                continue
+            bind.execute(
+                text(f"REVOKE {', '.join(wanted)} ON {_identifier(table)} FROM {quoted_role}")
+            )
+            if "INSERT" in wanted:
+                for sequence in _owned_sequences(bind, table):
+                    bind.execute(
+                        text(f"REVOKE USAGE ON SEQUENCE {_identifier(sequence)} FROM {quoted_role}")
+                    )
+
+
+def revoke_everything(bind: Connection, roles: Iterable[str]) -> None:
+    for role in roles:
+        if not _role_exists(bind, role):
+            continue
+        quoted = _identifier(role)
+        bind.execute(text(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {quoted}"))
+        bind.execute(text(f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {quoted}"))
+        bind.execute(text(f"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM {quoted}"))
+        bind.execute(text(f"REVOKE ALL ON SCHEMA public FROM {quoted}"))
+
+
+def scram_sha256(password: str, *, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _SCRAM_ITERATIONS)
+    client_key = hmac.digest(salted, b"Client Key", "sha256")
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.digest(salted, b"Server Key", "sha256")
+
+    def b64(raw: bytes) -> str:
+        return base64.b64encode(raw).decode("ascii")
+
+    return f"SCRAM-SHA-256${_SCRAM_ITERATIONS}:{b64(salt)}${b64(stored_key)}:{b64(server_key)}"
+
+
+_VERIFIER = re.compile(r"^SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$")
+
+
+def enable_login(bind: Connection, role: str, password: str) -> None:
+    if not password:
+        raise ValueError(f"empty password for {role}")
+    verifier = scram_sha256(password)
+    if not _VERIFIER.match(verifier):
+        raise ValueError("malformed SCRAM verifier")
+    bind.exec_driver_sql(
+        f"ALTER ROLE {_identifier(role)} WITH LOGIN NOSUPERUSER NOCREATEDB "
+        f"NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{verifier}'"
+    )
+
+
+def role_password_files(directory: str | Path) -> dict[str, Path]:
+    base = Path(directory)
+    return {
+        role: base / f"{service}_db_password"
+        for service, role in SERVICE_ROLES.items()
+        if (base / f"{service}_db_password").is_file()
+    }
+
+
+def provision_logins(bind: Connection, directory: str | Path) -> dict[str, list[str]]:
+    files = role_password_files(directory)
+    enabled: list[str] = []
+    for role, path in files.items():
+        password = path.read_text(encoding="utf-8").strip()
+        if not password:
+            continue
+        enable_login(bind, role, password)
+        enabled.append(role)
+    missing = sorted(set(SERVICE_ROLES.values()) - set(enabled))
+    return {"enabled": sorted(enabled), "skipped": missing}
+
+
+def role_status(bind: Connection) -> dict[str, object]:
+    current = bind.execute(
+        text(
+            "SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+        )
+    ).one()
+    present = {
+        row.rolname: bool(row.rolcanlogin)
+        for row in bind.execute(
+            text("SELECT rolname, rolcanlogin FROM pg_roles WHERE rolname = ANY(:roles)"),
+            {"roles": list(SERVICE_ROLES.values())},
+        )
+    }
+    return {
+        "user": current[0],
+        "privileged": bool(current[1] or current[2]),
+        "missing": sorted(set(SERVICE_ROLES.values()) - set(present)),
+        "login": sorted(role for role, can in present.items() if can),
+    }
