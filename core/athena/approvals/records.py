@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -15,11 +16,13 @@ _INSERT = (
     "CAST(:parameters AS jsonb), :finding, :revision, CAST(:plan AS jsonb), :digest, "
     ":requester) RETURNING id, action, target, parameters, finding_id, advisory_revision, "
     "dry_run_output, dry_run_digest, requester_id, state, claimed_by_grant, created_at, "
-    "updated_at"
+    "updated_at, health_state, window_ends_at, rollback_requested_at, rollback_requested_by, "
+    "rollback_reason"
 )
 _SELECT = (
     "SELECT id, action, target, parameters, finding_id, advisory_revision, dry_run_output, "
-    "dry_run_digest, requester_id, state, claimed_by_grant, created_at, updated_at "
+    "dry_run_digest, requester_id, state, claimed_by_grant, created_at, updated_at, "
+    "health_state, window_ends_at, rollback_requested_at, rollback_requested_by, rollback_reason "
     "FROM change_record WHERE id = :id"
 )
 
@@ -78,4 +81,13 @@ def as_dict(row: Any) -> dict[str, Any]:
         "claimed_by_grant": str(row.claimed_by_grant) if row.claimed_by_grant else None,
         "created_at": row.created_at.isoformat(),
         "updated_at": row.updated_at.isoformat(),
+        "health_state": row.health_state,
+        "window_ends_at": _iso(row.window_ends_at),
+        "rollback_requested_at": _iso(row.rollback_requested_at),
+        "rollback_requested_by": row.rollback_requested_by,
+        "rollback_reason": row.rollback_reason,
     }
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None

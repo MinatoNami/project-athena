@@ -27,6 +27,7 @@ def serve(executor: Executor, *, poll_interval: float, stop: threading.Event) ->
                 outcomes = executor.recover()
                 recovered = True
                 log.info("executor.recovery_done", recovered=len(outcomes))
+            executor.watch()
             outcome = executor.run_once()
         except RETRYABLE as exc:
             log.warning("executor.retry", error=type(exc).__name__)
@@ -34,6 +35,8 @@ def serve(executor: Executor, *, poll_interval: float, stop: threading.Event) ->
             continue
         if outcome is None or outcome.result == "halted":
             stop.wait(poll_interval)
+        elif outcome.result == "deferred":
+            log.info("executor.grant_deferred", grant_id=str(outcome.grant_id))
         else:
             log.info(
                 "executor.grant_done",
@@ -47,7 +50,10 @@ def main() -> int:
     settings = ExecutorSettings()
     verifier = GrantVerifier(settings.grant_public_key, max_lifetime=settings.grant_max_lifetime)
     registry = default_registry(
-        forge_hosts=settings.forge_hosts, forge_timeout=settings.forge_timeout_seconds
+        noop_health_window=settings.noop_health_window,
+        noop_healthy=settings.noop_healthy,
+        forge_hosts=settings.forge_hosts,
+        forge_timeout=settings.forge_timeout_seconds,
     )
 
     def handle(signum, _frame):
@@ -74,7 +80,13 @@ def main() -> int:
     contexts = context_factory(store, settings.egress_proxy)
     try:
         serve(
-            Executor(engine, verifier, registry, contexts=contexts),
+            Executor(
+                engine,
+                verifier,
+                registry,
+                contexts=contexts,
+                health_interval=settings.health_check_interval_seconds,
+            ),
             poll_interval=settings.poll_interval_seconds,
             stop=_stop,
         )

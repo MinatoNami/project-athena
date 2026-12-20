@@ -12,6 +12,9 @@ TEST_KIND = "channel.test"
 TICKET_KIND = "finding.ticket"
 DIGEST_KIND = "notification.digest"
 APPROVAL_KIND = "change.pending_approval"
+NEEDS_HUMAN_KIND = "change.needs_human"
+VERIFY_FAILED_KIND = "change.verify_failed"
+STUCK_KIND = "change.stuck_applying"
 
 KIND_HEADLINES: dict[str, str] = {
     "finding.assessed": "A finding was assessed and needs attention",
@@ -21,6 +24,9 @@ KIND_HEADLINES: dict[str, str] = {
     TICKET_KIND: "Athena asks for a ticket for a finding",
     DIGEST_KIND: "Athena held routine notifications for a digest",
     APPROVAL_KIND: "A change is waiting for an approver",
+    NEEDS_HUMAN_KIND: "A change needs a person to reconcile it",
+    VERIFY_FAILED_KIND: "A change did not fix its finding",
+    STUCK_KIND: "A change is stuck applying with no executor working on it",
     GENERIC_KIND: "Athena has a new notification",
 }
 

@@ -170,6 +170,9 @@ class Settings(BaseSettings):
     notify_delivery_attempts: int = Field(default=5, ge=1, le=10)
     notify_delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
 
+    verify_deadline_minutes: int = Field(default=240, ge=5)
+    verify_merge_deadline_days: int = Field(default=14, ge=1)
+
     sla_days_critical: int = 7
     sla_days_high: int = 30
     sla_days_medium: int = 90

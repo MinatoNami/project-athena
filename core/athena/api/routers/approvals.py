@@ -21,6 +21,7 @@ from athena.approvals.controls import approval_refusal
 from athena.approvals.plans import WORKSPACE_ACTIONS, UnplannableAction
 from athena.approvals.proposals import mark_stale, proposal_for_record
 from athena.approvals.records import create_change_record, get_change_record, load_change_record
+from athena.approvals.verification import runs_for
 from athena.audit import record, record_isolated
 from athena.db.base import session_scope
 from athena.db.models import Finding
@@ -184,6 +185,7 @@ def read(
     found = get_change_record(session, record_id)
     if found is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Change record not found")
+    found["verifications"] = runs_for(session, record_id)
     return found
 
 
