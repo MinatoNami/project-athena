@@ -14,6 +14,7 @@ class ActionRequest:
 
 class Action(ABC):
     name: ClassVar[str]
+    reversible: ClassVar[bool] = True
 
     @abstractmethod
     def plan(self, request: ActionRequest) -> Any: ...
