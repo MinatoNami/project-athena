@@ -7,16 +7,19 @@ import (
 )
 
 const (
-	ActionFirewallBlock    = "host.firewall_block"
-	ActionServiceStop      = "host.service_stop"
-	ActionContainerIsolate = "host.container_isolate"
-	ActionPackagePin       = "host.package_pin"
-	ActionIndicatorBlock   = "indicator.block"
+	ActionFirewallBlock      = "host.firewall_block"
+	ActionServiceStop        = "host.service_stop"
+	ActionContainerIsolate   = "host.container_isolate"
+	ActionPackagePin         = "host.package_pin"
+	ActionIndicatorBlock     = "indicator.block"
+	ActionSensorPolicyApply  = "sensor.policy_apply"
+	ActionSensorPolicyRemove = "sensor.policy_remove"
 )
 
 var AllActions = []string{
 	ActionFirewallBlock, ActionServiceStop, ActionContainerIsolate, ActionPackagePin,
 	ActionIndicatorBlock,
+	ActionSensorPolicyApply, ActionSensorPolicyRemove,
 }
 
 type Verb interface {
