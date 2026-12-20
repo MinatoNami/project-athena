@@ -118,6 +118,41 @@ def revoke_privileges(bind: Connection, grants: Grants) -> None:
                     )
 
 
+ColumnGrants = Mapping[str, Mapping[str, Mapping[str, Iterable[str]]]]
+
+
+def _column_statements(grants: ColumnGrants) -> Iterable[tuple[str, str, str]]:
+    for role, tables in grants.items():
+        quoted_role = _identifier(role)
+        for table, privileges in tables.items():
+            for privilege, columns in privileges.items():
+                wanted = privilege.upper()
+                if wanted not in ALLOWED_PRIVILEGES - {"DELETE"}:
+                    raise ValueError(f"{wanted} cannot be granted on columns")
+                if table == AUDIT_TABLE:
+                    raise ValueError("audit_event privileges are never column scoped")
+                listed = ", ".join(_identifier(column) for column in sorted(set(columns)))
+                if not listed:
+                    continue
+                yield quoted_role, f"{wanted} ({listed}) ON {_identifier(table)}", table
+
+
+def grant_column_privileges(bind: Connection, grants: ColumnGrants) -> None:
+    for quoted_role, clause, table in _column_statements(grants):
+        bind.execute(text(f"GRANT USAGE ON SCHEMA public TO {quoted_role}"))
+        bind.execute(text(f"GRANT {clause} TO {quoted_role}"))
+        if clause.startswith("INSERT"):
+            for sequence in _owned_sequences(bind, table):
+                bind.execute(
+                    text(f"GRANT USAGE ON SEQUENCE {_identifier(sequence)} TO {quoted_role}")
+                )
+
+
+def revoke_column_privileges(bind: Connection, grants: ColumnGrants) -> None:
+    for quoted_role, clause, _table in _column_statements(grants):
+        bind.execute(text(f"REVOKE {clause} FROM {quoted_role}"))
+
+
 def revoke_everything(bind: Connection, roles: Iterable[str]) -> None:
     for role in roles:
         if not _role_exists(bind, role):
