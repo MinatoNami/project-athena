@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from importlib import resources
+
+import pytest
+
+from athena.intel import attack, d3fend
+from athena.intel.pinned import PinnedDataError, PinnedFile, load_pinned
+
+PHASE5_TECHNIQUES = [
+    "T1059",
+    "T1059.001",
+    "T1059.004",
+    "T1105",
+    "T1071",
+    "T1567",
+    "T1041",
+    "T1486",
+    "T1490",
+    "T1562",
+    "T1562.001",
+    "T1562.012",
+    "T1078",
+    "T1098",
+    "T1195.002",
+    "T1552",
+    "T1027",
+    "T1053",
+    "T1543",
+    "T1003",
+    "T1021",
+    "T1219",
+    "T1048",
+]
+
+
+def _raw(pin: PinnedFile) -> bytes:
+    return resources.files("athena.intel").joinpath("data", pin.name).read_bytes()
+
+
+@pytest.mark.parametrize("pin", [attack.PIN, d3fend.PIN])
+def test_each_data_file_matches_its_pin_and_says_it_is_curated(pin):
+    raw = _raw(pin)
+    assert hashlib.sha256(raw).hexdigest() == pin.sha256
+    body = load_pinned(pin)
+    assert body["version"] == pin.version
+    assert body["source_url"] == pin.source_url
+    assert body["curated"] is True
+    assert "full refresh" in body["note"]
+
+
+@pytest.mark.parametrize("pin", [attack.PIN, d3fend.PIN])
+def test_a_tampered_data_file_is_refused(pin):
+    body = json.loads(_raw(pin))
+    body["note"] += " tampered"
+    with pytest.raises(PinnedDataError, match="sha256"):
+        load_pinned(pin, json.dumps(body).encode())
+
+
+def test_a_file_whose_version_differs_from_the_pin_is_refused():
+    raw = json.dumps({"version": "19", "source_url": attack.PIN.source_url}).encode()
+    pin = PinnedFile("x.json", "20", attack.PIN.source_url, hashlib.sha256(raw).hexdigest())
+    with pytest.raises(PinnedDataError, match="version"):
+        load_pinned(pin, raw)
+
+
+def test_a_file_whose_source_differs_from_the_pin_is_refused():
+    raw = json.dumps({"version": "20", "source_url": "https://elsewhere.test/"}).encode()
+    pin = PinnedFile("x.json", "20", attack.PIN.source_url, hashlib.sha256(raw).hexdigest())
+    with pytest.raises(PinnedDataError, match="source"):
+        load_pinned(pin, raw)
+
+
+@pytest.mark.parametrize("technique_id", PHASE5_TECHNIQUES)
+def test_every_technique_phase5_uses_is_in_the_catalogue(technique_id):
+    found = attack.technique(technique_id)
+    assert found is not None and found.usable and found.tactics
+
+
+def test_lookup_normalises_case_and_whitespace_and_knows_parents():
+    found = attack.technique(" t1059.004 ")
+    assert found.id == "T1059.004"
+    assert found.name == "Unix Shell"
+    assert found.parent == "T1059"
+    assert found.tactics == ("execution",)
+    assert attack.technique("T1059").parent is None
+    assert attack.technique("not-an-id") is None
+    assert attack.technique("T9999") is None
+
+
+def test_validate_separates_unknown_and_retired_ids():
+    result = attack.validate(["T1059.001", "T1086", "T1064", "T9999", "bogus", "t1059.001"])
+    assert result.valid == ("T1059.001",)
+    assert result.retired == ("T1086", "T1064")
+    assert result.unknown == ("T9999", "bogus")
+    assert not result.ok
+    assert attack.validate(["T1486", "T1490"]).ok
+
+
+def test_a_revoked_technique_names_its_replacement_and_that_replacement_exists():
+    for technique in attack.catalogue().values():
+        if technique.revoked:
+            assert attack.technique(technique.revoked_by).usable
+
+
+def test_every_subtechnique_has_its_parent():
+    for technique in attack.catalogue().values():
+        if technique.parent:
+            assert technique.parent in attack.catalogue()
+
+
+def test_ids_are_found_in_tags_and_labels():
+    tags = ['misp-galaxy:mitre-attack-pattern="Unix Shell - T1059.004"', "tlp:green", "t1105"]
+    assert attack.ids_in(tags) == ["T1059.004", "T1105"]
+
+
+def test_countermeasures_cover_a_technique_and_inherit_from_its_parent():
+    direct = {c.id for c in d3fend.countermeasures("T1486")}
+    assert {"D3-FAPA", "D3-PT"} <= direct
+    unix = {c.id for c in d3fend.countermeasures("T1059.004")}
+    parent = {c.id for c in d3fend.countermeasures("T1059")}
+    assert parent <= unix
+    assert "D3-SEA" in unix
+    assert d3fend.countermeasures("T9999") == []
+
+
+def test_every_mapped_technique_is_in_the_attack_catalogue():
+    for countermeasure in d3fend.mapping():
+        assert countermeasure.id.startswith("D3-")
+        for technique_id in countermeasure.counters:
+            assert attack.technique(technique_id) is not None, (countermeasure.id, technique_id)
+
+
+@pytest.mark.parametrize("technique_id", PHASE5_TECHNIQUES)
+def test_every_phase5_technique_has_a_countermeasure(technique_id):
+    assert d3fend.countermeasures(technique_id)
