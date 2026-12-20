@@ -16,8 +16,8 @@ from athena.api.deps import (
     db,
     operate_with_step_up,
 )
+from athena.approvals.announce import announce_proposal
 from athena.approvals.controls import (
-    ONE_CLICK,
     DeferredLevel,
     autonomy_for,
     cancel_window,
@@ -32,14 +32,12 @@ from athena.approvals.proposals import (
     ProposalNotFound,
     get_proposal,
     list_proposals,
-    mark_notified,
     proposal_dict,
     propose_from_plan,
     propose_from_workspace,
     withdraw,
 )
 from athena.audit import record
-from athena.notify.approvals import notify_approvers
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
 
@@ -70,37 +68,7 @@ class WindowCreate(BaseModel):
 
 
 def _created(session: Session, principal: Principal, proposal_id: uuid.UUID) -> dict[str, Any]:
-    row = get_proposal(session, proposal_id)
-    autonomy = autonomy_for(session, row.action)
-    record(
-        session,
-        actor=principal.actor,
-        action="APPROVAL_PROPOSED",
-        subject=f"change_record:{row.change_record_id}",
-        detail={
-            "proposal_id": str(proposal_id),
-            "source": row.source,
-            "patch_workspace_id": str(row.patch_workspace_id) if row.patch_workspace_id else None,
-            "action": row.action,
-            "target": row.target,
-            "dry_run_digest": row.dry_run_digest.strip(),
-            "autonomy_level": autonomy.level,
-            "rollout_stage": row.rollout_stage,
-        },
-    )
-    if autonomy.level >= ONE_CLICK:
-        reach = notify_approvers(session, change_record_id=row.change_record_id)
-        mark_notified(session, proposal_id)
-        record(
-            session,
-            actor=principal.actor,
-            action="APPROVERS_NOTIFIED",
-            subject=f"change_record:{row.change_record_id}",
-            detail={"proposal_id": str(proposal_id), "channels_queued": reach.channels_queued},
-        )
-    out = proposal_dict(session, get_proposal(session, proposal_id), detail=True)
-    out["autonomy"] = autonomy.as_dict()
-    return out
+    return announce_proposal(session, actor=principal.actor, proposal_id=proposal_id)
 
 
 @router.get("/proposals")

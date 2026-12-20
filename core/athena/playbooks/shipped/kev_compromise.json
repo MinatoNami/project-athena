@@ -1,0 +1,130 @@
+{
+  "type": "playbook",
+  "spec_version": "cacao-2.0",
+  "id": "playbook--c3e2e659-0781-44ed-a05c-ff47189c4eb2",
+  "name": "KEV compromise",
+  "description": "A vulnerability on CISA's Known Exploited Vulnerabilities list affects an asset. Assess whether the asset was compromised, then contain it. Containment is a proposal that a human approves, never automatic.",
+  "playbook_types": ["mitigation", "investigation"],
+  "created_by": "identity--b5ed9555-f0e0-4769-949b-4fb17df0ddad",
+  "created": "2026-12-21T00:00:00Z",
+  "modified": "2026-12-21T00:00:00Z",
+  "labels": ["athena", "kev"],
+  "extension_definitions": {
+    "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+      "type": "extension-definition",
+      "name": "Athena step",
+      "description": "Maps a step to an Athena executor action or human task and tags it with a D3FEND technique.",
+      "created_by": "identity--b5ed9555-f0e0-4769-949b-4fb17df0ddad",
+      "schema": "https://athena.invalid/cacao/athena-step/v1",
+      "version": "1.0.0"
+    }
+  },
+  "agent_definitions": {
+    "organization--1a6cdb1c-cdcb-48df-85c3-3249b5ad6048": {
+      "type": "organization",
+      "name": "Athena executor, through an approved change record"
+    },
+    "group--f504dc16-9f3a-4fa0-8628-6f477161a3ab": {
+      "type": "group",
+      "name": "Athena operators"
+    }
+  },
+  "workflow_start": "start--7547cace-648e-47b8-809f-ad35b9c0d418",
+  "workflow": {
+    "start--7547cace-648e-47b8-809f-ad35b9c0d418": {
+      "type": "start",
+      "name": "KEV finding on an asset",
+      "on_completion": "action--567e8ddb-175c-4e24-a642-b40c8a92a1c4"
+    },
+    "action--567e8ddb-175c-4e24-a642-b40c8a92a1c4": {
+      "type": "action",
+      "name": "Assess",
+      "description": "Decide from evidence whether the vulnerability was exploited on this asset.",
+      "agent": "group--f504dc16-9f3a-4fa0-8628-6f477161a3ab",
+      "commands": [
+        {
+          "type": "manual",
+          "command": "Review the compromise assessment, process and network evidence for the asset. Record compromised as true if exploitation is confirmed or cannot be ruled out, and containerised as true if the affected service runs in a container."
+        }
+      ],
+      "step_extensions": {
+        "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+          "d3fend": "D3-PA",
+          "outputs": ["compromised", "containerised"]
+        }
+      },
+      "on_success": "if-condition--3d955ad8-a337-4af9-9be9-ed469f953b3a"
+    },
+    "if-condition--3d955ad8-a337-4af9-9be9-ed469f953b3a": {
+      "type": "if-condition",
+      "name": "Compromised?",
+      "condition": "steps[\"action--567e8ddb-175c-4e24-a642-b40c8a92a1c4\"].output.compromised == true",
+      "on_true": "if-condition--33ac6e41-553d-455d-8100-56b79bbd4bb5",
+      "on_false": "action--a7b559c7-46ab-4840-af18-0edccf8ed709"
+    },
+    "if-condition--33ac6e41-553d-455d-8100-56b79bbd4bb5": {
+      "type": "if-condition",
+      "name": "Runs in a container?",
+      "condition": "steps[\"action--567e8ddb-175c-4e24-a642-b40c8a92a1c4\"].output.containerised == true",
+      "on_true": "action--92393cbd-2324-41de-bd5f-bb4ec18c9e72",
+      "on_false": "action--b79a1fdf-9bc1-4853-a99d-d9a4587fb05d"
+    },
+    "action--92393cbd-2324-41de-bd5f-bb4ec18c9e72": {
+      "type": "action",
+      "name": "Isolate the container",
+      "agent": "organization--1a6cdb1c-cdcb-48df-85c3-3249b5ad6048",
+      "commands": [
+        {
+          "type": "athena-executor",
+          "command": "host.container_isolate"
+        }
+      ],
+      "step_extensions": {
+        "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+          "d3fend": "D3-NI",
+          "target": "finding.asset"
+        }
+      },
+      "on_success": "end--6cafd198-7fbb-4996-a1cf-8815bde7ab9a"
+    },
+    "action--b79a1fdf-9bc1-4853-a99d-d9a4587fb05d": {
+      "type": "action",
+      "name": "Block inbound traffic to the host",
+      "agent": "organization--1a6cdb1c-cdcb-48df-85c3-3249b5ad6048",
+      "commands": [
+        {
+          "type": "athena-executor",
+          "command": "host.firewall_block"
+        }
+      ],
+      "step_extensions": {
+        "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+          "d3fend": "D3-ITF",
+          "target": "finding.node"
+        }
+      },
+      "on_success": "end--6cafd198-7fbb-4996-a1cf-8815bde7ab9a"
+    },
+    "action--a7b559c7-46ab-4840-af18-0edccf8ed709": {
+      "type": "action",
+      "name": "Patch by the KEV due date",
+      "agent": "group--f504dc16-9f3a-4fa0-8628-6f477161a3ab",
+      "commands": [
+        {
+          "type": "manual",
+          "command": "No compromise was found. Apply the vendor fix or the CISA-listed mitigation before the KEV due date, and keep the finding open until a rescan confirms it."
+        }
+      ],
+      "step_extensions": {
+        "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+          "d3fend": "D3-SU"
+        }
+      },
+      "on_success": "end--6cafd198-7fbb-4996-a1cf-8815bde7ab9a"
+    },
+    "end--6cafd198-7fbb-4996-a1cf-8815bde7ab9a": {
+      "type": "end",
+      "name": "Done"
+    }
+  }
+}
