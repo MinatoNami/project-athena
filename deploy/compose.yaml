@@ -49,6 +49,19 @@ services:
       timeout: 3s
       retries: 20
 
+  db-bootstrap:
+    <<: *core
+    restart: "no"
+    healthcheck:
+      disable: true
+    command: ["db-bootstrap"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/db_password
+      ATHENA_DB_ROLE_SECRETS_DIR: /run/secrets
+    secrets: [db_password, migrate_db_password]
+
   migrate:
     <<: *core
     restart: "no"
@@ -57,11 +70,11 @@ services:
     command: ["migrate"]
     environment:
       <<: *core-env
-      ATHENA_DB_USER: athena
-      ATHENA_DB_PASSWORD_FILE: /run/secrets/db_password
+      ATHENA_DB_USER: athena_migrate
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/migrate_db_password
       ATHENA_DB_ROLE_SECRETS_DIR: /run/secrets
     secrets:
-      - db_password
+      - migrate_db_password
       - api_db_password
       - worker_db_password
       - scheduler_db_password
@@ -69,6 +82,11 @@ services:
       - executor_db_password
       - egress_proxy_db_password
       - sandbox_runner_db_password
+    depends_on:
+      db:
+        condition: service_healthy
+      db-bootstrap:
+        condition: service_completed_successfully
 
   api:
     <<: *core
@@ -77,7 +95,9 @@ services:
       <<: *core-env
       ATHENA_DB_USER: athena_api
       ATHENA_DB_PASSWORD_FILE: /run/secrets/api_db_password
-    secrets: [api_db_password, master_key, node_signing_key, mandate_public_key]
+      ATHENA_SIGNER_CALLER: api
+      ATHENA_SIGNER_SECRET_FILE: /run/secrets/signer_api_secret
+    secrets: [api_db_password, master_key, node_signing_key, mandate_public_key, signer_api_secret]
     networks: [private, nodechannel]
     ports:
       - "${ATHENA_API_BIND:-127.0.0.1}:${ATHENA_API_PORT:-8000}:8000"
@@ -116,7 +136,9 @@ services:
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
       ATHENA_SYFT_IMAGE: ${ATHENA_SYFT_IMAGE:-}
       ATHENA_GIT_IMAGE: ${ATHENA_GIT_IMAGE:-}
-    secrets: [worker_db_password, master_key, node_signing_key, sandbox_runner_secret, mandate_public_key]
+      ATHENA_SIGNER_CALLER: worker
+      ATHENA_SIGNER_SECRET_FILE: /run/secrets/signer_worker_secret
+    secrets: [worker_db_password, master_key, node_signing_key, sandbox_runner_secret, mandate_public_key, signer_worker_secret]
     networks: [private, egress, runner]
     volumes:
       - athena-work:/work
@@ -188,7 +210,12 @@ services:
       ATHENA_SIGNER_MANDATE_PRIVATE_KEY_FILE: /run/secrets/mandate_private_key
       ATHENA_SIGNER_RP_ID: ${ATHENA_SIGNER_RP_ID:-localhost}
       ATHENA_SIGNER_RP_ORIGINS: ${ATHENA_SIGNER_RP_ORIGINS:-http://localhost:8080}
-    secrets: [signer_db_password, grant_private_key, mandate_private_key]
+      ATHENA_SIGNER_API_SECRET_FILE: /run/secrets/signer_api_secret
+      ATHENA_SIGNER_WORKER_SECRET_FILE: /run/secrets/signer_worker_secret
+      ATHENA_SIGNER_MANDATE_EVIDENCE_IDS: ${ATHENA_SIGNER_MANDATE_EVIDENCE_IDS:-}
+      ATHENA_SIGNER_MANDATE_MAX_CALLS: ${ATHENA_SIGNER_MANDATE_MAX_CALLS:-8}
+      ATHENA_SIGNER_MANDATE_MAX_TTL_SECONDS: ${ATHENA_SIGNER_MANDATE_MAX_TTL_SECONDS:-3600}
+    secrets: [signer_db_password, grant_private_key, mandate_private_key, signer_api_secret, signer_worker_secret]
     networks: [private]
     healthcheck:
       test: ["CMD", "python", "-c",
@@ -311,6 +338,7 @@ networks:
 
 secrets:
   db_password:           { file: ./secrets/db_password }
+  migrate_db_password:   { file: ./secrets/migrate_db_password }
   api_db_password:       { file: ./secrets/api_db_password }
   worker_db_password:    { file: ./secrets/worker_db_password }
   scheduler_db_password: { file: ./secrets/scheduler_db_password }
@@ -319,6 +347,8 @@ secrets:
   egress_proxy_db_password: { file: ./secrets/egress_proxy_db_password }
   sandbox_runner_db_password: { file: ./secrets/sandbox_runner_db_password }
   sandbox_runner_secret: { file: ./secrets/sandbox_runner_secret }
+  signer_api_secret:     { file: ./secrets/signer_api_secret }
+  signer_worker_secret:  { file: ./secrets/signer_worker_secret }
   master_key:            { file: ./secrets/master_key }
   session_secret:        { file: ./secrets/session_secret }
   grant_public_key:      { file: ./secrets/grant_public_key }
