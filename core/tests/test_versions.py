@@ -459,6 +459,13 @@ def test_maven_range_with_a_dotted_qualifier_as_the_fixed_boundary() -> None:
     assert not in_affected_range("maven", "1.sp", introduced="0", fixed="1.sp")
 
 
+def test_maven_a_terminal_release_alias_is_dropped_not_nested() -> None:
+    assert compare("maven", "1.2.Final", "1.2") == 0
+    assert compare("maven", "1.2.Final", "1.2.sp.1") == -1
+    assert in_affected_range("maven", "1.2.Final", introduced="0", fixed="1.2.sp.1")
+    assert not in_affected_range("maven", "1.2.sp.1", introduced="0", fixed="1.2.sp.1")
+
+
 def test_maven_compares_every_item_of_a_sublist_against_a_missing_side() -> None:
     assert compare("maven", "1", "1-0.1") == -1
     assert compare("maven", "1-0.1", "1") == 1

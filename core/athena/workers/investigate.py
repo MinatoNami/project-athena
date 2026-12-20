@@ -522,11 +522,11 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
             raise Halted("investigation was halted or paused during triage; verdict not recorded")
         job_id = payload.get("job_id")
         if job_id is not None:
-            closed = session.execute(
-                text("SELECT 1 FROM job WHERE id = :id AND finished_at IS NOT NULL"),
+            still_open = session.execute(
+                text("SELECT 1 FROM job WHERE id = :id AND finished_at IS NULL"),
                 {"id": job_id},
             ).first()
-            if closed is not None:
+            if still_open is None:
                 return {"status": "cancelled"}
 
         finding.triage_disposition = outcome.disposition

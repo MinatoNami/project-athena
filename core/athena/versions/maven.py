@@ -83,6 +83,7 @@ def _parse(version: str) -> _List:
             and end == len(text)
             and not is_digit
             and current.items
+            and not _is_null(item)
         ):
             return _List([item])
         return item

@@ -106,7 +106,11 @@ def finish(
     result: dict[str, Any] | None = None,
     error: str | None = None,
 ) -> None:
-    if job.finished_at is not None:
+    current = session.execute(
+        text("SELECT finished_at FROM job WHERE id = :id FOR UPDATE"),
+        {"id": job.id},
+    ).first()
+    if current is None or current[0] is not None:
         return
     if succeeded or job.attempts >= job.max_attempts:
         job.finished_at = datetime.now(UTC)
