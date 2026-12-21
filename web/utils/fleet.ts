@@ -271,13 +271,22 @@ export function countdown(expiresAt: string | null | undefined, now: number): Co
   return { seconds, label: `${m}:${String(s).padStart(2, '0')}`, expired: seconds === 0 }
 }
 
-/** The URL agents use to reach core: the configured one, else the dashboard origin, else this request. */
-export function nodeCoreUrl(...candidates: (string | null | undefined)[]): string {
-  for (const c of candidates) {
-    const v = (c ?? '').trim()
-    if (/^https?:\/\/[^\s'"]+$/i.test(v)) return v.replace(/\/+$/, '')
+/**
+ * The URL agents use to reach core: NUXT_NODE_CORE_URL only. The dashboard's own origin is
+ * not a safe guess, because the BFF serves /api/* rather than core's /api/v1/*, so an agent
+ * pointed at it fails to enrol unless a gateway routes the agent paths (FLEET_VIEW_PLAN F7).
+ * Returns '' for anything that is not a plain http(s) origin, so the dialog shows a placeholder.
+ */
+export function nodeCoreUrl(configured: string | null | undefined): string {
+  const v = (configured ?? '').trim()
+  if (!/^https?:\/\/[^\s'"]+$/i.test(v)) return ''
+  try {
+    const url = new URL(v)
+    if (url.pathname !== '/' || url.search || url.hash || url.username || url.password) return ''
+    return url.origin
+  } catch {
+    return ''
   }
-  return ''
 }
 
 function shellQuote(value: string): string {

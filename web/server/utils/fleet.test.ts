@@ -156,10 +156,17 @@ test('the enrolment countdown runs to zero and then reports expiry', () => {
 })
 
 test('the core URL prefers the node URL, then the dashboard origin', () => {
-  assert.equal(nodeCoreUrl('https://core.internal:8443/', 'https://athena.example.com'), 'https://core.internal:8443')
-  assert.equal(nodeCoreUrl('', 'https://athena.example.com'), 'https://athena.example.com')
-  assert.equal(nodeCoreUrl(undefined, '', 'http://localhost:3000'), 'http://localhost:3000')
-  assert.equal(nodeCoreUrl('javascript:alert(1)', "https://x'y"), '')
+  assert.equal(nodeCoreUrl('https://core.internal:8443/'), 'https://core.internal:8443')
+  assert.equal(nodeCoreUrl('  http://10.8.0.1:8000  '), 'http://10.8.0.1:8000')
+  // No fallback to the dashboard: an unset value means a placeholder, never a wrong URL.
+  assert.equal(nodeCoreUrl(''), '')
+  assert.equal(nodeCoreUrl(undefined), '')
+  assert.equal(nodeCoreUrl('javascript:alert(1)'), '')
+  assert.equal(nodeCoreUrl("https://x'y"), '')
+  // Agents sign the path they call, so a core URL with a path prefix breaks every request.
+  assert.equal(nodeCoreUrl('https://athena.example.com/core'), '')
+  assert.equal(nodeCoreUrl('https://user:pw@core.internal'), '')
+  assert.equal(nodeCoreUrl('https://core.internal/?x=1'), '')
 })
 
 test('the install command quotes anything a shell would interpret', () => {

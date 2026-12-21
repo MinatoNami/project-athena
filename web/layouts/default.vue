@@ -25,11 +25,8 @@ useEvents(['nodes'], refreshFleet)
 const fleetDegradation = computed(() => degradation(fleet.value ?? null))
 
 const runtime = useRuntimeConfig()
-const requestOrigin = import.meta.server ? useRequestURL().origin : ''
 useState<string>('node-core-url', () =>
-  import.meta.server
-    ? nodeCoreUrl(String(runtime.nodeCoreUrl ?? ''), String(runtime.dashboardOrigin ?? ''), requestOrigin)
-    : '',
+  import.meta.server ? nodeCoreUrl(String(runtime.nodeCoreUrl ?? '')) : '',
 )
 
 const items = computed(() => [

@@ -106,8 +106,10 @@ Rework `web/pages/nodes/index.vue`:
   2. choose the tier;
   3. mint a token.
 - The dialog shows the token and the install command once:
-  `install-node.sh --core <url> --token <t>`. The URL is `NUXT_DASHBOARD_ORIGIN`, or a new
-  `NUXT_NODE_CORE_URL` when agents reach core by another address (see F7).
+  `install-node.sh --core <url> --token <t>`. The URL is `NUXT_NODE_CORE_URL`
+  (`ATHENA_NODE_CORE_URL` in compose), with no fallback: the dashboard's own origin serves
+  `/api/*`, not core's `/api/v1/*`, so it is never a working guess. Unset, the dialog shows a
+  `<core-url>` placeholder and says what to put there (see F7).
 - A 15-minute countdown matches `ENROLMENT_TTL`.
 - The token is never stored in client state after the dialog closes. The API already withholds
   it from idempotent replay.

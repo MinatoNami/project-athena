@@ -155,6 +155,12 @@ sign-in. A refused attempt gets 429 with `Retry-After`, is audited once as
 fleet from behind one NAT, raise the limit for the duration. How to point an agent
 at the gateway or overlay is in [deploy/node/README.md](deploy/node/README.md#reaching-core).
 
+Set `ATHENA_NODE_CORE_URL` in `deploy/.env` to the address agents use: the overlay
+address (`http://100.64.0.10:8000`) or the gateway's root (`https://athena.example.com`).
+The dashboard's "Add a node" dialog puts it in the install command it shows. Unset, the
+dialog shows a `<core-url>` placeholder rather than guess, since the dashboard's own
+address only works for agents when one of these gateways is in front of it.
+
 ## Scanner sandbox egress
 
 Scanners run in throwaway containers with no network. The two that need one, the

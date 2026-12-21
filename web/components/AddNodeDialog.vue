@@ -129,8 +129,10 @@ function close() {
         <button class="btn small" type="button" @click="copy">{{ copied ? 'Copied' : 'Copy' }}</button>
       </div>
       <p v-if="!coreUrl" class="warn">
-        The core URL agents use is not configured: replace <code>&lt;core-url&gt;</code>, or set
-        <code>NUXT_NODE_CORE_URL</code>.
+        Replace <code>&lt;core-url&gt;</code> with the address this host reaches core on: core's
+        address on a private overlay, or the root of a gateway that forwards the agent paths. The
+        dashboard's own address does not work for agents. Set <code>ATHENA_NODE_CORE_URL</code> to
+        fill this in.
       </p>
       <p class="meta" role="timer" aria-live="off">
         Tier {{ tier === 'unknown' ? 'unset' : tier }} · expires in

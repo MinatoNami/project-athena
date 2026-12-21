@@ -413,7 +413,7 @@ NUXT_NODE_CORE_URL         URL agents use to reach core, shown in the "Add a nod
 NUXT_TLS_*                 optional direct TLS, or terminate upstream
 ```
 
-`NUXT_NODE_CORE_URL` is only displayed: the "Add a node" dialog puts it after `--core` in the `install-node.sh` command it shows with a fresh enrolment token. Set it when agents reach core by a different address from the one users type, such as an overlay address or a gateway that forwards the agent paths (FLEET_VIEW_PLAN F7). Unset, the dialog falls back to `NUXT_DASHBOARD_ORIGIN`, then to the origin of the request that loaded the page. Only `http` and `https` URLs are accepted; anything else leaves a `<core-url>` placeholder and the dialog says so.
+`NUXT_NODE_CORE_URL` is only displayed: the "Add a node" dialog puts it after `--core` in the `install-node.sh` command it shows with a fresh enrolment token. Set it to the address agents reach core on: core's address on a private overlay, or the root of a gateway that forwards the agent paths (FLEET_VIEW_PLAN F7). In `deploy/compose.yaml` it is `ATHENA_NODE_CORE_URL`. There is no fallback to the dashboard's own origin: the BFF serves `/api/*` rather than core's `/api/v1/*`, so an agent pointed at the dashboard cannot enrol unless a gateway routes the agent paths, and then that gateway's root is the value to set. Only a bare `http` or `https` origin is accepted, with no path, query or credentials, because agents sign the path they call; anything else leaves a `<core-url>` placeholder and the dialog says what to put there.
 
 `web` is the only service publishing a port. `/healthz` for liveness; readiness gated on core reachability so a partially-started stack does not serve a broken UI.
 
