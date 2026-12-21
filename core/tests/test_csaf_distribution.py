@@ -280,8 +280,12 @@ class Site:
         self.documents = dict(documents)
         self.files: dict[str, bytes] = {}
         self.listing_status = 200
+        self.garbled_rows: set[str] = set()
         self.metadata_extra: dict = {}
         self.requested: list[str] = []
+
+    def _stamp(self, name: str, index: int) -> str:
+        return "not a date" if name in self.garbled_rows else f"2099-01-0{index + 1}T00:00:00Z"
 
     def metadata(self) -> dict:
         return {
@@ -308,7 +312,7 @@ class Site:
             if self.listing_status != 200:
                 return httpx.Response(self.listing_status)
             body = "".join(
-                f'"{name}","2099-01-0{i + 1}T00:00:00Z"\n'
+                f'"{name}","{self._stamp(name, i)}"\n'
                 for i, name in enumerate(sorted(self.documents))
                 if name.startswith("2099/")
             )
@@ -398,6 +402,28 @@ def test_a_document_that_leaves_a_complete_listing_is_retracted(session, poll):
 
     assert poll(site)["retracted"] == 0
     assert len(_audits(session, "CSAF_DOCUMENT_RETRACTED")) == 1
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_partly_unreadable_listing_never_retracts(session, poll):
+    site = Site(
+        {
+            "2099/rhsa-2099_0001.json": _raw("rhsa-2099_0001.json"),
+            "2099/alsa-2099_0007.json": _raw("alsa-2099_0007.json"),
+        }
+    )
+    poll(site)
+
+    site.garbled_rows.add("2099/rhsa-2099_0001.json")
+    result = poll(site)
+    assert result["retracted"] == 0
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _row(session, poll, "2099/rhsa-2099_0001.json").retracted_at is None
+    assert _audits(session, "CSAF_DOCUMENT_RETRACTED") == []
+
+    site.garbled_rows.clear()
+    del site.documents["2099/rhsa-2099_0001.json"]
+    assert poll(site)["retracted"] == 1
 
 
 @pytest.mark.usefixtures("engine")

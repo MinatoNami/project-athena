@@ -125,12 +125,19 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         with feeds.http_client(timeout=60.0) as client:
             _, metadata = feeds.discover_csaf_provider(client, provider)
-            index = feeds.csaf_document_index(client, metadata)
+            index, listing_complete = feeds.csaf_document_listing(client, metadata)
             with session_scope() as session:
                 retry = csaf_ledger.record_listing(session, name, index)
-                retraction = csaf_ledger.retract_missing(session, name, index)
-            retracted = retraction.documents
-            tally(retraction.outcomes)
+                retraction = (
+                    csaf_ledger.retract_missing(session, name, index)
+                    if listing_complete
+                    else None
+                )
+            if retraction is not None:
+                retracted = retraction.documents
+                tally(retraction.outcomes)
+            else:
+                skipped.append("listing: rows could not be read, retraction skipped")
             keys = csaf_integrity.ProviderKeys(client, metadata)
             fresh = [e for e in index if csaf.after_cursor(e, cursor)]
             again = [e for e in index if e.url in retry and not csaf.after_cursor(e, cursor)]

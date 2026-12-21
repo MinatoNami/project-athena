@@ -284,6 +284,35 @@ def test_a_failed_window_keeps_the_progress_already_made(session, nvd_job):
 
 
 @pytest.mark.usefixtures("engine")
+def test_an_empty_page_before_the_reported_total_fails_and_keeps_the_cursor(session, nvd_job):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"totalResults": 0})
+        if len(calls) == 2:
+            body = {"totalResults": 3, "vulnerabilities": [{"cve": {"id": "CVE-2099-9001"}}]}
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, json={"totalResults": 3, "vulnerabilities": []})
+
+    result = nvd_job(handle)
+    assert result["status"] == "failed" and "empty page" in result["error"]
+    reached = nvd.parse_cursor(session.get(IntelSource, "nvd").cursor)
+    assert reached is not None
+    assert datetime.now(UTC) - reached > timedelta(days=39)
+
+    resumed = []
+
+    def resume(request):
+        resumed.append(request.url.params["lastModStartDate"])
+        return httpx.Response(200, json={"totalResults": 0})
+
+    assert nvd_job(resume)["status"] == "ok"
+    assert resumed[0] == nvd.stamp(reached)
+
+
+@pytest.mark.usefixtures("engine")
 def test_a_disabled_feed_fetches_nothing(nvd_job):
     nvd_job.settings.nvd_enabled = False
     assert nvd_job(lambda r: pytest.fail("fetched"))["status"] == "disabled"

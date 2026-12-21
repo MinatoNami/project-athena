@@ -183,9 +183,15 @@ def directory_urls(metadata: dict[str, Any]) -> list[str]:
 
 
 def rolie_entries(feed: dict[str, Any], feed_url: str) -> list[IndexEntry]:
+    return rolie_listing(feed, feed_url)[0]
+
+
+def rolie_listing(feed: dict[str, Any], feed_url: str) -> tuple[list[IndexEntry], bool]:
     entries = []
+    complete = True
     for entry in (feed.get("feed") or {}).get("entry") or []:
         if not isinstance(entry, dict):
+            complete = False
             continue
         updated = parse_time(entry.get("updated"))
         href = (entry.get("content") or {}).get("src")
@@ -199,6 +205,7 @@ def rolie_entries(feed: dict[str, Any], feed_url: str) -> list[IndexEntry]:
                 None,
             )
         if updated is None or not isinstance(href, str):
+            complete = False
             continue
         url = urljoin(feed_url, href)
         if same_host(url, feed_url):
@@ -210,7 +217,9 @@ def rolie_entries(feed: dict[str, Any], feed_url: str) -> list[IndexEntry]:
                     signature=next(iter(_links(entry, "signature", feed_url)), None),
                 )
             )
-    return entries
+        else:
+            complete = False
+    return entries, complete
 
 
 def _links(entry: dict[str, Any], rel: str, feed_url: str) -> list[str]:
@@ -283,19 +292,33 @@ def url_stem(url: str) -> str:
 
 
 def changes_entries(body: str, directory_url: str) -> list[IndexEntry]:
+    return changes_listing(body, directory_url)[0]
+
+
+def changes_listing(body: str, directory_url: str) -> tuple[list[IndexEntry], bool]:
+    """Parse changes.csv; the flag is False when a row that may name a document was dropped."""
     base = directory_url if directory_url.endswith("/") else directory_url + "/"
     entries = []
+    complete = True
     for row in csv.reader(io.StringIO(body)):
+        if not any(cell.strip() for cell in row):
+            continue
+        path = row[0].strip()
         if len(row) < 2:
+            complete = False
+            continue
+        if not path.endswith(".json"):
             continue
         updated = parse_time(row[1])
-        path = row[0].strip()
-        if updated is None or not path.endswith(".json"):
+        if updated is None:
+            complete = False
             continue
         url = urljoin(base, path)
         if same_host(url, base) and url.startswith(base):
             entries.append(IndexEntry(updated=updated, url=url))
-    return entries
+        else:
+            complete = False
+    return entries, complete
 
 
 def merge_index(entries: list[IndexEntry]) -> list[IndexEntry]:

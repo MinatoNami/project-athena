@@ -258,13 +258,25 @@ def discover_csaf_provider(client: httpx.Client, provider: str) -> tuple[str, di
 def csaf_document_index(
     client: httpx.Client, metadata: dict[str, Any]
 ) -> list[csaf.IndexEntry]:
+    return csaf_document_listing(client, metadata)[0]
+
+
+def csaf_document_listing(
+    client: httpx.Client, metadata: dict[str, Any]
+) -> tuple[list[csaf.IndexEntry], bool]:
+    """The merged index, and whether every row of every listing was understood."""
     entries: list[csaf.IndexEntry] = []
+    complete = True
     for directory in csaf.directory_urls(metadata):
         base = directory if directory.endswith("/") else directory + "/"
-        entries += csaf.changes_entries(_csaf_get(client, base + "changes.csv").text, base)
+        found, ok = csaf.changes_listing(_csaf_get(client, base + "changes.csv").text, base)
+        entries += found
+        complete = complete and ok
     for feed_url in csaf.public_rolie_feeds(metadata):
-        entries += csaf.rolie_entries(_csaf_json(client, feed_url), feed_url)
-    return csaf.merge_index(entries)
+        found, ok = csaf.rolie_listing(_csaf_json(client, feed_url), feed_url)
+        entries += found
+        complete = complete and ok
+    return csaf.merge_index(entries), complete
 
 
 def fetch_csaf_document(client: httpx.Client, url: str) -> dict[str, Any]:
@@ -367,8 +379,10 @@ class NvdClient:
         while True:
             body = self._get({**params, "resultsPerPage": page_size, "startIndex": start})
             items = body.get("vulnerabilities") or []
-            yield body
             total = body.get("totalResults")
+            if not items and isinstance(total, int) and start < total:
+                raise FeedError(f"NVD: empty page at {start} of {total} results")
+            yield body
             start += len(items)
             if not items or not isinstance(total, int) or start >= total:
                 return
