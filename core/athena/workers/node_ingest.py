@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from athena.audit import record
 from athena.db.base import session_scope
@@ -50,6 +50,13 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
 
         capability = task.result.get("capability") or task.capability
         data = task.result.get("data")
+
+        session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended(f"{asset.id}:{capability}", 0)))
+        )
+        if _newer_observation_applied(session, task=task, asset=asset):
+            log.info("node.ingest_stale", capability=capability, task=str(task.id))
+            return {"status": "skipped", "reason": "a newer observation was already applied"}
 
         run = start_scan(
             session,
@@ -97,6 +104,21 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
 
     log.info("node.ingested", capability=capability, asset=str(node.asset_id), **stats)
     return {"status": "succeeded", "capability": capability, **stats}
+
+
+def _newer_observation_applied(session, *, task: NodeTask, asset: Asset) -> bool:
+    newer = session.execute(
+        select(NodeTask.id)
+        .join(Node, Node.id == NodeTask.node_id)
+        .where(
+            Node.asset_id == asset.id,
+            NodeTask.capability == task.capability,
+            NodeTask.scan_run_id.is_not(None),
+            NodeTask.issued_at > task.issued_at,
+        )
+        .limit(1)
+    ).first()
+    return newer is not None
 
 
 def _apply(

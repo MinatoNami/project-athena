@@ -710,6 +710,50 @@ def test_a_result_that_fails_ingest_midway_writes_no_host_state(session, monkeyp
     assert run.status == "failed"
 
 
+def test_a_delayed_older_observation_does_not_overwrite_a_newer_one(session, monkeypatch):
+    from athena.db.models import HostFile, Node, NodeTask
+    from athena.workers import node_ingest
+
+    @contextmanager
+    def same_session():
+        yield session
+        session.flush()
+
+    monkeypatch.setattr(node_ingest, "session_scope", same_session)
+    host = _host(session)
+    node = Node(
+        display_name="n", public_key=uuid.uuid4().bytes * 2, capabilities=[],
+        asset_id=host.id, agent_version="0.2.0",
+    )
+    session.add(node)
+    session.flush()
+
+    def task_with(data, issued):
+        task = NodeTask(
+            node_id=node.id, capability="list_pth_files", args={}, issued_at=issued,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5), nonce=uuid.uuid4().hex,
+            succeeded=True, result={"capability": "list_pth_files", "data": data},
+        )
+        session.add(task)
+        session.flush()
+        return task
+
+    now = datetime.now(UTC)
+    old_report = _pth_report(_pth(f"{SITE}/old.pth", b"import old\n"))
+    new_report = _pth_report(_pth(f"{SITE}/new.pth", b"import new\n"))
+    older = task_with(old_report, now - timedelta(minutes=5))
+    newer = task_with(new_report, now)
+
+    assert node_ingest.ingest({"task_id": newer.id})["status"] == "succeeded"
+    stale = node_ingest.ingest({"task_id": older.id})
+    assert stale["status"] == "skipped"
+    assert "newer" in stale["reason"]
+
+    assert [r.path for r in _rows(session, HostFile, host)] == [f"{SITE}/new.pth"]
+    assert older.scan_run_id is None
+    assert newer.scan_run_id is not None
+
+
 def test_a_malformed_report_fails_without_writing(session, monkeypatch):
     from athena.db.models import HostFile
 

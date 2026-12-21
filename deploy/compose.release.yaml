@@ -7,6 +7,8 @@ services:
     image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
   scheduler:
     image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
+  egress-proxy:
+    image: "${ATHENA_CORE_IMAGE:?deploy.sh --release sets ATHENA_CORE_IMAGE to a verified digest}"
   executor:
     image: "${ATHENA_EXECUTOR_IMAGE:?deploy.sh --release sets ATHENA_EXECUTOR_IMAGE to a verified digest}"
   web:

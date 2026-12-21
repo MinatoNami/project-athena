@@ -187,8 +187,7 @@ def trivy_findings(path: Path) -> tuple[list[Finding], int]:
     packages = 0
     for result in results:
         target = f"{artifact}:{result.get('Target', '')}"
-        packages += len(result.get("Packages") or [])
-        for vuln in result.get("Vulnerabilities") or []:
+        packages += len(result.get("Packages") or [])        for vuln in result.get("Vulnerabilities") or []:
             ids = {vuln.get("VulnerabilityID", "")} | set(vuln.get("VendorIDs") or [])
             ids = {i for i in ids if isinstance(i, str) and i}
             if ids:
@@ -200,6 +199,10 @@ def trivy_findings(path: Path) -> tuple[list[Finding], int]:
                         ids=frozenset(ids),
                     )
                 )
+    if packages == 0:
+        raise GateError(
+            f"Trivy report {path} lists no packages; an image with no package inventory is not clean"
+        )
     return findings, packages
 
 
