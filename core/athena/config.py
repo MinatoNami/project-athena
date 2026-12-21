@@ -102,6 +102,9 @@ class Settings(BaseSettings):
     sandbox_runner_max_concurrency: int = Field(default=8, ge=1, le=64)
 
     node_integrity_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_INTEGRITY_PATHS))
+    node_late_after_seconds: int = Field(default=120, ge=30, le=86_400)
+    node_offline_after_seconds: int = Field(default=900, ge=60, le=7 * 86_400)
+    node_collector_stale_after_hours: int = Field(default=12, ge=1, le=24 * 30)
 
     @field_validator("node_integrity_paths")
     @classmethod

@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import uuid
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+
+from athena.audit import record
+from athena.config import get_settings
+from athena.db.models import Asset, Finding, Node
+from athena.findings.kinds import CLOSED_STATES
+from athena.nodes import health
+from athena.nodes.dispatch import COLLECTION_ORDER, collection_args
+from athena.nodes.protocol import EVIDENCE_CAPABILITY
+from athena.queue import publish
+
+NODES_TOPIC = "nodes"
+STATUS_CHANGED = "NODE_STATUS_CHANGED"
+
+LATEST_OUTCOMES = text(
+    "SELECT DISTINCT ON (t.node_id, t.capability) t.node_id, t.capability, t.completed_at, "
+    "t.succeeded, t.error, s.status AS scan_status, s.error AS scan_error "
+    "FROM node_task t LEFT JOIN scan_run s ON s.id = t.scan_run_id "
+    "WHERE t.completed_at IS NOT NULL AND t.capability <> :evidence "
+    "AND t.node_id = ANY(:ids) "
+    "ORDER BY t.node_id, t.capability, t.completed_at DESC"
+)
+
+
+def thresholds() -> health.Thresholds:
+    settings = get_settings()
+    return health.Thresholds(
+        late_after=timedelta(seconds=settings.node_late_after_seconds),
+        offline_after=timedelta(seconds=settings.node_offline_after_seconds),
+        collector_stale_after=timedelta(hours=settings.node_collector_stale_after_hours),
+    )
+
+
+def status_of(node: Node, now: datetime, limits: health.Thresholds | None = None) -> str:
+    return health.node_status(
+        last_seen_at=node.last_seen_at,
+        revoked_at=node.revoked_at,
+        now=now,
+        thresholds=limits or thresholds(),
+    )
+
+
+def latest_outcomes(
+    session: Session, node_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, dict[str, health.TaskOutcome]]:
+    out: dict[uuid.UUID, dict[str, health.TaskOutcome]] = defaultdict(dict)
+    if not node_ids:
+        return out
+    rows = session.execute(
+        LATEST_OUTCOMES, {"ids": list(node_ids), "evidence": EVIDENCE_CAPABILITY}
+    ).mappings()
+    for row in rows:
+        out[row["node_id"]][row["capability"]] = health.TaskOutcome(
+            completed_at=row["completed_at"],
+            succeeded=row["succeeded"],
+            scan_status=row["scan_status"],
+            error=(row["error"] or row["scan_error"]),
+        )
+    return out
+
+
+def requested(node: Node) -> dict[str, bool]:
+    return {cap: collection_args(cap, node) is not None for cap in COLLECTION_ORDER}
+
+
+def open_findings(session: Session, nodes: Sequence[Node]) -> dict[uuid.UUID, dict[str, int]]:
+    by_asset = {n.asset_id: n.id for n in nodes if n.asset_id is not None}
+    ids = [n.id for n in nodes]
+    out: dict[uuid.UUID, dict[str, int]] = {n.id: {} for n in nodes}
+    if not ids:
+        return out
+    band = func.coalesce(Finding.risk_band, Finding.severity, "unknown")
+    belongs = Finding.node_id.in_(ids)
+    if by_asset:
+        belongs = belongs | Finding.asset_id.in_(list(by_asset))
+    rows = session.execute(
+        select(Finding.node_id, Finding.asset_id, band, func.count())
+        .where(Finding.state.notin_(CLOSED_STATES), belongs)
+        .group_by(Finding.node_id, Finding.asset_id, band)
+    ).all()
+    for node_id, asset_id, level, count in rows:
+        target = node_id if node_id in out else by_asset.get(asset_id)
+        if target is None:
+            continue
+        out[target][level] = out[target].get(level, 0) + count
+    return out
+
+
+def tiers(session: Session, nodes: Sequence[Node]) -> dict[uuid.UUID, str]:
+    asset_ids = [n.asset_id for n in nodes if n.asset_id is not None]
+    if not asset_ids:
+        return {}
+    rows = session.execute(select(Asset.id, Asset.tier).where(Asset.id.in_(asset_ids))).all()
+    by_asset = dict(rows)
+    return {n.id: by_asset[n.asset_id] for n in nodes if n.asset_id in by_asset}
+
+
+def describe(session: Session, nodes: Sequence[Node], now: datetime) -> list[dict[str, Any]]:
+    limits = thresholds()
+    outcomes = latest_outcomes(session, [n.id for n in nodes])
+    findings = open_findings(session, nodes)
+    tier = tiers(session, nodes)
+    newest = health.newest_version(n.agent_version for n in nodes if n.revoked_at is None)
+    described = []
+    for n in nodes:
+        status = status_of(n, now, limits)
+        described.append(
+            {
+                "id": str(n.id),
+                "display_name": n.display_name,
+                "asset_id": str(n.asset_id) if n.asset_id else None,
+                "tier": tier.get(n.id, "unknown"),
+                "platform": n.platform,
+                "arch": n.arch,
+                "agent_version": n.agent_version,
+                "agent_version_behind": health.version_behind(n.agent_version, newest),
+                "capabilities": n.capabilities,
+                "user_paths": n.user_paths,
+                "enrolled_at": n.enrolled_at,
+                "last_seen_at": n.last_seen_at,
+                "status": status,
+                "status_changed_at": n.status_changed_at,
+                "revoked": status == health.REVOKED,
+                "offline": status in (health.OFFLINE, health.NEVER_REPORTED),
+                "collection": None
+                if status == health.REVOKED
+                else health.collection_health(
+                    outcomes.get(n.id, {}),
+                    expected=COLLECTION_ORDER,
+                    requested=requested(n),
+                    now=now,
+                    thresholds=limits,
+                ),
+                "open_findings": findings.get(n.id, {}),
+            }
+        )
+    return described
+
+
+def thresholds_payload() -> dict[str, int]:
+    limits = thresholds()
+    return {
+        "late_after_seconds": int(limits.late_after.total_seconds()),
+        "offline_after_seconds": int(limits.offline_after.total_seconds()),
+        "collector_stale_after_seconds": int(limits.collector_stale_after.total_seconds()),
+    }
+
+
+def set_status(
+    session: Session, node: Node, status: str, *, actor: str, now: datetime, audit: bool = True
+) -> bool:
+    if node.status == status:
+        return False
+    previous = node.status
+    node.status = status
+    node.status_changed_at = now
+    publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
+    if audit and previous is not None:
+        record(
+            session,
+            actor=actor,
+            action=STATUS_CHANGED,
+            subject=f"node:{node.id}",
+            detail={
+                "from": previous,
+                "to": status,
+                "last_seen_at": node.last_seen_at.isoformat() if node.last_seen_at else None,
+            },
+        )
+    return True
+
+
+def sweep_statuses(session: Session, now: datetime) -> list[dict[str, Any]]:
+    limits = thresholds()
+    changed = []
+    nodes = session.execute(select(Node).order_by(Node.id).with_for_update(skip_locked=True))
+    for node in nodes.scalars():
+        previous = node.status
+        status = status_of(node, now, limits)
+        if set_status(session, node, status, actor="system", now=now):
+            changed.append({"node_id": str(node.id), "from": previous, "to": status})
+    return changed

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -19,7 +19,7 @@ from athena.db.models import (
     Node,
     ScanRun,
 )
-from athena.nodes import integrity
+from athena.nodes import fleet, health, integrity
 from athena.nodes.host_state import (
     CATEGORY_AGENT_CONFIG,
     CATEGORY_INTEGRITY,
@@ -156,8 +156,9 @@ def host_state_summary(
             "enrolled_at": node.enrolled_at,
             "last_seen_at": node.last_seen_at,
             "revoked": node.revoked_at is not None,
-            "offline": node.last_seen_at is None
-            or (now - node.last_seen_at) > timedelta(minutes=5),
+            "status": fleet.status_of(node, now),
+            "status_changed_at": node.status_changed_at,
+            "offline": fleet.status_of(node, now) in (health.OFFLINE, health.NEVER_REPORTED),
         },
         "counts": counts,
         "open_integrity_changes": (

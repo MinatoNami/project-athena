@@ -9,7 +9,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
@@ -18,6 +18,7 @@ from athena.api.deps import Principal, administer_with_step_up, can_operate, can
 from athena.api.idempotency import withhold_from_replay
 from athena.audit import record, record_isolated
 from athena.db.models import Node, NodeEnrolmentToken, NodeNonce, NodeTask
+from athena.nodes import fleet, health
 from athena.nodes.keys import task_signing_key, task_signing_public_key
 from athena.nodes.paths import MAX_USER_PATHS, validate_user_paths
 from athena.nodes.protocol import (
@@ -32,6 +33,7 @@ from athena.nodes.protocol import (
     unb64,
     verify_node_signature,
 )
+from athena.queue import publish
 
 router = APIRouter(prefix="/nodes", tags=["nodes"])
 
@@ -179,6 +181,7 @@ def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) 
 
     row.consumed_at = now
     row.consumed_by_node = node.id
+    fleet.set_status(session, node, health.NEVER_REPORTED, actor=f"node:{node.id}", now=now)
 
     _flag_possible_duplicates(session, node=node, asset=asset, machine_id=body.machine_id)
 
@@ -298,7 +301,10 @@ async def authenticated_node(
         )
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Replayed request")
 
-    node.last_seen_at = datetime.now(UTC)
+    now = datetime.now(UTC)
+    node.last_seen_at = now
+    if node.status != health.REPORTING:
+        fleet.set_status(session, node, health.REPORTING, actor=f"node:{node.id}", now=now)
     return node
 
 
@@ -479,6 +485,7 @@ def submit_result(
     task.succeeded = body.succeeded
     task.result = body.result
     task.error = body.error
+    publish(session, topic=fleet.NODES_TOPIC, subject_id=str(node.id))
 
     if (body.succeeded and body.result is not None) or task.capability == EVIDENCE_CAPABILITY:
         from athena.queue import enqueue
@@ -495,29 +502,93 @@ def submit_result(
 
 @router.get("")
 def list_nodes(
-    _: Principal = Depends(can_read), session: Session = Depends(db)
+    status_filter: str | None = Query(default=None, alias="status"),
+    platform: str | None = Query(default=None, max_length=64),
+    q: str | None = Query(default=None, max_length=255),
+    _: Principal = Depends(can_read),
+    session: Session = Depends(db),
 ) -> dict[str, Any]:
-    nodes = session.execute(select(Node).order_by(Node.display_name)).scalars().all()
+    if status_filter is not None and status_filter not in health.NODE_STATUSES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unknown node status")
+    nodes = session.execute(select(Node).order_by(Node.display_name, Node.id)).scalars().all()
     now = datetime.now(UTC)
+    described = fleet.describe(session, nodes, now)
+    summary = health.fleet_summary(n["status"] for n in described)
+    versions: dict[str, int] = {}
+    for n in described:
+        if not n["revoked"]:
+            key = n["agent_version"] or "unknown"
+            versions[key] = versions.get(key, 0) + 1
+    platforms = sorted({n["platform"] for n in described if n["platform"]})
+
+    def keep(n: dict[str, Any]) -> bool:
+        if status_filter is not None and n["status"] != status_filter:
+            return False
+        if platform is not None and n["platform"] != platform:
+            return False
+        return not (q and q.strip().lower() not in n["display_name"].lower())
+
     return {
-        "nodes": [
+        "nodes": [n for n in described if keep(n)],
+        "summary": summary,
+        "agent_versions": versions,
+        "newest_agent_version": health.newest_version(versions),
+        "platforms": platforms,
+        "thresholds": fleet.thresholds_payload(),
+        "as_of": now,
+    }
+
+
+@router.get("/{node_id}/tasks")
+def node_tasks(
+    node_id: str,
+    limit: int = Query(default=20, ge=1, le=100),
+    _: Principal = Depends(can_read),
+    session: Session = Depends(db),
+) -> dict[str, Any]:
+    node = _node_or_404(session, node_id)
+    rows = session.execute(
+        select(NodeTask)
+        .where(NodeTask.node_id == node.id)
+        .order_by(NodeTask.issued_at.desc(), NodeTask.id)
+        .limit(limit)
+    ).scalars().all()
+    now = datetime.now(UTC)
+
+    def state(t: NodeTask) -> str:
+        if t.completed_at is not None:
+            return "succeeded" if t.succeeded else "failed"
+        if t.expires_at <= now:
+            return "expired"
+        return "dispatched" if t.dispatched_at is not None else "queued"
+
+    return {
+        "tasks": [
             {
-                "id": str(n.id),
-                "display_name": n.display_name,
-                "asset_id": str(n.asset_id) if n.asset_id else None,
-                "platform": n.platform,
-                "arch": n.arch,
-                "agent_version": n.agent_version,
-                "capabilities": n.capabilities,
-                "user_paths": n.user_paths,
-                "enrolled_at": n.enrolled_at,
-                "last_seen_at": n.last_seen_at,
-                "revoked": n.revoked_at is not None,
-                "offline": n.last_seen_at is None or (now - n.last_seen_at) > timedelta(minutes=5),
+                "id": str(t.id),
+                "capability": t.capability,
+                "state": state(t),
+                "issued_at": t.issued_at,
+                "dispatched_at": t.dispatched_at,
+                "completed_at": t.completed_at,
+                "expires_at": t.expires_at,
+                "error": t.error,
+                "scan_run_id": str(t.scan_run_id) if t.scan_run_id else None,
             }
-            for n in nodes
+            for t in rows
         ]
     }
+
+
+def _node_or_404(session: Session, node_id: str) -> Node:
+    try:
+        key = uuid.UUID(node_id)
+    except ValueError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such node") from None
+    node = session.get(Node, key)
+    if node is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such node")
+    return node
 
 
 @router.post("/{node_id}/collect", status_code=status.HTTP_202_ACCEPTED)
@@ -528,11 +599,12 @@ def collect_now(
 ) -> dict:
     from athena.nodes.dispatch import enqueue_collection
 
-    node = session.get(Node, uuid.UUID(node_id))
-    if node is None or node.revoked_at is not None:
+    node = _node_or_404(session, node_id)
+    if node.revoked_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such node")
 
     created = enqueue_collection(session, node)
+    publish(session, topic=fleet.NODES_TOPIC, subject_id=str(node.id))
     record(
         session,
         actor=principal.actor,
@@ -549,11 +621,12 @@ def revoke_node(
     principal: Principal = Depends(administer_with_step_up),
     session: Session = Depends(db),
 ) -> dict:
-    node = session.get(Node, uuid.UUID(node_id))
-    if node is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such node")
+    node = _node_or_404(session, node_id)
 
     node.revoked_at = datetime.now(UTC)
+    fleet.set_status(
+        session, node, health.REVOKED, actor=principal.actor, now=node.revoked_at, audit=False
+    )
     if node.asset_id:
         from athena.db.models import Asset
         from athena.inventory.service import tombstone_asset

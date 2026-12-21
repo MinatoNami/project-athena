@@ -1,0 +1,204 @@
+# Fleet view plan
+
+**Status:** Draft · **Date:** 21 December 2026 · **Base:** `phase/integration` (b6d4af6)
+
+One Athena core already controls many hosts: each runs `athena-node`, which dials out to
+core, polls for signed tasks and returns results (TECHNICAL_DESIGN §2, §11). This plan makes
+that fleet observable from one place: whether every host is reporting, whether its data is
+complete, and what needs attention, without opening each node.
+
+Out of scope: the macOS agent (`phase/macos-node`), federating several cores, and the mTLS or
+WebSocket transport. Nothing here precludes them.
+
+## 1. Where it stands on `phase/integration`
+
+| Exists | Where |
+|---|---|
+| Node list: name, platform, agent version, last seen, reporting/offline/revoked | `web/pages/nodes/index.vue`, `GET /nodes` |
+| Per-node host state: processes, services, files, binaries, sign-in events, baseline acceptance | `web/pages/nodes/[id].vue`, `GET /nodes/{id}/host-state` and tabs |
+| Enrol token, collect now, revoke, narrow read scope | API only: `POST /nodes/enrol-token`, `POST /nodes/{id}/collect`, `DELETE /nodes/{id}`, `DELETE /nodes/{id}/user-paths` |
+| Six-hourly collection and a 60 s node sweep | `nodes/dispatch.py` (`COLLECTION_INTERVAL`, `nodes_due`), `workers/scheduler.py` (`_sweep_nodes`) |
+| Node activity in the audit log | `NODE_*` actions, shown in `activity.vue` |
+
+| Missing | Effect |
+|---|---|
+| A fleet summary | No count of how many hosts are reporting out of how many. Coverage has no denominator, which breaks principle 4 of TECHNICAL_DESIGN §1. |
+| Collection health per node | A node can check in every 15 s while half its collectors fail. The list shows it as "reporting". |
+| Live updates for nodes | The list listens only to the `assets` topic. A node going offline appears only after a reload. |
+| Offline as a visible degradation | WEB_UI principle 6 calls for a persistent banner for an offline node. There is none. |
+| Enrolment, collect now and revoke in the UI | Each needs a hand-made API call with a session. |
+| Alerts | TECHNICAL_DESIGN §17 lists "node unseen > 24h". Nothing sends it. |
+| Operational metrics | §17 lists `athena_node_last_seen_seconds`. No Prometheus exporter exists. |
+| Hard-coded threshold | `offline` is a literal 5 minutes in `list_nodes`. |
+| A guide to reaching core from other networks | README says to route only the web port, but remote agents need the node endpoints. |
+| Activity label mismatch | `activity.vue` labels `NODE_REMOVED`, but the router records `NODE_REVOKED`. |
+
+## 2. Slices
+
+Each slice is reviewable on its own. F1 and F2 come first because everything else reads them.
+
+### F1. Fleet health model and API
+
+- **Pure status function** `nodes/health.py::node_status(node, now, settings)` returns one of
+  `reporting`, `late`, `offline`, `never_reported` or `revoked`. Defaults:
+  - late after 2 minutes, which is 8 missed polls;
+  - offline after 15 minutes;
+  - both configurable as `ATHENA_NODE_LATE_AFTER_SECONDS` and `ATHENA_NODE_OFFLINE_AFTER_SECONDS`, with `ATHENA_NODE_COLLECTOR_STALE_AFTER_HOURS` (default 12) for collectors.
+  - `list_nodes` drops its literal 5 minutes.
+- **Pure collection-health function** over the latest completed task per capability. Each
+  capability is `fresh`, `stale`, `failed`, `partial` or `not_observed`, reusing `scan_run`
+  status for partial runs. The node gets the ratio "n of m collectors fresh" plus the names of
+  failing collectors. A collector the core never asks for, such as `check_file_integrity` with
+  no paths configured, is `not_requested` and excluded from the denominator.
+- **Extend `GET /nodes`**:
+  - per node: `status`, `collection` (as above), `tier`, open findings by severity on the
+    node's asset, and `agent_version_behind` (compared with the newest version any enrolled
+    node reports, since there is no release channel yet);
+  - a `summary` block: counts per status with the total as denominator, and agent versions in
+    use;
+  - filters `?status=`, `?platform=`, `?q=`.
+- **Query cost:** a single `DISTINCT ON (node_id, capability)` over `node_task`. Migration
+  `0094_node_task_latest_idx` adds `(node_id, capability, completed_at DESC)`, chained from
+  0093 on `phase/integration`.
+- **Fix** the `NODE_REMOVED` label in `activity.vue` to `NODE_REVOKED`, and add labels for the
+  other `NODE_*` actions.
+
+### F2. Status transitions and the `nodes` event topic
+
+- Store the last published status. Migration `0095_node_status` adds `node.status` and
+  `node.status_changed_at`.
+- Every 60 s the scheduler enqueues a `nodes.status_sweep` job, and the worker computes `node_status` for every node. It runs on the worker because the worker already holds UPDATE on `node`; the scheduler does not, and needs no new grant. Where it differs
+  from the stored value, the sweep updates the row, publishes topic `nodes`, and records audit
+  action `NODE_STATUS_CHANGED`.
+- `authenticated_node` publishes only when a poll moves a node out of `late`, `offline` or
+  `never_reported`. This keeps a 15 s heartbeat from flooding the outbox.
+- Enrol, revoke, collection requested and each `node_task` result also publish `nodes`.
+- Add `nodes` to the allowed topics in `routers/events.py` and to `TOPICS` in
+  `web/composables/useEvents.ts`.
+
+### F3. Fleet list page
+
+Rework `web/pages/nodes/index.vue`:
+
+- **Summary strip:** `StatTile`s for reporting, late, offline, never reported and revoked,
+  each "of N".
+- **Filters** for status and platform, plus search.
+- **Columns:** node, tier, platform, agent (with a "behind" chip), last seen
+  (`FreshnessIndicator` with the late/offline thresholds), collectors ("9 of 10", with the
+  failing names on hover), open findings (`SeverityChip` counts), and status.
+- **Row actions:**
+  - "Collect now", for operators;
+  - "Revoke", for admins only, with step-up and typed confirmation, reusing the step-up flow
+    from `nodes/[id].vue`.
+- **Live updates:** listen to `nodes` and `assets`.
+- **Layout:**
+  - add a `DegradationBanner` to `layouts/default.vue` when any non-revoked node is offline:
+    "2 nodes offline: their inventory is stale and findings on them are not being
+    re-checked." It links to `/nodes?status=offline`.
+  - add an offline count to the Nodes nav item.
+- Treat every node-reported string as untrusted and render it through `UntrustedText`, as the
+  page already does.
+
+### F4. Enrol a node from the dashboard
+
+- An "Add a node" dialog for admins:
+  1. step-up;
+  2. choose the tier;
+  3. mint a token.
+- The dialog shows the token and the install command once:
+  `install-node.sh --core <url> --token <t>`. The URL is `NUXT_DASHBOARD_ORIGIN`, or a new
+  `NUXT_NODE_CORE_URL` when agents reach core by another address (see F7).
+- A 15-minute countdown matches `ENROLMENT_TTL`.
+- The token is never stored in client state after the dialog closes. The API already withholds
+  it from idempotent replay.
+- The dialog waits on the `nodes` event and turns into "enrolled: <name>" when the node
+  arrives. If the token expires first, it says so and offers a new one.
+
+### F5. Node detail additions
+
+Add the following to `web/pages/nodes/[id].vue` above the tabs:
+
+- a **Collectors** panel, one row per capability: last completed, outcome, `partial` reason
+  or error, and next scheduled run;
+- a **Recent tasks** list, the last 20 `node_task` rows. This needs
+  `GET /nodes/{id}/tasks?limit=`, which is read-only for `can_read`, and shows no `result`
+  payloads, only outcome and error;
+- **Collect now** and **Revoke** buttons, the same as on the list;
+- the node's read scope: whether user paths are opted in, and the existing "narrow" action.
+
+### F6. Alerts and operational metrics
+
+- **New notification kinds** in `notify/message.py`:
+  - `node.offline`, sent when a node has been unseen longer than `ATHENA_NODE_ALERT_AFTER`
+    (default 24 h, per §17);
+  - `node.back_online`;
+  - `node.collection_failing`, sent when the same collector fails 3 times in a row.
+- Kinds are sent once per transition and keyed on `(node_id, status_changed_at)`, so a
+  restarted scheduler does not resend. Delivery reuses the existing channels and the digest.
+- **Prometheus `/metrics`** on the api process only, never proxied by the BFF:
+  - `athena_node_last_seen_seconds{node}`
+  - `athena_nodes{status}`
+  - `athena_node_collector_failures_total{capability}`
+
+  Bind it to the internal network and document that it carries node names.
+
+### F7. Reaching core from other networks
+
+Add a README section and `deploy/gateway/` examples:
+
+- **Recommended:** put core and agents on a private overlay (WireGuard or Tailscale) and
+  point agents at core's overlay address. Nothing new is public.
+- **Otherwise:** a gateway that exposes the dashboard plus a fixed allowlist of agent paths:
+  - `/api/v1/nodes/enrol`
+  - `/api/v1/nodes/tasks`
+  - `/api/v1/nodes/results`
+  - `/api/v1/nodes/grant-results`
+  - `/api/v1/nodes/grant-revocations`
+
+  All other `/api/v1/*` paths stay unreachable. Provide Caddy and nginx examples, with a test
+  that the example config refuses `/api/v1/findings`.
+- Add `nodes/enrol` to the IP rate limiter (`api/ratelimit.py`). It is token-gated, but once
+  exposed it is the one unauthenticated agent path.
+- `athena doctor` warns when a node's last request came from outside the expected network,
+  where that can be known.
+
+## 3. Order and sizing
+
+| Slice | Depends on | Rough size |
+|---|---|---|
+| F1 health model and API | — | M |
+| F2 transitions and events | F1 | S |
+| F3 fleet list | F1, F2 | M |
+| F4 enrol from UI | F2 | S |
+| F5 detail additions | F1 | S |
+| F6 alerts and metrics | F2 | M |
+| F7 networking guide | — | S, can start any time |
+
+Branch `fleet/view` from `phase/integration`, with one PR against it once F1 to F6 are done.
+F7 can go in the same PR or ship first on its own. ADR `0070-fleet-health-model` records the
+thresholds and the decision to publish on transitions rather than on heartbeats. Postgres
+test ports use the 560xx block.
+
+## 4. Tests and acceptance
+
+- **Unit:** `node_status` and collection health over clock edges, a never-reporting node, a
+  revoked node, `not_requested` collectors, and partial runs that must not count as fresh.
+- **API:**
+  - `GET /nodes` summary counts and filters;
+  - only transitions publish (a test polls 20 times and expects one event);
+  - role checks on the new task-history route;
+  - the route-introspection test still passes.
+- **Web:** `*.test.ts` for status formatting and the banner condition, following
+  `web/server/utils/*.test.ts`.
+- **Acceptance on the fixture estate:**
+  1. Stop `athena-node` on one fixture host. Without a reload, the list shows it late, then
+     offline, and the banner appears.
+  2. With `ATHENA_NODE_ALERT_AFTER` lowered, exactly one `node.offline` notification is sent.
+  3. Restart the agent. It returns to reporting, `node.back_online` is sent once, and the
+     banner clears.
+  4. Break one collector, for example by removing journal access. The node still shows
+     reporting, but "9 of 10 collectors", naming `list_auth_events`. After three runs,
+     `node.collection_failing` is sent.
+  5. Enrol a new host from the dashboard dialog. The dialog turns into "enrolled" through the
+     event, and the audit log records mint, enrol and every status change.
+  6. Through the F7 gateway example, the agent works and `/api/v1/findings` is refused.

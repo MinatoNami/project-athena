@@ -28,6 +28,7 @@ from athena.workers import (
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
     node_ingest,  # noqa: F401
+    node_status_jobs,  # noqa: F401
     notify_jobs,  # noqa: F401
     patch_jobs,
     reporting_jobs,  # noqa: F401

@@ -1,0 +1,371 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import secrets
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from sqlalchemy import func, select
+
+from athena.api import auth as A
+from athena.db.models import (
+    Asset,
+    AuditEvent,
+    Finding,
+    Node,
+    NodeEnrolmentToken,
+    NodeTask,
+    Outbox,
+    ScanRun,
+    User,
+)
+from athena.nodes import fleet, health
+from athena.nodes.protocol import canonical_request
+
+PASSWORD = "correct-horse-battery"  # noqa: S105
+
+pytestmark = pytest.mark.usefixtures("engine")
+
+
+@pytest.fixture(autouse=True)
+def signing_key(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives.serialization import NoEncryption, PrivateFormat
+
+    from athena.config import get_settings
+
+    path = tmp_path / "node-signing.pem"
+    path.write_bytes(
+        Ed25519PrivateKey.generate().private_bytes(
+            Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+        )
+    )
+    monkeypatch.setattr(get_settings(), "node_signing_key_file", str(path))
+
+
+@pytest.fixture
+def app(engine):
+    from athena.api.app import create_app
+
+    return create_app()
+
+
+def _client(app):
+    from fastapi.testclient import TestClient
+
+    return TestClient(app, base_url="https://testserver")
+
+
+def _signed_in(app, session, role, *, step_up=False):
+    user = User(
+        email=f"{role}-{uuid.uuid4().hex[:12]}@example.com",
+        password_hash=A.hash_password(PASSWORD),
+        role=role,
+    )
+    session.add(user)
+    session.commit()
+    client = _client(app)
+    body = {"email": user.email, "password": PASSWORD}
+    assert client.post("/api/v1/auth/login", json=body).status_code == 200
+    if step_up:
+        assert client.post("/api/v1/auth/step-up", json=body).status_code == 200
+    return client
+
+
+def _enrol(app, session, *, tier="production"):
+    token = secrets.token_urlsafe(32)
+    session.add(
+        NodeEnrolmentToken(
+            token_hash=hashlib.sha256(token.encode()).digest(),
+            tier=tier,
+            created_by="user:test",
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+    )
+    session.commit()
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    hostname = f"fleet-{uuid.uuid4().hex[:10]}"
+    response = _client(app).post(
+        "/api/v1/nodes/enrol",
+        json={
+            "token": token,
+            "public_key": base64.b64encode(public).decode(),
+            "hostname": hostname,
+            "machine_id": uuid.uuid4().hex,
+            "platform": "linux",
+            "arch": "amd64",
+            "agent_version": "0.1.0",
+        },
+    )
+    assert response.status_code == 201, response.text
+    return uuid.UUID(response.json()["node_id"]), key, hostname
+
+
+def _poll(app, node_id, key):
+    path = "/api/v1/nodes/tasks"
+    timestamp = datetime.now(UTC).isoformat()
+    nonce = secrets.token_hex(16)
+    message = canonical_request(
+        method="GET", path=path, timestamp=timestamp, nonce=nonce, body=b""
+    )
+    response = _client(app).get(
+        path,
+        headers={
+            "X-Athena-Node": str(node_id),
+            "X-Athena-Timestamp": timestamp,
+            "X-Athena-Nonce": nonce,
+            "X-Athena-Signature": base64.b64encode(key.sign(message)).decode(),
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
+def _events(session, node_id) -> int:
+    return session.execute(
+        select(func.count())
+        .select_from(Outbox)
+        .where(Outbox.topic == "nodes", Outbox.subject_id == str(node_id))
+    ).scalar_one()
+
+
+def _transitions(session, node_id) -> list[tuple[str, str]]:
+    rows = session.execute(
+        select(AuditEvent)
+        .where(AuditEvent.action == "NODE_STATUS_CHANGED", AuditEvent.subject == f"node:{node_id}")
+        .order_by(AuditEvent.seq)
+    ).scalars()
+    return [(r.detail["from"], r.detail["to"]) for r in rows]
+
+
+def _listed(client, hostname, **params):
+    response = client.get("/api/v1/nodes", params={"q": hostname, **params})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_a_new_node_is_never_reported_and_announces_itself(app, session):
+    node_id, _key, hostname = _enrol(app, session)
+    node = session.get(Node, node_id)
+    assert node.status == health.NEVER_REPORTED
+    assert _events(session, node_id) == 1
+
+    body = _listed(_signed_in(app, session, "viewer"), hostname)
+    (listed,) = body["nodes"]
+    assert listed["status"] == health.NEVER_REPORTED
+    assert listed["offline"] is True
+    assert listed["tier"] == "production"
+    assert listed["collection"]["fresh"] == 0
+    assert listed["collection"]["expected"] >= 10
+    assert body["summary"]["total"] >= 1
+    assert body["thresholds"] == {
+        "late_after_seconds": 120,
+        "offline_after_seconds": 900,
+        "collector_stale_after_seconds": 12 * 3600,
+    }
+
+
+def test_a_heartbeat_publishes_only_on_the_transition(app, session):
+    node_id, key, _hostname = _enrol(app, session)
+    before = _events(session, node_id)
+    for _ in range(20):
+        _poll(app, node_id, key)
+
+    session.expire_all()
+    assert session.get(Node, node_id).status == health.REPORTING
+    assert _events(session, node_id) == before + 1
+    assert _transitions(session, node_id) == [(health.NEVER_REPORTED, health.REPORTING)]
+
+
+def test_the_sweep_marks_silence_once_and_a_poll_brings_it_back(app, session):
+    node_id, key, _hostname = _enrol(app, session)
+    _poll(app, node_id, key)
+
+    session.expire_all()
+    node = session.get(Node, node_id)
+    node.last_seen_at = datetime.now(UTC) - timedelta(minutes=20)
+    session.commit()
+
+    changed = fleet.sweep_statuses(session, datetime.now(UTC))
+    session.commit()
+    assert {"node_id": str(node_id), "from": health.REPORTING, "to": health.OFFLINE} in changed
+    events = _events(session, node_id)
+
+    again = fleet.sweep_statuses(session, datetime.now(UTC))
+    session.commit()
+    assert all(c["node_id"] != str(node_id) for c in again)
+    assert _events(session, node_id) == events
+
+    _poll(app, node_id, key)
+    session.expire_all()
+    assert session.get(Node, node_id).status == health.REPORTING
+    assert _transitions(session, node_id)[-2:] == [
+        (health.REPORTING, health.OFFLINE),
+        (health.OFFLINE, health.REPORTING),
+    ]
+
+
+def test_the_status_sweep_job_runs_through_the_worker_handler(app, session):
+    from athena.queue.registry import get_handler
+    from athena.workers import node_status_jobs
+
+    node_id, _key, _hostname = _enrol(app, session)
+    session.get(Node, node_id).status = health.REPORTING
+    session.commit()
+
+    result = get_handler(node_status_jobs.STATUS_SWEEP_KIND)({})
+    assert {
+        "node_id": str(node_id),
+        "from": health.REPORTING,
+        "to": health.NEVER_REPORTED,
+    } in result["changed"]
+
+
+def _task(session, node_id, capability, *, succeeded=True, age=timedelta(minutes=5),
+          scan_status=None, error=None):
+    now = datetime.now(UTC)
+    task = NodeTask(
+        node_id=node_id,
+        capability=capability,
+        args={},
+        issued_at=now - age - timedelta(seconds=5),
+        expires_at=now - age + timedelta(minutes=10),
+        nonce=secrets.token_hex(16),
+        dispatched_at=now - age - timedelta(seconds=2),
+        completed_at=now - age,
+        succeeded=succeeded,
+        error=error,
+    )
+    if scan_status is not None:
+        node = session.get(Node, node_id)
+        run = ScanRun(asset_id=node.asset_id, kind="host", tool=capability, status=scan_status)
+        session.add(run)
+        session.flush()
+        task.scan_run_id = run.id
+    session.add(task)
+    session.commit()
+    return task
+
+
+def test_collection_health_names_failing_and_partial_collectors(app, session):
+    node_id, key, hostname = _enrol(app, session)
+    _poll(app, node_id, key)
+    _task(session, node_id, "list_packages", age=timedelta(days=2))
+    _task(session, node_id, "list_packages", scan_status="succeeded")
+    _task(session, node_id, "list_ports", scan_status="partial")
+    _task(session, node_id, "list_auth_events", succeeded=False, error="journal unreadable")
+
+    (listed,) = _listed(_signed_in(app, session, "viewer"), hostname)["nodes"]
+    collection = listed["collection"]
+    assert listed["status"] == health.REPORTING
+    assert collection["fresh"] == 1
+    assert collection["failing"] == ["list_auth_events"]
+    assert collection["partial"] == ["list_ports"]
+    assert collection["collectors"]["list_auth_events"]["error"] == "journal unreadable"
+    assert collection["collectors"]["list_packages"]["state"] == health.FRESH
+
+
+def test_filters_and_an_unknown_status_is_refused(app, session):
+    node_id, key, hostname = _enrol(app, session)
+    _poll(app, node_id, key)
+    client = _signed_in(app, session, "viewer")
+
+    assert len(_listed(client, hostname, status="reporting")["nodes"]) == 1
+    assert _listed(client, hostname, status="offline")["nodes"] == []
+    assert len(_listed(client, hostname, platform="linux")["nodes"]) == 1
+    assert _listed(client, hostname, platform="darwin")["nodes"] == []
+    assert client.get("/api/v1/nodes", params={"status": "asleep"}).status_code == 422
+
+
+def test_open_findings_on_the_node_and_its_asset_are_counted_and_closed_ones_are_not(
+    app, session
+):
+    node_id, _key, hostname = _enrol(app, session)
+    node = session.get(Node, node_id)
+    for severity, state, owner in [
+        ("critical", "confirmed", {"node_id": node_id}),
+        ("high", "discovered", {"asset_id": node.asset_id}),
+        ("high", "resolved", {"asset_id": node.asset_id}),
+    ]:
+        session.add(
+            Finding(
+                group_key=f"fleet-{uuid.uuid4().hex}",
+                kind="misconfiguration",
+                severity=severity,
+                state=state,
+                title="test",
+                fingerprint=uuid.uuid4().hex,
+                **owner,
+            )
+        )
+    session.commit()
+
+    (listed,) = _listed(_signed_in(app, session, "viewer"), hostname)["nodes"]
+    assert listed["open_findings"] == {"critical": 1, "high": 1}
+
+
+def test_task_history_is_readable_and_carries_no_result_payloads(app, session):
+    node_id, _key, _hostname = _enrol(app, session)
+    failed = _task(session, node_id, "list_auth_events", succeeded=False, error="denied")
+    failed.result = {"secret": "should not be listed"}
+    session.commit()
+
+    client = _signed_in(app, session, "viewer")
+    response = client.get(f"/api/v1/nodes/{node_id}/tasks")
+    assert response.status_code == 200, response.text
+    (task,) = response.json()["tasks"]
+    assert task["state"] == "failed"
+    assert task["error"] == "denied"
+    assert "result" not in task
+    assert client.get(f"/api/v1/nodes/{uuid.uuid4()}/tasks").status_code == 404
+    assert client.get("/api/v1/nodes/not-a-uuid/tasks").status_code == 404
+
+
+def test_collect_now_and_revoke_publish_and_revoke_sets_the_status(app, session):
+    node_id, _key, hostname = _enrol(app, session)
+    before = _events(session, node_id)
+
+    operator = _signed_in(app, session, "operator")
+    response = operator.post(f"/api/v1/nodes/{node_id}/collect")
+    assert response.status_code == 202, response.text
+    assert _events(session, node_id) == before + 1
+
+    admin = _signed_in(app, session, "admin", step_up=True)
+    assert admin.delete(f"/api/v1/nodes/{node_id}").status_code == 200
+    session.expire_all()
+    assert session.get(Node, node_id).status == health.REVOKED
+    assert _events(session, node_id) == before + 2
+
+    (listed,) = _listed(admin, hostname)["nodes"]
+    assert listed["status"] == health.REVOKED
+    assert listed["collection"] is None
+
+
+def test_agent_version_drift_is_flagged_against_the_newest_enrolled_node(app, session):
+    old_id, _k1, _h1 = _enrol(app, session)
+    new_id, _k2, _h2 = _enrol(app, session)
+    session.get(Node, new_id).agent_version = "999.0.0"
+    session.commit()
+
+    body = _signed_in(app, session, "viewer").get("/api/v1/nodes").json()
+    by_id = {n["id"]: n for n in body["nodes"]}
+    assert body["newest_agent_version"] == "999.0.0"
+    assert by_id[str(old_id)]["agent_version_behind"] is True
+    assert by_id[str(new_id)]["agent_version_behind"] is False
+    assert json.dumps(body["agent_versions"])
+
+    session.get(Node, new_id).revoked_at = datetime.now(UTC)
+    session.commit()
+
+
+def test_host_state_reports_the_same_status(app, session):
+    node_id, key, _hostname = _enrol(app, session)
+    _poll(app, node_id, key)
+    body = _signed_in(app, session, "viewer").get(f"/api/v1/nodes/{node_id}/host-state").json()
+    assert body["node"]["status"] == health.REPORTING
+    assert body["node"]["offline"] is False
+    assert session.get(Asset, session.get(Node, node_id).asset_id) is not None
