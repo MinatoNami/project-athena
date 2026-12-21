@@ -454,6 +454,52 @@ def test_a_malformed_rolie_feed_beside_a_populated_listing_never_retracts(
 
 
 @pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("href", ["", "   "])
+def test_a_rolie_row_with_a_blank_reference_never_retracts(session, poll, href):
+    site = Site(
+        {
+            "2099/rhsa-2099_0001.json": _raw("rhsa-2099_0001.json"),
+            "2099/alsa-2099_0007.json": _raw("alsa-2099_0007.json"),
+        }
+    )
+    poll(site)
+
+    del site.documents["2099/rhsa-2099_0001.json"]
+    site.rolie_override = {
+        "feed": {
+            "entry": [
+                {"updated": "2099-02-01T00:00:00Z", "link": [{"rel": "self", "href": href}]}
+            ]
+        }
+    }
+    assert poll(site)["retracted"] == 0
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _row(session, poll, "2099/rhsa-2099_0001.json").retracted_at is None
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_persistently_unreadable_row_does_not_stall_the_readable_backlog(session, poll):
+    names = [
+        "2099/alsa-2099_0007.json",
+        "2099/rhsa-2099_0001.json",
+        "2099/rhsa-vex-2099_30001.json",
+    ]
+    site = Site({name: _raw(name.removeprefix("2099/")) for name in names})
+    site.documents["2099/zzz-unreadable.json"] = _raw("alsa-2099_0007.json")
+    site.garbled_rows.add("2099/zzz-unreadable.json")
+
+    for expected in (1, 1, 1, 0):
+        assert poll(site, limit=1)["documents"] == expected
+    assert session.get(IntelSource, poll.source).cursor is None
+    for name in names:
+        assert _row(session, poll, name).last_read_at is not None
+
+    site.garbled_rows.clear()
+    assert poll(site, limit=1)["documents"] == 1
+    assert _row(session, poll, "2099/zzz-unreadable.json").last_read_at is not None
+
+
+@pytest.mark.usefixtures("engine")
 def test_an_advisory_that_recovers_behind_a_later_row_is_still_read(session, poll):
     site = Site(
         {

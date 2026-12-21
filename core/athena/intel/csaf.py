@@ -208,7 +208,7 @@ def rolie_listing(feed: dict[str, Any], feed_url: str) -> tuple[list[IndexEntry]
                 ),
                 None,
             )
-        if updated is None or not isinstance(href, str):
+        if updated is None or not isinstance(href, str) or not href.strip():
             complete = False
             continue
         url = urljoin(feed_url, href)

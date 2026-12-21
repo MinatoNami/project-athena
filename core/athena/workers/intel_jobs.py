@@ -142,6 +142,11 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
                 skipped.append("listing: rows could not be read, retraction skipped")
             keys = csaf_integrity.ProviderKeys(client, metadata)
             fresh = [e for e in index if csaf.after_cursor(e, cursor)]
+            # The cursor is held back while a row is unreadable, so skip what an earlier poll
+            # already read at its listed revision or the same prefix spends the whole budget.
+            with session_scope() as session:
+                done = csaf_ledger.already_read(session, name, index)
+            fresh = [e for e in fresh if e.url not in done]
             again = [e for e in index if e.url in retry and not csaf.after_cursor(e, cursor)]
             for entry in (fresh + again)[:limit]:
                 raw = feeds.fetch_csaf_raw(client, entry.url)
@@ -163,6 +168,7 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
                             csaf_ledger.record_read(
                                 session, name, entry.url, integrity=integrity.status,
                                 detail=integrity.detail, source_record=record_,
+                                revision=entry.updated,
                             )
                     except csaf.CsafError as exc:
                         skipped.append(f"{entry.url}: {exc}")

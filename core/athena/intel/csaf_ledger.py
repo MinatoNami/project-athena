@@ -40,6 +40,20 @@ def record_listing(session: Session, provider: str, index: list[csaf.IndexEntry]
     }
 
 
+def already_read(session: Session, provider: str, index: list[csaf.IndexEntry]) -> set[str]:
+    """Listed documents read successfully after their listed revision, so a poll can skip them."""
+    listed = {entry.url: entry.updated for entry in index}
+    rows = session.execute(
+        select(CsafDocument.url, CsafDocument.read_revision).where(
+            CsafDocument.provider == provider,
+            CsafDocument.retracted_at.is_(None),
+            CsafDocument.integrity != RETRY_INTEGRITY,
+            CsafDocument.read_revision.is_not(None),
+        )
+    ).all()
+    return {url for url, revision in rows if url in listed and listed[url] <= revision}
+
+
 def _record_by_filename(session: Session, url: str) -> str | None:
     stem = csaf.url_stem(url)
     if not stem:
@@ -135,6 +149,7 @@ def record_read(
     integrity: str,
     detail: str | None,
     source_record: str | None,
+    revision: datetime | None = None,
 ) -> None:
     now = datetime.now(UTC)
     values = {
@@ -142,6 +157,8 @@ def record_read(
         "integrity_detail": (detail or None) and detail[:2000],
         "last_read_at": now,
     }
+    if revision is not None:
+        values["read_revision"] = revision
     if source_record is not None:
         values |= {"source_record": source_record, "retracted_at": None}
     session.execute(

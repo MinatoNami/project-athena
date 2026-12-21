@@ -376,12 +376,18 @@ class NvdClient:
         self, params: dict[str, str], *, page_size: int = 2000
     ) -> Iterator[dict[str, Any]]:
         start = 0
+        expected: int | None = None
         while True:
             body = self._get({**params, "resultsPerPage": page_size, "startIndex": start})
             items = body.get("vulnerabilities") or []
             total = body.get("totalResults")
             if not isinstance(items, list) or not isinstance(total, int) or isinstance(total, bool):
                 raise FeedError(f"NVD: page at {start} lacks a usable totalResults")
+            if expected is not None and total != expected:
+                raise FeedError(
+                    f"NVD: totalResults changed from {expected} to {total} at {start}"
+                )
+            expected = total
             if not items and start < total:
                 raise FeedError(f"NVD: empty page at {start} of {total} results")
             yield body

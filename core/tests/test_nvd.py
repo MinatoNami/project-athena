@@ -334,6 +334,26 @@ def test_a_later_page_without_a_total_fails_and_keeps_the_cursor(session, nvd_jo
 
 
 @pytest.mark.usefixtures("engine")
+def test_a_total_that_shrinks_within_a_window_fails_and_keeps_the_cursor(session, nvd_job):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"totalResults": 0})
+        if len(calls) == 2:
+            body = {"totalResults": 3, "vulnerabilities": [{"cve": {"id": "CVE-2099-9003"}}]}
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, json={"totalResults": 0, "vulnerabilities": []})
+
+    result = nvd_job(handle)
+    assert result["status"] == "failed" and "totalResults changed" in result["error"]
+    reached = nvd.parse_cursor(session.get(IntelSource, "nvd").cursor)
+    assert reached is not None
+    assert datetime.now(UTC) - reached > timedelta(days=39)
+
+
+@pytest.mark.usefixtures("engine")
 def test_a_disabled_feed_fetches_nothing(nvd_job):
     nvd_job.settings.nvd_enabled = False
     assert nvd_job(lambda r: pytest.fail("fetched"))["status"] == "disabled"
