@@ -220,6 +220,7 @@ def test_files_show_the_pending_change_and_its_baseline(app, session, estate):
     (change,) = files["open_changes"]
     assert change["path"] == "/etc/hosts" and change["change"] == "modified"
     assert change["observed"]["sha256"] == _sha("b") and change["observed"]["file_type"] == "file"
+    assert change["current"]["sha256"] == _sha("b") and change["current"]["file_type"] == "file"
 
     changed = client.get(f"/api/v1/nodes/{node.id}/files", params={"changed": True}).json()
     assert [f["path"] for f in changed["items"]] == ["/etc/hosts"]

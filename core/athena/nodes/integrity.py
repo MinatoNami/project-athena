@@ -109,6 +109,14 @@ def _raise(
     return outcome
 
 
+def lock_asset(session: Session, asset_id: uuid.UUID) -> None:
+    """Serialize collection and baseline acceptance on the asset row, which always exists.
+
+    A watched path's own row may be absent, so it cannot be the lock for a file that reappears.
+    """
+    session.execute(select(Asset.id).where(Asset.id == asset_id).with_for_update()).first()
+
+
 def snapshot(session: Session, asset: Asset) -> dict[str, tuple[str, dict | None]]:
     return {
         row.path: (row.file_type, row.baseline)
@@ -238,6 +246,7 @@ def accept_baseline(
     nothing changes and the result carries `conflict`.
     """
     now = datetime.now(UTC)
+    lock_asset(session, asset_id)
     row = session.execute(
         select(HostFile)
         .where(

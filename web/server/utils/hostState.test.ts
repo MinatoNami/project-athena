@@ -9,9 +9,21 @@ import {
   hostTab,
   hostTabPath,
   pageLabel,
+  reviewTickets,
   reviewedState,
   shortHash,
 } from '../../utils/hostState.ts'
+
+test('a review ticket stops being live once another review starts or the review is cancelled', () => {
+  const tickets = reviewTickets()
+  const a = tickets.issue()
+  assert.equal(tickets.live(a), true)
+  const b = tickets.issue()
+  assert.equal(tickets.live(a), false)
+  assert.equal(tickets.live(b), true)
+  tickets.issue()
+  assert.equal(tickets.live(b), false)
+})
 
 test('every host tab maps to an API view', () => {
   assert.deepEqual([...HOST_TAB_IDS], ['processes', 'services', 'files', 'binaries', 'auth'])

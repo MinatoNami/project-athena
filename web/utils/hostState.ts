@@ -59,7 +59,17 @@ export function reviewedState(
   return state
 }
 
-const FIELD_LABELS: Record<string, string> = {
+// The review a request was started for. Starting, cancelling or replacing a review issues a
+// new ticket, so a request that was waiting on step-up can tell it no longer applies.
+export function reviewTickets() {
+  let current = 0
+  return {
+    issue: () => ++current,
+    live: (ticket: number) => ticket === current,
+  }
+}
+
+const FIELD_LABELS:Record<string, string> = {
   sha256: 'content',
   mode: 'permissions',
   uid: 'owner',

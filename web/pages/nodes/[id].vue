@@ -83,9 +83,25 @@ const totpCode = ref('')
 const confirming = ref(false)
 const acceptNote = ref<{ text: string; failed: boolean } | null>(null)
 
-function startAccept(change: { path: string; observed?: Record<string, unknown> | null }) {
+const tickets = reviewTickets()
+
+function cancelAccept() {
+  tickets.issue()
+  accepting.value = null
+  reviewed.value = null
+}
+
+type OpenChange = {
+  path: string
+  current?: Record<string, unknown> | null
+  observed?: Record<string, unknown> | null
+}
+
+function startAccept(change: OpenChange) {
+  tickets.issue()
   accepting.value = change.path
-  reviewed.value = reviewedState(change.observed)
+  // The path's state now, which may differ from what the finding first recorded.
+  reviewed.value = reviewedState(change.current ?? change.observed)
   reason.value = ''
   password.value = ''
   totpCode.value = ''
@@ -100,22 +116,31 @@ async function accept() {
     return
   }
   acceptNote.value = null
+  // Fixed before any await: the form may move to another file while step-up is pending.
+  const ticket = tickets.issue()
+  const submitted = {
+    path: accepting.value,
+    reason: reason.value.trim(),
+    reviewed: reviewed.value,
+  }
   try {
     if (confirming.value) {
-      await stepUp(password.value, me.value?.mfa_enabled ? totpCode.value.trim() : undefined)
+      const code = me.value?.mfa_enabled ? totpCode.value.trim() : undefined
+      await stepUp(password.value, code)
+      if (!tickets.live(ticket)) return
       password.value = ''
       totpCode.value = ''
       confirming.value = false
     }
-    await api(`nodes/${nodeId}/files/accept`, {
-      method: 'POST',
-      body: { path: accepting.value, reason: reason.value.trim(), reviewed: reviewed.value },
-    })
-    acceptNote.value = { text: 'Accepted as the new baseline. Recorded in Activity.', failed: false }
-    accepting.value = null
-    reviewed.value = null
+    await api(`nodes/${nodeId}/files/accept`, { method: 'POST', body: submitted })
+    if (tickets.live(ticket)) {
+      acceptNote.value = { text: 'Accepted as the new baseline. Recorded in Activity.', failed: false }
+      accepting.value = null
+      reviewed.value = null
+    }
     await Promise.all([refreshSummary(), refreshView()])
   } catch (e: any) {
+    if (!tickets.live(ticket)) return
     if (needsStepUp(e)) {
       confirming.value = true
       acceptNote.value = { text: 'Confirm your password to accept this change.', failed: true }
@@ -271,7 +296,7 @@ function when(at: string | null | undefined) {
                 </label>
               </template>
               <button class="btn primary small" type="submit" :disabled="reason.trim().length < 3">Accept</button>
-              <button class="btn small" type="button" @click="accepting = null">Cancel</button>
+              <button class="btn small" type="button" @click="cancelAccept">Cancel</button>
             </form>
           </div>
         </div>

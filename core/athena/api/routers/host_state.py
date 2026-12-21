@@ -227,13 +227,15 @@ def list_services(
     return _envelope(session, node, "services", items, total, limit, offset)
 
 
-def _change_of(finding) -> dict[str, Any]:
+def _change_of(finding, current: dict[str, Any] | None = None) -> dict[str, Any]:
+    """`observed` is what the finding recorded; `current` is the path's state now, to review."""
     return {
         "finding_id": str(finding.id),
         "path": finding.detail.get("path"),
         "change": finding.detail.get("change"),
         "fields": finding.detail.get("fields", []),
         "observed": finding.detail.get("observed"),
+        "current": current,
         "severity": finding.severity,
         "state": finding.state,
         "first_seen": finding.first_seen,
@@ -261,7 +263,21 @@ def list_files(
     view = {"integrity": "files", "pth": "pth", "agent_config": "agent_configs"}[category]
     if node.asset_id is None:
         return {**_empty(session, node, view, limit, offset), "open_changes": []}
-    open_changes = [_change_of(f) for f in integrity.open_changes(session, asset_id=node.asset_id)]
+    findings = integrity.open_changes(session, asset_id=node.asset_id)
+    paths = [f.detail.get("path") for f in findings if isinstance(f.detail.get("path"), str)]
+    present = {
+        row.path: integrity.state_of(row)
+        for row in session.execute(
+            select(HostFile).where(
+                HostFile.asset_id == node.asset_id,
+                HostFile.category == CATEGORY_INTEGRITY,
+                HostFile.path.in_(paths),
+            )
+        ).scalars()
+    }
+    open_changes = [
+        _change_of(f, present.get(f.detail.get("path"), dict(integrity.MISSING))) for f in findings
+    ]
     pending = {c["path"] for c in open_changes}
     stmt = select(HostFile).where(HostFile.asset_id == node.asset_id, HostFile.category == category)
     if changed and category == CATEGORY_INTEGRITY:

@@ -267,6 +267,39 @@ def test_a_reverted_file_keeps_its_finding_open_until_someone_accepts_it(session
     assert _findings(session, host)["/etc/hosts"].state == "discovered"
 
 
+def test_a_reverted_file_can_be_accepted_as_its_current_state(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    _collect(session, host, node, _file("/etc/hosts", "b"))
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+
+    stale = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned",
+        reviewed=_reviewed(_file("/etc/hosts", "b")),
+    )
+    assert stale == {"accepted": False, "conflict": True}
+    accepted = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned",
+        reviewed=_reviewed(_file("/etc/hosts", "a")),
+    )
+    assert accepted["accepted"] is True and accepted["resolved"] == 1
+
+
+def test_collection_and_acceptance_serialize_on_the_asset_row(session, monkeypatch):
+    host, node = _host_and_node(session)
+    locked: list[str] = []
+    real = integrity.lock_asset
+    monkeypatch.setattr(
+        integrity, "lock_asset", lambda s, asset_id: (locked.append("lock"), real(s, asset_id))
+    )
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="x",
+        reviewed=None,
+    )
+    assert locked == ["lock", "lock"]
+
+
 def test_accepting_a_disappeared_file_resolves_its_finding(session):
     host, node = _host_and_node(session)
     _collect(session, host, node, _dir("/etc/cron.d"), _file("/etc/cron.d/job"))

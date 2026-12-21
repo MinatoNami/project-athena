@@ -346,6 +346,7 @@ def file_integrity(
         not errors and not report.get("truncated") and not batch.capped and not batch.malformed
     )
     unhashed = sum(1 for r in rows if r["file_type"] == "file" and not r["sha256"])
+    integrity.lock_asset(session, asset.id)
     previous = integrity.snapshot(session, asset)
     stats = _store_files(
         session, asset=asset, run=run, category=CATEGORY_INTEGRITY, rows=rows, complete=complete
