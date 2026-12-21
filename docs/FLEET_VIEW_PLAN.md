@@ -129,7 +129,7 @@ Add the following to `web/pages/nodes/[id].vue` above the tabs:
 ### F6. Alerts and operational metrics
 
 - **New notification kinds** in `notify/message.py`:
-  - `node.offline`, sent when a node has been unseen longer than `ATHENA_NODE_ALERT_AFTER`
+  - `node.offline`, sent when a node has been unseen longer than `ATHENA_NODE_ALERT_AFTER_SECONDS`
     (default 24 h, per §17);
   - `node.back_online`;
   - `node.collection_failing`, sent when the same collector fails 3 times in a row.
@@ -141,6 +141,16 @@ Add the following to `web/pages/nodes/[id].vue` above the tabs:
   - `athena_node_collector_failures_total{capability}`
 
   Bind it to the internal network and document that it carries node names.
+
+**Built.** Rules in `core/athena/nodes/alerts.py` (pure), raised by
+`core/athena/nodes/alert_sweep.py` from the `nodes.status_sweep` worker job, exporter in
+`core/athena/nodes/prometheus.py` behind `core/athena/api/routers/ops_metrics.py`. The setting
+is `ATHENA_NODE_ALERT_AFTER_SECONDS` (default 86400; the offline alert fires once the node is
+both `offline` and unseen this long); `ATHENA_OPS_METRICS_ENABLED` (default true) turns
+`/metrics` off. `node.offline` is urgent, the other two routine. Dedupe uses
+`notification.group_key`, so no migration was added. `athena_node_last_seen_seconds` also
+carries a `node_id` label because display names need not be unique. `/metrics` refuses
+requests carrying the BFF's client-IP header or a cookie. Details in TECHNICAL_DESIGN §17.
 
 ### F7. Reaching core from other networks
 
@@ -193,7 +203,7 @@ test ports use the 560xx block.
 - **Acceptance on the fixture estate:**
   1. Stop `athena-node` on one fixture host. Without a reload, the list shows it late, then
      offline, and the banner appears.
-  2. With `ATHENA_NODE_ALERT_AFTER` lowered, exactly one `node.offline` notification is sent.
+  2. With `ATHENA_NODE_ALERT_AFTER_SECONDS` lowered, exactly one `node.offline` notification is sent.
   3. Restart the agent. It returns to reporting, `node.back_online` is sent once, and the
      banner clears.
   4. Break one collector, for example by removing journal access. The node still shows

@@ -105,6 +105,8 @@ class Settings(BaseSettings):
     node_late_after_seconds: int = Field(default=120, ge=30, le=86_400)
     node_offline_after_seconds: int = Field(default=900, ge=60, le=7 * 86_400)
     node_collector_stale_after_hours: int = Field(default=12, ge=1, le=24 * 30)
+    node_alert_after_seconds: int = Field(default=86_400, ge=60, le=30 * 86_400)
+    ops_metrics_enabled: bool = True
 
     @field_validator("node_integrity_paths")
     @classmethod
