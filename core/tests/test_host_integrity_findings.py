@@ -87,6 +87,13 @@ def _audits(session, action):
     return session.execute(select(AuditEvent).where(AuditEvent.action == action)).scalars().all()
 
 
+def _reviewed(entry):
+    return {
+        "file_type": entry["type"],
+        **{k: entry[k] for k in ("sha256", "mode", "uid", "gid")},
+    }
+
+
 def _baseline(session, host, path):
     from athena.db.models import HostFile
 
@@ -202,7 +209,8 @@ def test_accepting_a_change_makes_it_the_baseline_and_a_later_change_regresses(s
     _collect(session, host, node, _file("/etc/hosts", "b"))
 
     accepted = integrity.accept_baseline(
-        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit"
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit",
+        reviewed=_reviewed(_file("/etc/hosts", "b")),
     )
     session.flush()
     assert accepted["accepted"] and accepted["resolved"] == 1
@@ -223,6 +231,33 @@ def test_accepting_a_change_makes_it_the_baseline_and_a_later_change_regresses(s
     assert _findings(session, host)["/etc/hosts"].state == "regressed"
 
 
+def test_accepting_a_state_that_changed_after_review_is_refused(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    _collect(session, host, node, _file("/etc/hosts", "b"))
+    reviewed = _reviewed(_file("/etc/hosts", "b"))
+    _collect(session, host, node, _file("/etc/hosts", "evil"))
+    before = _baseline(session, host, "/etc/hosts")
+
+    refused = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit",
+        reviewed=reviewed,
+    )
+    unreviewed = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit",
+        reviewed=None,
+    )
+    session.flush()
+    assert refused == unreviewed == {"accepted": False, "conflict": True}
+    assert _baseline(session, host, "/etc/hosts") == before
+    assert _findings(session, host)["/etc/hosts"].state == "discovered"
+    assert not [
+        a
+        for a in _audits(session, "FILE_INTEGRITY_BASELINE_ACCEPTED")
+        if a.subject == f"asset:{host.id}"
+    ]
+
+
 def test_a_reverted_file_keeps_its_finding_open_until_someone_accepts_it(session):
     host, node = _host_and_node(session)
     _collect(session, host, node, _file("/etc/hosts", "a"))
@@ -237,11 +272,13 @@ def test_accepting_a_disappeared_file_resolves_its_finding(session):
     _collect(session, host, node, _dir("/etc/cron.d"), _file("/etc/cron.d/job"))
     _collect(session, host, node, _dir("/etc/cron.d"))
     outcome = integrity.accept_baseline(
-        session, asset_id=host.id, path="/etc/cron.d/job", actor="user:test", reason="removed"
+        session, asset_id=host.id, path="/etc/cron.d/job", actor="user:test", reason="removed",
+        reviewed=None,
     )
     assert outcome == {"accepted": True, "baseline": None, "resolved": 1}
     nothing = integrity.accept_baseline(
-        session, asset_id=host.id, path="/etc/never", actor="user:test", reason="x"
+        session, asset_id=host.id, path="/etc/never", actor="user:test", reason="x",
+        reviewed=None,
     )
     assert nothing == {"accepted": False}
 

@@ -224,8 +224,19 @@ def open_changes(session: Session, *, asset_id: uuid.UUID, limit: int = 500) -> 
 
 
 def accept_baseline(
-    session: Session, *, asset_id: uuid.UUID, path: str, actor: str, reason: str
+    session: Session,
+    *,
+    asset_id: uuid.UUID,
+    path: str,
+    actor: str,
+    reason: str,
+    reviewed: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    """Accept the latest observation of a path, but only if it is the state that was reviewed.
+
+    `reviewed` is the state the operator was shown. When the row has been updated since,
+    nothing changes and the result carries `conflict`.
+    """
     now = datetime.now(UTC)
     row = session.execute(
         select(HostFile)
@@ -252,6 +263,8 @@ def accept_baseline(
         return {"accepted": False}
 
     baseline = state_of(row) if row is not None else None
+    if baseline is not None and (reviewed is None or state_of(reviewed) != baseline):
+        return {"accepted": False, "conflict": True}
     if row is not None:
         row.baseline = baseline
     for finding in findings:

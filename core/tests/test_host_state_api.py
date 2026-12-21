@@ -227,7 +227,11 @@ def test_files_show_the_pending_change_and_its_baseline(app, session, estate):
 def test_accepting_a_change_needs_an_operator_with_step_up(app, session, estate):
     host, node = estate
     url = f"/api/v1/nodes/{node.id}/files/accept"
-    body = {"path": "/etc/hosts", "reason": "planned change"}
+    body = {
+        "path": "/etc/hosts",
+        "reason": "planned change",
+        "reviewed": {"file_type": "file", "sha256": _sha("b"), "mode": 0o644, "uid": 0, "gid": 0},
+    }
 
     viewer = _signed_in(app, session, "viewer")
     assert viewer.post(url, json=body).status_code == 403
@@ -238,6 +242,15 @@ def test_accepting_a_change_needs_an_operator_with_step_up(app, session, estate)
 
     operator = _signed_in(app, session, "operator", step_up=True)
     assert operator.post(url, json={"path": "/etc/nope", "reason": "xyz"}).status_code == 404
+    stale_review = {**body, "reviewed": {**body["reviewed"], "sha256": _sha("other")}}
+    assert operator.post(url, json=stale_review).status_code == 409
+    unreviewed = {k: v for k, v in body.items() if k != "reviewed"}
+    assert operator.post(url, json=unreviewed).status_code == 409
+    session.expire_all()
+    still_open = session.execute(
+        select(Finding).where(Finding.asset_id == host.id, Finding.kind == "misconfiguration")
+    ).scalar_one()
+    assert still_open.state != "resolved"
     accepted = operator.post(url, json=body)
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["resolved"] == 1

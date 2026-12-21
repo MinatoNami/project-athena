@@ -297,9 +297,18 @@ def list_files(
     }
 
 
+class ReviewedState(BaseModel):
+    file_type: str | None = Field(default=None, max_length=16)
+    sha256: str | None = Field(default=None, max_length=128)
+    mode: int | None = None
+    uid: int | None = None
+    gid: int | None = None
+
+
 class AcceptBaseline(BaseModel):
     path: str = Field(min_length=1, max_length=MAX_PATH_CHARS)
     reason: str = Field(min_length=3, max_length=500)
+    reviewed: ReviewedState | None = None
 
 
 @router.post("/{node_id}/files/accept")
@@ -318,7 +327,13 @@ def accept_file_baseline(
         path=body.path,
         actor=principal.actor,
         reason=body.reason.strip(),
+        reviewed=body.reviewed.model_dump(exclude_none=True) if body.reviewed else None,
     )
+    if outcome.get("conflict"):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The file changed after it was reviewed; reload and review it again",
+        )
     if not outcome["accepted"]:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No watched path or open change there")
     return outcome
