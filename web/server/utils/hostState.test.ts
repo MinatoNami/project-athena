@@ -9,6 +9,7 @@ import {
   hostTab,
   hostTabPath,
   pageLabel,
+  reviewedState,
   shortHash,
 } from '../../utils/hostState.ts'
 
@@ -63,4 +64,15 @@ test('page labels count from one', () => {
   assert.equal(pageLabel(100, 3, 103), '101–103 of 103')
   assert.equal(shortHash('a'.repeat(64)), `${'a'.repeat(12)}…`)
   assert.equal(shortHash(null), '—')
+})
+
+test('the reviewed state echoes only what the observation shows', () => {
+  const sha = 'a'.repeat(64)
+  assert.deepEqual(
+    reviewedState({ file_type: 'file', sha256: sha, mode: 420, uid: 0, gid: 0, extra: 'x' }),
+    { file_type: 'file', sha256: sha, mode: 420, uid: 0, gid: 0 },
+  )
+  assert.deepEqual(reviewedState({ file_type: 'missing' }), { file_type: 'missing' })
+  assert.equal(reviewedState(null), null)
+  assert.equal(reviewedState({ sha256: sha }), null)
 })

@@ -233,6 +233,7 @@ def _change_of(finding) -> dict[str, Any]:
         "path": finding.detail.get("path"),
         "change": finding.detail.get("change"),
         "fields": finding.detail.get("fields", []),
+        "observed": finding.detail.get("observed"),
         "severity": finding.severity,
         "state": finding.state,
         "first_seen": finding.first_seen,

@@ -219,6 +219,7 @@ def test_files_show_the_pending_change_and_its_baseline(app, session, estate):
     assert by_path["/etc/passwd"]["pending_change"] is False
     (change,) = files["open_changes"]
     assert change["path"] == "/etc/hosts" and change["change"] == "modified"
+    assert change["observed"]["sha256"] == _sha("b") and change["observed"]["file_type"] == "file"
 
     changed = client.get(f"/api/v1/nodes/{node.id}/files", params={"changed": True}).json()
     assert [f["path"] for f in changed["items"]] == ["/etc/hosts"]

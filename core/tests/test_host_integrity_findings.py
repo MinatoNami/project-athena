@@ -273,7 +273,7 @@ def test_accepting_a_disappeared_file_resolves_its_finding(session):
     _collect(session, host, node, _dir("/etc/cron.d"))
     outcome = integrity.accept_baseline(
         session, asset_id=host.id, path="/etc/cron.d/job", actor="user:test", reason="removed",
-        reviewed=None,
+        reviewed={"file_type": "missing"},
     )
     assert outcome == {"accepted": True, "baseline": None, "resolved": 1}
     nothing = integrity.accept_baseline(
@@ -281,6 +281,28 @@ def test_accepting_a_disappeared_file_resolves_its_finding(session):
         reviewed=None,
     )
     assert nothing == {"accepted": False}
+
+
+def test_accepting_a_file_that_was_reviewed_present_but_has_since_disappeared_is_refused(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _dir("/etc/cron.d"), _file("/etc/cron.d/job", "a"))
+    _collect(session, host, node, _dir("/etc/cron.d"), _file("/etc/cron.d/job", "b"))
+    reviewed = _reviewed(_file("/etc/cron.d/job", "b"))
+    _collect(session, host, node, _dir("/etc/cron.d"))
+
+    for stale in (reviewed, None):
+        refused = integrity.accept_baseline(
+            session, asset_id=host.id, path="/etc/cron.d/job", actor="user:test",
+            reason="planned edit", reviewed=stale,
+        )
+        assert refused == {"accepted": False, "conflict": True}
+    session.flush()
+    assert _findings(session, host)["/etc/cron.d/job"].state != "resolved"
+    assert not [
+        a
+        for a in _audits(session, "FILE_INTEGRITY_BASELINE_ACCEPTED")
+        if a.subject == f"asset:{host.id}"
+    ]
 
 
 def test_findings_per_run_are_capped(session, monkeypatch):

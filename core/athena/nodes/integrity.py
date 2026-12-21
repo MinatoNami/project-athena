@@ -262,11 +262,14 @@ def accept_baseline(
     if row is None and not findings:
         return {"accepted": False}
 
-    baseline = state_of(row) if row is not None else None
-    if baseline is not None and (reviewed is None or state_of(reviewed) != baseline):
+    # A path with no row is one collection found missing; that is a state to review too.
+    baseline = state_of(row) if row is not None else dict(MISSING)
+    if reviewed is None or state_of(reviewed) != baseline:
         return {"accepted": False, "conflict": True}
     if row is not None:
         row.baseline = baseline
+    else:
+        baseline = None
     for finding in findings:
         finding.state = "resolved"
         finding.state_changed_at = now

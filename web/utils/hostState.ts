@@ -36,6 +36,29 @@ export function changeLabel(change: string | null | undefined): string {
   return (change && CHANGE_LABELS[change]) || 'Changed'
 }
 
+export interface ReviewedFile {
+  file_type: string
+  sha256?: string
+  mode?: number
+  uid?: number
+  gid?: number
+}
+
+// The state the operator is shown, in the shape the accept request echoes back so the
+// server can refuse it when the file has moved on. Null when there is nothing to review.
+export function reviewedState(
+  observed: Record<string, unknown> | null | undefined,
+): ReviewedFile | null {
+  if (!observed || typeof observed.file_type !== 'string') return null
+  const state: ReviewedFile = { file_type: observed.file_type }
+  if (typeof observed.sha256 === 'string') state.sha256 = observed.sha256
+  for (const key of ['mode', 'uid', 'gid'] as const) {
+    const value = observed[key]
+    if (typeof value === 'number') state[key] = value
+  }
+  return state
+}
+
 const FIELD_LABELS: Record<string, string> = {
   sha256: 'content',
   mode: 'permissions',

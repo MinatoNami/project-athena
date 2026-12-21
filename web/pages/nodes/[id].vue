@@ -76,14 +76,16 @@ watch([q, userFilter, active, category, pendingOnly, source, missingBuildId, out
 })
 
 const accepting = ref<string | null>(null)
+const reviewed = ref<ReviewedFile | null>(null)
 const reason = ref('')
 const password = ref('')
 const totpCode = ref('')
 const confirming = ref(false)
 const acceptNote = ref<{ text: string; failed: boolean } | null>(null)
 
-function startAccept(path: string) {
-  accepting.value = path
+function startAccept(change: { path: string; observed?: Record<string, unknown> | null }) {
+  accepting.value = change.path
+  reviewed.value = reviewedState(change.observed)
   reason.value = ''
   password.value = ''
   totpCode.value = ''
@@ -93,6 +95,10 @@ function startAccept(path: string) {
 
 async function accept() {
   if (!accepting.value) return
+  if (!reviewed.value) {
+    acceptNote.value = { text: 'This change has no observation to review; reload the page.', failed: true }
+    return
+  }
   acceptNote.value = null
   try {
     if (confirming.value) {
@@ -103,16 +109,22 @@ async function accept() {
     }
     await api(`nodes/${nodeId}/files/accept`, {
       method: 'POST',
-      body: { path: accepting.value, reason: reason.value.trim() },
+      body: { path: accepting.value, reason: reason.value.trim(), reviewed: reviewed.value },
     })
     acceptNote.value = { text: 'Accepted as the new baseline. Recorded in Activity.', failed: false }
     accepting.value = null
+    reviewed.value = null
     await Promise.all([refreshSummary(), refreshView()])
   } catch (e: any) {
     if (needsStepUp(e)) {
       confirming.value = true
       acceptNote.value = { text: 'Confirm your password to accept this change.', failed: true }
       return
+    }
+    if (e?.statusCode === 409 || e?.status === 409) {
+      accepting.value = null
+      reviewed.value = null
+      await Promise.all([refreshSummary(), refreshView()])
     }
     acceptNote.value = { text: e?.data?.detail || 'The change was not accepted.', failed: true }
   }
@@ -235,11 +247,20 @@ function when(at: string | null | undefined) {
               <code><UntrustedText :text="c.path" /></code>
               <span v-if="c.fields?.length" class="muted">{{ changedFields(c.fields) }}</span>
               <NuxtLink :to="`/findings/${c.finding_id}`" class="muted">finding</NuxtLink>
-              <button v-if="canAccept && accepting !== c.path" class="btn small" @click="startAccept(c.path)">
+              <button v-if="canAccept && accepting !== c.path" class="btn small" @click="startAccept(c)">
                 Accept as baseline
               </button>
             </div>
             <form v-if="accepting === c.path" class="accept" @submit.prevent="accept">
+              <p v-if="reviewed" class="muted reviewing">
+                Reviewing:
+                <template v-if="reviewed.file_type === 'missing'">the file is gone</template>
+                <template v-else>
+                  {{ reviewed.file_type }}
+                  <code>{{ shortHash(reviewed.sha256) }}</code>
+                  mode {{ fileMode(reviewed.mode) }} · uid {{ reviewed.uid ?? '—' }} · gid {{ reviewed.gid ?? '—' }}
+                </template>
+              </p>
               <label>Why is this change expected?
                 <input v-model="reason" required minlength="3" maxlength="500" type="text">
               </label>
