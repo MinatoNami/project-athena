@@ -30,6 +30,7 @@ def serve(executor: Executor, *, poll_interval: float, stop: threading.Event) ->
             outcome = executor.run_once()
         except RETRYABLE as exc:
             log.warning("executor.retry", error=type(exc).__name__)
+            recovered = False
             stop.wait(poll_interval)
             continue
         if outcome is None or outcome.result == "halted":

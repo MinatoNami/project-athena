@@ -200,6 +200,10 @@ def trivy_findings(path: Path) -> tuple[list[Finding], int]:
                         ids=frozenset(ids),
                     )
                 )
+    if packages == 0:
+        raise GateError(
+            f"Trivy report {path} lists no packages; an image with no package inventory is not clean"
+        )
     return findings, packages
 
 

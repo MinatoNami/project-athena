@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RELEASE = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+SELF_SCAN = (ROOT / ".github/workflows/self-scan.yml").read_text(encoding="utf-8")
+OVERRIDE = (ROOT / "deploy/compose.release.yaml").read_text(encoding="utf-8")
+COMPOSE = (ROOT / "deploy/compose.yaml").read_text(encoding="utf-8")
+
+
+def override_image(service: str) -> str | None:
+    match = re.search(rf"^  {re.escape(service)}:\n    image: \"\$\{{(\w+):\?", OVERRIDE, re.M)
+    return match.group(1) if match else None
+
+
+class ReleaseOverrideTests(unittest.TestCase):
+    def test_every_locally_tagged_service_is_pinned_to_a_verified_digest(self):
+        services = re.findall(r"^  ([a-z-]+):\n(?:    .*\n)*?    (?:<<: \*core|image: athena-)", COMPOSE, re.M)
+        self.assertIn("egress-proxy", services)
+        self.assertIn("executor-egress", services)
+        for service in services:
+            if service not in {"executor", "web"}:
+                self.assertEqual(override_image(service), "ATHENA_CORE_IMAGE", service)
+
+    def test_release_pulls_every_digest_pinned_service(self):
+        deploy = (ROOT / "deploy/deploy.sh").read_text(encoding="utf-8")
+        pull = re.search(r"release_compose\) pull ([a-z -]+)\"", deploy)
+        self.assertIsNotNone(pull)
+        pulled = set(pull.group(1).split())
+        for service in re.findall(r"^  ([a-z-]+):\n    image: ", OVERRIDE, re.M):
+            self.assertIn(service, pulled)
+
+
+class ExecutorEgressIsolationTests(unittest.TestCase):
+    @staticmethod
+    def networks(service: str) -> set[str]:
+        block = re.search(rf"^  {service}:\n(?:    .*\n|\n)*?    networks: \[([^\]]*)\]", COMPOSE, re.M)
+        assert block, service
+        return {name.strip() for name in block.group(1).split(",")}
+
+    def test_worker_shares_no_network_with_executor_egress(self):
+        self.assertFalse(self.networks("worker") & self.networks("executor-egress"))
+
+    def test_executor_shares_a_network_with_executor_egress(self):
+        self.assertTrue(self.networks("executor") & self.networks("executor-egress"))
+
+    def test_executor_and_web_use_their_own_images(self):
+        self.assertEqual(override_image("executor"), "ATHENA_EXECUTOR_IMAGE")
+        self.assertEqual(override_image("web"), "ATHENA_WEB_IMAGE")
+
+
+class ReleaseImageProvenanceTests(unittest.TestCase):
+    def test_release_does_not_rebuild_images(self):
+        self.assertNotIn("build-push-action", RELEASE)
+        self.assertNotIn("docker build", RELEASE)
+
+    def test_release_pushes_the_archive_that_was_scanned(self):
+        self.assertIn("export-images: true", RELEASE)
+        self.assertIn("scanned-image-${{ matrix.component }}", RELEASE)
+        self.assertIn("sha256sum --check --strict", RELEASE)
+        self.assertIn("is not the scanned image", RELEASE)
+        self.assertIn("docker load", RELEASE)
+
+    def test_self_scan_exports_the_archive_trivy_read(self):
+        self.assertIn("export-images:", SELF_SCAN)
+        self.assertIn("scanned-image-${{ matrix.component }}", SELF_SCAN)
+        self.assertIn('cp "$RUNNER_TEMP/self-scan/$COMPONENT.tar"', SELF_SCAN)
+        self.assertRegex(SELF_SCAN, r"--input \"/scan/\$COMPONENT\.tar\"")
+
+
+if __name__ == "__main__":
+    unittest.main()

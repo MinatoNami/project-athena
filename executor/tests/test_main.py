@@ -45,9 +45,20 @@ def test_serve_recovers_once_before_claiming_and_retries_database_errors():
         "recover",
         "run_once",
         "run_once",
+        "recover",
         "run_once",
         "run_once",
     ]
+
+
+def test_serve_recovers_again_after_a_run_error_before_claiming_more_work():
+    stop = threading.Event()
+    executor = Scripted([OperationalError("SELECT 1", {}, Exception("lost")), None], stop)
+    executor.calls.append("seed")
+
+    serve(executor, poll_interval=0.001, stop=stop)
+
+    assert executor.calls == ["seed", "recover", "run_once", "recover", "run_once", "run_once"]
 
 
 def test_the_database_url_uses_the_executor_role_and_password_file(tmp_path, monkeypatch):

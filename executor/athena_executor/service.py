@@ -57,6 +57,8 @@ FINALIZE_RECORD = text(
     "UPDATE change_record SET state = :state "
     "WHERE id = :id AND claimed_by_grant = :grant AND state = 'applying'"
 )
+CONTROL_LOCK_KEY = 0x41544845_4E410001
+LOCK_CONTROLS_SHARED = text("SELECT pg_advisory_xact_lock_shared(:key)")
 TRY_LOCK = text("SELECT pg_try_advisory_lock(:key)")
 UNLOCK = text("SELECT pg_advisory_unlock(:key)")
 
@@ -138,6 +140,7 @@ class Executor:
         locked: uuid.UUID | None = None
         try:
             with connection.begin():
+                connection.execute(LOCK_CONTROLS_SHARED, {"key": CONTROL_LOCK_KEY})
                 halt = connection.execute(HALTED).one_or_none()
                 halted = halt is None or bool(halt.halted)
                 skip = [str(seen) for seen in self._halt_refused] if halted else []

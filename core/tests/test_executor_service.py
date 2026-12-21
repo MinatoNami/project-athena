@@ -232,6 +232,44 @@ def test_a_halt_refuses_once_and_leaves_the_grant_issued_until_resumed(
     assert target.applied == ["first", "second"]
 
 
+def test_a_claim_waits_for_an_uncommitted_halt_and_then_refuses(
+    engine, role_engines, grant_key, grant, change
+):
+    from athena.control import CONTROL_LOCK_KEY
+
+    target = Target()
+    executor = _executor(role_engines, grant_key, ActionRegistry([FaultyNoop(target)]))
+    results: list[Any] = []
+    with engine.connect() as admin:
+        admin.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": CONTROL_LOCK_KEY})
+        admin.execute(text("UPDATE control_state SET halted = true, reason = 'drill'"))
+        worker = threading.Thread(target=lambda: results.append(executor.run_once()))
+        worker.start()
+        worker.join(timeout=0.5)
+        assert worker.is_alive()
+        admin.commit()
+    worker.join(timeout=10)
+
+    assert results[0].result == "halted"
+    assert target.calls == []
+    assert _states(engine, grant, change) == ("issued", None, "approved", None)
+
+
+def test_a_halt_that_waits_for_an_admitted_claim_does_not_stop_that_apply(
+    engine, role_engines, grant_key, grant, change
+):
+    from athena.control import lock_controls
+
+    outcome = _executor(role_engines, grant_key).run_once()
+    with Session(engine) as session:
+        lock_controls(session, exclusive=True)
+        session.execute(text("UPDATE control_state SET halted = true, reason = 'late'"))
+        session.commit()
+
+    assert outcome.record_state == "verified"
+    assert _states(engine, grant, change) == ("consumed", "verified", "verified", grant)
+
+
 def test_an_expired_grant_is_retired_without_a_claim(
     engine, role_engines, grant_key, signer, people, approver, change, clock
 ):
