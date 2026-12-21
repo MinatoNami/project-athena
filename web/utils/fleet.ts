@@ -1,0 +1,313 @@
+export const NODE_STATUSES = ['reporting', 'late', 'offline', 'never_reported', 'revoked'] as const
+export type NodeStatus = (typeof NODE_STATUSES)[number]
+
+const STATUS_LABELS: Record<NodeStatus, string> = {
+  reporting: 'reporting',
+  late: 'late',
+  offline: 'offline',
+  never_reported: 'never reported',
+  revoked: 'revoked',
+}
+
+export function isNodeStatus(value: unknown): value is NodeStatus {
+  return typeof value === 'string' && (NODE_STATUSES as readonly string[]).includes(value)
+}
+
+export function statusLabel(status: unknown): string {
+  return isNodeStatus(status) ? STATUS_LABELS[status] : 'unknown'
+}
+
+export type Tone = 'good' | 'warn' | 'bad' | null
+
+export function statusTone(status: unknown): Tone {
+  switch (status) {
+    case 'reporting': return 'good'
+    case 'late': return 'warn'
+    case 'offline':
+    case 'never_reported': return 'bad'
+    default: return null
+  }
+}
+
+export interface FleetSummary {
+  reporting: number
+  late: number
+  offline: number
+  never_reported: number
+  revoked: number
+  total: number
+  enrolled: number
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
+}
+
+export function parseSummary(raw: unknown): FleetSummary | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  return {
+    reporting: count(r.reporting),
+    late: count(r.late),
+    offline: count(r.offline),
+    never_reported: count(r.never_reported),
+    revoked: count(r.revoked),
+    total: count(r.total),
+    enrolled: count(r.enrolled),
+  }
+}
+
+/** Nodes that are not revoked yet are silent long enough that their data is not being refreshed. */
+export function silentNodeCount(summary: FleetSummary | null): number {
+  return summary ? summary.offline + summary.never_reported : 0
+}
+
+export interface Degradation {
+  count: number
+  text: string
+  to: string
+}
+
+export function degradation(summary: FleetSummary | null): Degradation | null {
+  if (!summary) return null
+  const { offline, never_reported: never } = summary
+  if (offline + never === 0) return null
+  const parts: string[] = []
+  if (offline) parts.push(`${offline} ${offline === 1 ? 'node' : 'nodes'} offline`)
+  if (never) parts.push(`${never} ${never === 1 ? 'node has' : 'nodes have'} never reported`)
+  const total = offline + never
+  const [its, it] = total === 1 ? ['its', 'it'] : ['their', 'them']
+  const inventory = offline && never ? 'stale or missing' : offline ? 'stale' : 'missing'
+  return {
+    count: total,
+    text: `${parts.join(' and ')}: ${its} inventory is ${inventory} and findings on ${it} are not being re-checked.`,
+    to: offline ? '/nodes?status=offline' : '/nodes?status=never_reported',
+  }
+}
+
+export interface FleetFilters {
+  status: NodeStatus | ''
+  platform: string
+  q: string
+}
+
+function single(value: unknown): string {
+  const v = Array.isArray(value) ? value[0] : value
+  return typeof v === 'string' ? v : ''
+}
+
+export function parseFleetQuery(query: Record<string, unknown>): FleetFilters {
+  const status = single(query.status)
+  return {
+    status: isNodeStatus(status) ? status : '',
+    platform: single(query.platform).trim().slice(0, 64),
+    q: single(query.q).trim().slice(0, 255),
+  }
+}
+
+/** The same filters as route query values: empty ones are left out so the URL stays short. */
+export function fleetRouteQuery(filters: FleetFilters): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (filters.status) out.status = filters.status
+  if (filters.platform.trim()) out.platform = filters.platform.trim()
+  if (filters.q.trim()) out.q = filters.q.trim()
+  return out
+}
+
+export function fleetApiPath(filters: FleetFilters): string {
+  const qs = new URLSearchParams(fleetRouteQuery(filters)).toString()
+  return qs ? `nodes?${qs}` : 'nodes'
+}
+
+export interface NodeCollection {
+  fresh: number
+  expected: number
+  failing: string[]
+  partial: string[]
+  stale: string[]
+  not_observed: string[]
+  collectors: Record<string, { state: string; completed_at: string | null; error: string | null }>
+}
+
+export function collectorsLabel(collection: NodeCollection | null | undefined): string {
+  if (!collection) return '—'
+  return `${collection.fresh} of ${collection.expected}`
+}
+
+export function collectorsTone(collection: NodeCollection | null | undefined): Tone {
+  if (!collection || collection.expected === 0) return null
+  if (collection.failing.length) return 'bad'
+  if (collection.fresh < collection.expected) return 'warn'
+  return 'good'
+}
+
+/** Names of collectors that need attention, worst first, for the hover text and the row. */
+export function collectorProblems(collection: NodeCollection | null | undefined): string[] {
+  if (!collection) return []
+  return [
+    ...collection.failing.map(c => `${c} failed`),
+    ...collection.partial.map(c => `${c} partial`),
+    ...collection.stale.map(c => `${c} stale`),
+    ...collection.not_observed.map(c => `${c} never ran`),
+  ]
+}
+
+const COLLECTOR_STATE_LABELS: Record<string, string> = {
+  fresh: 'fresh',
+  stale: 'stale',
+  failed: 'failed',
+  partial: 'partial',
+  not_observed: 'never ran',
+  not_requested: 'not requested',
+}
+
+export function collectorStateLabel(state: unknown): string {
+  return (typeof state === 'string' && COLLECTOR_STATE_LABELS[state]) || 'unknown'
+}
+
+export function collectorStateTone(state: unknown): Tone {
+  switch (state) {
+    case 'fresh': return 'good'
+    case 'stale':
+    case 'partial':
+    case 'not_observed': return 'warn'
+    case 'failed': return 'bad'
+    default: return null
+  }
+}
+
+export interface CollectorRow {
+  capability: string
+  state: string
+  completed_at: string | null
+  error: string | null
+}
+
+const STATE_ORDER = ['failed', 'partial', 'stale', 'not_observed', 'fresh', 'not_requested']
+
+export function collectorRows(collection: NodeCollection | null | undefined): CollectorRow[] {
+  if (!collection?.collectors) return []
+  return Object.entries(collection.collectors)
+    .map(([capability, c]) => ({
+      capability,
+      state: c.state,
+      completed_at: c.completed_at ?? null,
+      error: c.error ?? null,
+    }))
+    .sort((a, b) => {
+      const d = rank(a.state) - rank(b.state)
+      return d || a.capability.localeCompare(b.capability)
+    })
+}
+
+function rank(state: string): number {
+  const i = STATE_ORDER.indexOf(state)
+  return i === -1 ? STATE_ORDER.length : i
+}
+
+const TASK_STATE_LABELS: Record<string, string> = {
+  queued: 'queued',
+  dispatched: 'sent to node',
+  succeeded: 'succeeded',
+  failed: 'failed',
+  expired: 'expired unanswered',
+}
+
+export function taskStateLabel(state: unknown): string {
+  return (typeof state === 'string' && TASK_STATE_LABELS[state]) || 'unknown'
+}
+
+export function taskStateTone(state: unknown): Tone {
+  switch (state) {
+    case 'succeeded': return 'good'
+    case 'queued':
+    case 'dispatched': return null
+    case 'expired': return 'warn'
+    case 'failed': return 'bad'
+    default: return null
+  }
+}
+
+const BANDS = ['critical', 'high', 'medium', 'low', 'informational']
+
+export function findingBands(open: unknown): { severity: string; count: number }[] {
+  if (!open || typeof open !== 'object') return []
+  const r = open as Record<string, unknown>
+  const known = BANDS.filter(b => count(r[b]) > 0).map(b => ({ severity: b, count: count(r[b]) }))
+  const others = Object.keys(r)
+    .filter(k => !BANDS.includes(k) && count(r[k]) > 0)
+    .sort()
+    .map(k => ({ severity: 'unknown', count: count(r[k]) }))
+  return [...known, ...others]
+}
+
+export function canOperateNodes(me: { role?: unknown } | null | undefined): boolean {
+  return me?.role === 'operator' || me?.role === 'admin'
+}
+
+export function canAdministerNodes(me: { role?: unknown } | null | undefined): boolean {
+  return me?.role === 'admin'
+}
+
+/** Typed confirmation for revoke: the exact display name, surrounding spaces ignored. */
+export function revokeConfirmed(typed: string, displayName: string): boolean {
+  return displayName.length > 0 && typed.trim() === displayName.trim()
+}
+
+export const ENROL_TIERS = ['production', 'staging', 'development', 'personal', 'unknown'] as const
+
+export interface Countdown {
+  seconds: number
+  label: string
+  expired: boolean
+}
+
+export function countdown(expiresAt: string | null | undefined, now: number): Countdown {
+  const end = expiresAt ? new Date(expiresAt).getTime() : NaN
+  if (Number.isNaN(end)) return { seconds: 0, label: '0:00', expired: true }
+  const seconds = Math.max(0, Math.ceil((end - now) / 1000))
+  const m = Math.floor(seconds / 60)
+  const s = seconds % 60
+  return { seconds, label: `${m}:${String(s).padStart(2, '0')}`, expired: seconds === 0 }
+}
+
+/** The URL agents use to reach core: the configured one, else the dashboard origin, else this request. */
+export function nodeCoreUrl(...candidates: (string | null | undefined)[]): string {
+  for (const c of candidates) {
+    const v = (c ?? '').trim()
+    if (/^https?:\/\/[^\s'"]+$/i.test(v)) return v.replace(/\/+$/, '')
+  }
+  return ''
+}
+
+function shellQuote(value: string): string {
+  return /^[A-Za-z0-9_\-.:/=@%+]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+export function installCommand(coreUrl: string, token: string): string {
+  return `sudo ./install-node.sh --core ${shellQuote(coreUrl || '<core-url>')} --token ${shellQuote(token)}`
+}
+
+/** A node in `after` whose id was not in `before`: the one a freshly minted token enrolled. */
+export function newlyEnrolled<T extends { id: string; enrolled_at?: string | null }>(
+  before: ReadonlySet<string>,
+  after: readonly T[],
+  mintedAt: number,
+): T | null {
+  for (const n of after) {
+    if (before.has(n.id)) continue
+    const at = n.enrolled_at ? new Date(n.enrolled_at).getTime() : NaN
+    if (Number.isNaN(at) || at >= mintedAt - 60_000) return n
+  }
+  return null
+}
+
+export function relativeAge(at: string | null | undefined, now: number): string {
+  if (!at) return 'never'
+  const seconds = (now - new Date(at).getTime()) / 1000
+  if (Number.isNaN(seconds)) return 'unknown'
+  if (seconds < 90) return 'just now'
+  if (seconds < 5400) return `${Math.round(seconds / 60)}m ago`
+  if (seconds < 172800) return `${Math.round(seconds / 3600)}h ago`
+  return `${Math.round(seconds / 86400)}d ago`
+}

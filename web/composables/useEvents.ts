@@ -1,4 +1,4 @@
-const TOPICS = ['findings', 'jobs', 'assets']
+const TOPICS = ['findings', 'jobs', 'assets', 'nodes']
 
 let source: EventSource | null = null
 let users = 0
