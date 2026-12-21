@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, administer_with_step_up, can_operate, can_read, db
 from athena.api.idempotency import withhold_from_replay
+from athena.api.ratelimit import client_ip, node_enrol_rate_limit
 from athena.audit import record, record_isolated
 from athena.db.models import Node, NodeEnrolmentToken, NodeNonce, NodeTask
 from athena.nodes import fleet, health
@@ -114,7 +115,9 @@ def mint_enrol_token(
     return {"token": token, "expires_at": expires}
 
 
-@router.post("/enrol", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/enrol", status_code=status.HTTP_201_CREATED, dependencies=[Depends(node_enrol_rate_limit)]
+)
 def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) -> dict[str, Any]:
     row = session.execute(
         select(NodeEnrolmentToken).where(NodeEnrolmentToken.token_hash == _hash(body.token))
@@ -129,7 +132,7 @@ def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) 
             detail={
                 "hostname": body.hostname[:100],
                 "reason": "invalid, expired, or already used token",
-                "ip": request.client.host if request.client else None,
+                "ip": client_ip(request),
             },
         )
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid or expired enrolment token")

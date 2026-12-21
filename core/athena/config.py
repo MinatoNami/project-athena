@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     single_use_credential_ttl_hours: int = 72
     auth_rate_limit_attempts: int = Field(default=20, ge=1)
     auth_rate_limit_window_seconds: int = Field(default=300, ge=1)
+    node_enrol_rate_limit_attempts: int = Field(default=30, ge=1)
+    node_enrol_rate_limit_window_seconds: int = Field(default=300, ge=1)
     trusted_proxies: str = ""
 
     worker_concurrency: int = 4
