@@ -104,3 +104,33 @@ sudo ./install-node.sh --core https://athena.example --token <token> \
 | `sensor.policy_apply`, `sensor.policy_remove` | writes the grant's Tetragon TracingPolicy, after checking its SHA-256 content hash, to `/etc/tetragon/tetragon.tp.d/athena-<name>.yaml` (mode 0600) and loads it with `tetra tracingpolicy add <file>`; remove runs `tetra tracingpolicy delete <name>` and deletes the file | a hash that does not match the document, namespaced policies, enforcing actions in `observe` mode, uprobe `Override` always, actions Athena does not support, a loaded policy of the same name that Athena did not write, and (remove) a file on disk that is not the named version | restores the snapshot: the previous file and loaded state |
 
 Every grant is verified by the helper itself: signature against the pinned key, `key_id`, `target` equal to `node:<this node>`, a 15-minute maximum lifetime, expiry, a nonce cache persisted in `/var/lib/athena-helper/state.json`, and the revocation list the agent fetches from core just before each delivery. The helper snapshots before applying, verifies afterwards, and rolls back with the inverse when verification fails; its journal lets the executor ask for a verify or rollback later, even after the grant has expired. Results travel back signed by the node's enrolment key.
+
+## macOS
+
+On a Mac the agent reads `sw_vers` and the IOPlatformUUID, Homebrew formulae and casks from
+the Cellar and Caskroom, Python distributions and global npm packages, listening ports from
+`lsof`, launchd services, and authentication events from the unified log. Python and npm
+packages are matched against OSV; Homebrew has no OSV ecosystem, so those components are
+inventoried but not matched. There is no privileged helper on macOS.
+
+Build the agent and install it as a launch daemon, with an enrolment token minted on the core
+(`athena node-token`):
+
+```bash
+cd node && go build -o athena-node ./cmd/athena-node
+sudo deploy/node/install-node-macos.sh --core https://athena.example --token <token> --binary node/athena-node
+```
+
+The daemon runs as root so `lsof` and `launchctl` see every process and port. Its identity
+lives in `/Library/Application Support/athena-node` and its log in
+`/Library/Logs/athena-node.log`. To remove it:
+
+```bash
+sudo deploy/node/install-node-macos.sh --uninstall
+```
+
+`--purge` also deletes the identity, so the Mac must be enrolled again.
+
+Running the core on the same Mac under Docker Desktop works with `deploy/compose.yaml`;
+`gen-secrets.sh` sets the Docker socket group to 0, which is what containers see there.
+Clone destinations must be public HTTPS hosts: the egress proxy refuses private addresses.
