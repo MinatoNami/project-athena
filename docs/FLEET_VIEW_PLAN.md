@@ -154,23 +154,55 @@ requests carrying the BFF's client-IP header or a cookie. Details in TECHNICAL_D
 
 ### F7. Reaching core from other networks
 
-Add a README section and `deploy/gateway/` examples:
+**Status, 21 December 2026: done** on branch `claude/fleet-gateway-da68de`, except the
+`athena doctor` warning, which is deferred (see below).
 
-- **Recommended:** put core and agents on a private overlay (WireGuard or Tailscale) and
-  point agents at core's overlay address. Nothing new is public.
-- **Otherwise:** a gateway that exposes the dashboard plus a fixed allowlist of agent paths:
-  - `/api/v1/nodes/enrol`
-  - `/api/v1/nodes/tasks`
-  - `/api/v1/nodes/results`
-  - `/api/v1/nodes/grant-results`
-  - `/api/v1/nodes/grant-revocations`
+- **README, "Agents on other networks".** The recommended option is a WireGuard or
+  Tailscale overlay. Agents use core's overlay address, `ATHENA_API_BIND` is set to that
+  address, and an overlay ACL limits access to agent hosts, so nothing new is public. The
+  other option is a gateway. The section states its constraints, which come from
+  `nodes/protocol.py`, where requests are signed over method, path, timestamp, nonce and
+  body hash:
+  - pass bodies byte for byte, without buffering;
+  - use no path prefix and no strip, because the agent signs the path of its configured
+    URL;
+  - overwrite `X-Athena-Client-IP` and drop the client's `X-Forwarded-For`;
+  - list the gateway in `ATHENA_TRUSTED_PROXIES`.
+- **`deploy/gateway/`.** It holds a `Caddyfile`, an `nginx.conf` with
+  `athena-core-headers.inc`, and `compose.gateway.yaml`. The compose file runs Caddy on
+  its own `edge` network with only `web` and `api`, trusts forwarded addresses from that
+  subnet, and has no default bind address. The gateway exposes the dashboard and these
+  paths, each with its one method:
+  - `POST /api/v1/nodes/enrol`
+  - `GET /api/v1/nodes/tasks`
+  - `POST /api/v1/nodes/results`
+  - `POST /api/v1/nodes/grant-results`
+  - `GET /api/v1/nodes/grant-revocations`
 
-  All other `/api/v1/*` paths stay unreachable. Provide Caddy and nginx examples, with a test
-  that the example config refuses `/api/v1/findings`.
-- Add `nodes/enrol` to the IP rate limiter (`api/ratelimit.py`). It is token-gated, but once
-  exposed it is the one unauthenticated agent path.
-- `athena doctor` warns when a node's last request came from outside the expected network,
-  where that can be known.
+  Every other `/api/v1` path gets 404. Each agent route forwards its literal path, so an
+  encoded or dot-segment variant that the proxy normalises into a match never reaches
+  core in its raw form.
+- **Tests.**
+  - `test_gateway_allowlist.py` parses both configs and replays nginx's location
+    selection and Caddy's handle ordering. It checks that agent paths reach core and
+    that `/api/v1/findings`, `/api/v1/nodes`, `/api/v1/nodes/enrol-token`, auth routes,
+    and traversal and encoding variants do not.
+  - `test_gateway_containers.py` is opt-in with `ATHENA_TEST_GATEWAY_CONTAINERS=1`. It
+    runs real nginx 1.27 and Caddy 2 against stub upstreams and checks four things:
+    - a signed agent request still verifies against what core receives;
+    - a 12 MiB body arrives byte for byte;
+    - spoofed client addresses are replaced;
+    - nothing else reaches core.
+- **Enrolment rate limit.** `POST /nodes/enrol` goes through the IP limiter
+  (`api/ratelimit.py`) as a route dependency, so a refusal happens before the body is
+  read and never consumes the token. Its budget is separate from sign-in:
+  `ATHENA_NODE_ENROL_RATE_LIMIT_ATTEMPTS` (30) per `..._WINDOW_SECONDS` (300). A trip is
+  audited once as `NODE_ENROL_RATE_LIMITED`. `NODE_ENROLMENT_REJECTED` now records the
+  client address resolved through `ATHENA_TRUSTED_PROXIES`, not the gateway's.
+- **Deferred: the `athena doctor` warning** about nodes reached from outside the expected
+  network. Core does not record the address of a node's requests, and there is no notion
+  of an "expected network" to compare against. It needs a column and a setting, so it is
+  not a doctor check alone.
 
 ## 3. Order and sizing
 

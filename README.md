@@ -56,7 +56,7 @@ box unless you put something in front of it deliberately.
 
 | Default | Service | Purpose | Override |
 |---|---|---|---|
-| `8080` | `web` | Nuxt dashboard. **The only one a gateway should route.** | `ATHENA_WEB_PORT` / `ATHENA_WEB_BIND` |
+| `8080` | `web` | Nuxt dashboard. **The only one a gateway should route**, apart from the agent paths in [Agents on other networks](#agents-on-other-networks). | `ATHENA_WEB_PORT` / `ATHENA_WEB_BIND` |
 | `8000` | `api` | FastAPI core. Published for diagnostics, not for browsers. | `ATHENA_API_PORT` / `ATHENA_API_BIND` |
 | `2375` | `docker-proxy` | Read-only Docker socket proxy, for image scanning. | `ATHENA_DOCKER_PROXY_PORT` / `ATHENA_DOCKER_PROXY_BIND` |
 
@@ -69,7 +69,9 @@ the sandbox network).
 Route the **web** port only. The dashboard is a backend-for-frontend: it proxies
 `/api/*` to core over the internal network, and core is never meant to be
 browser-reachable. Exposing the API port through a gateway bypasses that boundary
-rather than adding to it.
+rather than adding to it. The one exception is the five agent paths that
+`athena-node` calls, for agents on other networks. See
+[Agents on other networks](#agents-on-other-networks).
 
 Two things the proxy must get right:
 
@@ -84,6 +86,74 @@ Serving the dashboard under a **path prefix** rather than its own hostname needs
 more than a proxy rule: Nuxt writes asset URLs into the client bundle at build
 time, so the base path has to be baked in when the image is built. Give it a
 subdomain unless you are prepared to rebuild for the path.
+
+### Agents on other networks
+
+`athena-node` dials out to core's agent endpoints, which the dashboard does not
+proxy. Agents on the same host or network reach core directly. For agents
+elsewhere, there are two options. Use the first one if you can.
+
+**Recommended: a private overlay.** Put core and the agent hosts on WireGuard or
+Tailscale and point agents at core's overlay address. Nothing new is public. Bind
+the published API port to the overlay address only (`ATHENA_API_BIND=100.64.0.10`,
+for example) and restrict it with the overlay's ACLs so only agent hosts can reach
+port 8000. Then enrol with `--core http://100.64.0.10:8000`. The overlay encrypts
+and authenticates the link. Core's other routes are reachable on that port too,
+though they all require a session, so keep the ACL tight. To keep the five-path
+allowlist below on the overlay as well, bind the gateway to the overlay address
+instead of the API port.
+
+**Otherwise: a gateway that serves the dashboard and five agent paths.**
+[`deploy/gateway/`](deploy/gateway/) has working [Caddy](deploy/gateway/Caddyfile)
+and [nginx](deploy/gateway/nginx.conf) configs, plus a compose overlay that runs
+Caddy next to the stack. The gateway routes these paths to core, each with its
+one method, and nothing else under `/api/v1/`:
+
+| Method | Path | Authentication |
+|---|---|---|
+| `POST` | `/api/v1/nodes/enrol` | single-use enrolment token, rate-limited per address |
+| `GET` | `/api/v1/nodes/tasks` | request signature |
+| `POST` | `/api/v1/nodes/results` | request signature |
+| `POST` | `/api/v1/nodes/grant-results` | request signature |
+| `GET` | `/api/v1/nodes/grant-revocations` | request signature |
+
+All other `/api/v1/*` paths, including `/api/v1/nodes` (the human listing),
+`/api/v1/nodes/enrol-token` and `/api/v1/findings`, get a 404 at the gateway.
+Everything outside `/api/v1/` goes to the dashboard as before.
+
+```
+ATHENA_GATEWAY_SITE=athena.example.com ATHENA_GATEWAY_BIND=0.0.0.0 \
+  docker compose -f deploy/compose.yaml -f deploy/gateway/compose.gateway.yaml up -d
+```
+
+Agents sign every request over the method, the path, a timestamp, a nonce and the
+SHA-256 of the body. Core checks the signature against the path *it* receives (see
+`core/athena/nodes/protocol.py`). A gateway in your own setup therefore must:
+
+- **Pass request bodies byte for byte, unbuffered.** Do not use request buffering,
+  compression, body rewriting or re-encoding of JSON on these paths. Raise nginx's
+  `client_max_body_size` to `32m`, since result uploads go up to core's 32 MiB limit.
+- **Forward the path unchanged.** Do not serve core under a path prefix and do not
+  strip or add one. The agent signs the path of its configured core URL plus
+  `/api/v1/nodes/...`, so a prefix the agent sees but core does not (or the reverse)
+  fails every signature. Point agents at the gateway's root (`https://athena.example.com`,
+  no path). The examples go further and forward each agent route as its literal
+  path. That way an encoded or dot-segment variant that a proxy normalises into a
+  match never reaches core in its raw form.
+- **Overwrite the client address.** Set `X-Athena-Client-IP` to the connecting
+  address and drop any `X-Forwarded-For` the client sent. Then add the gateway's
+  address to `ATHENA_TRUSTED_PROXIES` (and `ATHENA_WEB_TRUSTED_PROXIES` for the
+  dashboard), or enrolment rate limiting counts every agent as the gateway. The
+  compose overlay does this for its own subnet.
+- **Not touch the `X-Athena-*` request headers.** The query string is not signed and
+  the agent paths take none.
+
+Enrolment is limited per client address (`ATHENA_NODE_ENROL_RATE_LIMIT_ATTEMPTS`,
+default 30 per `ATHENA_NODE_ENROL_RATE_LIMIT_WINDOW_SECONDS`=300), separately from
+sign-in. A refused attempt gets 429 with `Retry-After`, is audited once as
+`NODE_ENROL_RATE_LIMITED`, and never consumes the token. When enrolling a large
+fleet from behind one NAT, raise the limit for the duration. How to point an agent
+at the gateway or overlay is in [deploy/node/README.md](deploy/node/README.md#reaching-core).
 
 ## Scanner sandbox egress
 

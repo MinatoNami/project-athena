@@ -2,6 +2,32 @@
 
 `install-node.sh` installs `athena-node` as a systemd service running as the unprivileged `athena-node` account. The unit (`athena-node.service`) keeps the filesystem read-only (`ProtectSystem=strict`), hides home directories (`ProtectHome=true`) and grants no capabilities. The agent runs only named, read-only collectors with fixed arguments; it has no shell and no generic exec path.
 
+## Reaching core
+
+The agent only dials out. It needs HTTPS (or HTTP over a private overlay) to core's
+five agent endpoints under `/api/v1/nodes/`, and nothing reaches the host from core.
+Pass the address as `--core` when installing:
+
+| Where core is | `--core` |
+|---|---|
+| Same host or network, API port reachable | `http://<core-host>:8000` (set `ATHENA_API_BIND` so the port is not only on `127.0.0.1`) |
+| WireGuard or Tailscale overlay (recommended for other networks) | `http://<core overlay address>:8000`, with `ATHENA_API_BIND` set to that address and the overlay ACL limited to agent hosts |
+| Through the gateway in [`deploy/gateway/`](../gateway/) | `https://athena.example.com`, the gateway's root |
+
+Give the URL with **no path**. The agent appends `/api/v1/nodes/...` and signs that
+exact path, so a gateway that serves core under a prefix, or strips one, breaks
+every request with `401 Signature verification failed`. Enrolment uses the same
+URL. A refused enrolment (`429 Too many enrolment attempts`) leaves the token
+unused, so retry with the same token after the `Retry-After` delay. See
+[Agents on other networks](../../README.md#agents-on-other-networks).
+
+To move an enrolled host to a new address, for example from the overlay to a
+gateway, edit `core_url` in `/var/lib/athena-node/node.json` and run
+`systemctl restart athena-node`. The node keeps its identity and key, and the
+signatures do not depend on the hostname. If `athena-helper` is installed, restart
+it too (`systemctl restart athena-helper`). It reads the same URL at start-up to
+decide which host it must never block, which is the gateway once agents use one.
+
 ## Collectors
 
 | Capability | What it reads | Notes |
