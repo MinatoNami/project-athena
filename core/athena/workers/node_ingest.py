@@ -30,7 +30,9 @@ from athena.supplychain import agent_framework
 
 log = structlog.get_logger(__name__)
 
-PACKAGE_ECOSYSTEM = {"deb": "deb", "rpm": "rpm", "apk": "apk"}
+PACKAGE_ECOSYSTEM = {
+    "deb": "deb", "rpm": "rpm", "apk": "apk", "brew": "brew", "pypi": "pypi", "npm": "npm",
+}
 
 
 @handler("ingest.node_observation")
@@ -202,6 +204,7 @@ def _system_info(session, *, asset: Asset, data: dict) -> dict[str, Any]:
         "distro": distro,
         "distro_release": release,
         "kernel": data.get("kernel"),
+        "os_build": data.get("os_build"),
         "arch": data.get("arch"),
         "hostname": data.get("hostname"),
     }
@@ -250,7 +253,7 @@ def _process_name(raw: str | None) -> str | None:
     match = re.search(r'\(\("([^"]+)"', raw)
     if match:
         return match.group(1)
-    return raw if raw.replace("-", "").replace("_", "").isalnum() else None
+    return raw if raw.replace("-", "").replace("_", "").replace(".", "").isalnum() else None
 
 
 def _ports(session, *, asset: Asset, data: list) -> dict[str, Any]:

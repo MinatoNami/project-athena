@@ -72,6 +72,9 @@ func isBinaryPath(path string) bool {
 }
 
 func packageBinaries() ([]candidate, string, bool) {
+	if isDarwin() {
+		return brewBinaries(homebrewPrefixes), "brew", true
+	}
 	if found, ok := dpkgBinaries("/var/lib/dpkg/info"); ok {
 		return found, "dpkg", true
 	}
@@ -198,7 +201,7 @@ func inspectBinaries(report *BinaryReport, candidates []candidate) {
 			report.Truncated = true
 			return
 		}
-		buildID, isELF, err := elfBuildID(c.path, info)
+		buildID, isExecutable, err := executableBuildID(c.path, info)
 		if err != nil {
 			if len(report.Errors) < MaxReportedErrors {
 				report.Errors = append(report.Errors, CollectError{Path: c.path, Reason: errorReason(err)})
@@ -207,7 +210,7 @@ func inspectBinaries(report *BinaryReport, candidates []candidate) {
 			}
 			continue
 		}
-		if !isELF {
+		if !isExecutable {
 			continue
 		}
 		report.Binaries = append(report.Binaries, Binary{
@@ -216,14 +219,21 @@ func inspectBinaries(report *BinaryReport, candidates []candidate) {
 	}
 }
 
-func elfBuildID(path string, info os.FileInfo) (string, bool, error) {
+func executableBuildID(path string, info os.FileInfo) (string, bool, error) {
 	f, err := openRegular(path, info)
 	if err != nil {
 		return "", false, err
 	}
 	defer f.Close()
 	magic := make([]byte, 4)
-	if _, err := io.ReadFull(f, magic); err != nil || string(magic) != elf.ELFMAG {
+	if _, err := io.ReadFull(f, magic); err != nil {
+		return "", false, nil
+	}
+	if isMachOMagic(magic) {
+		id, ok := machoBuildID(f)
+		return id, ok, nil
+	}
+	if string(magic) != elf.ELFMAG {
 		return "", false, nil
 	}
 	ef, err := elf.NewFile(f)
