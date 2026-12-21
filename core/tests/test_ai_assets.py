@@ -163,6 +163,22 @@ def test_a_partial_inventory_resolves_and_removes_nothing(session, tmp_path):
     assert len(_inventory(session, repo)) == 2
 
 
+def test_an_unreadable_checkout_is_not_an_empty_inventory(session, tmp_path):
+    repo = _repo(session)
+    record_repository_scan(
+        session, asset=repo, discovery=_tree(tmp_path, RISKY), scanner=ScannerReport(status=None)
+    )
+    missing = discover(tmp_path / "gone")
+    assert not missing.complete and missing.unread[0]["path"] == "."
+    summary = record_repository_scan(
+        session, asset=repo, discovery=missing, scanner=ScannerReport(status=None)
+    )
+    session.flush()
+    assert summary["inventory"] == "partial" and summary["findings_resolved"] == 0
+    assert len(_open(session, repo)) == 3
+    assert len(_inventory(session, repo)) == 2
+
+
 def _hit(discovery, name, severity="high"):
     entry = next(e for e in discovery.entries if e.name == name)
     return Hit(entry.key(), severity, ["CODE EXECUTION"], ["AITech-9.1/AISubtech-9.1.1"], None)
@@ -300,6 +316,41 @@ def test_node_agent_config_ingest_fills_the_inventory(session):
     session.flush()
     assert outcome["ai_assets"] == 2
     assert ("/etc/mcp/servers.json", "mcp_server", "fs") in _inventory(session, host)
+
+
+@pytest.mark.parametrize(
+    "damage", [{"parse_error": "not valid JSON", "server_names": []}, {"names_capped": True}]
+)
+def test_a_damaged_host_config_keeps_known_servers_and_makes_the_run_partial(session, damage):
+    from athena.inventory.service import start_scan
+    from athena.nodes import host_state
+
+    host = _host(session)
+    path = "/etc/mcp/servers.json"
+
+    def collect(**config):
+        run = start_scan(session, asset=host, kind="host", tool="athena-node/test")
+        outcome = host_state.agent_configs(
+            session,
+            asset=host,
+            run=run,
+            data={
+                "dirs": ["/etc/mcp"],
+                "configs": [
+                    {"path": path, "sha256": "b" * 64, "size": 10, "format": "json", **config}
+                ],
+                "errors": [],
+                "truncated": False,
+            },
+        )
+        session.flush()
+        return outcome
+
+    assert collect(server_names=["fs", "git"])["complete"]
+    outcome = collect(**{"server_names": ["fs"], **damage})
+    assert not outcome["complete"]
+    assert (path, "mcp_server", "git") in _inventory(session, host)
+    assert (path, "mcp_server", "fs") in _inventory(session, host)
 
 
 def test_the_api_lists_ai_assets_with_their_open_findings(session, tmp_path):

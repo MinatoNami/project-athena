@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, can_read, db
@@ -112,16 +112,16 @@ def list_kind_findings(
         stmt = stmt.where(Finding.state.notin_(CLOSED_STATES))
     elif state == "closed":
         stmt = stmt.where(Finding.state.in_(CLOSED_STATES))
-    rows = session.execute(stmt).all()
-    rows.sort(
-        key=lambda r: (
-            r[0].state in CLOSED_STATES,
-            _SEVERITY_RANK.get(r[0].severity or "", len(SEVERITIES)),
-            r[0].kind,
-            r[0].title or "",
-            str(r[0].id),
-        )
-    )
+    total = session.execute(stmt.with_only_columns(func.count(Finding.id))).scalar_one()
+    rows = session.execute(
+        stmt.order_by(
+            case((Finding.state.in_(CLOSED_STATES), 1), else_=0),
+            case(_SEVERITY_RANK, value=Finding.severity, else_=len(SEVERITIES)),
+            Finding.kind,
+            func.coalesce(Finding.title, ""),
+            Finding.id,
+        ).limit(limit)
+    ).all()
 
     open_rows = (
         _base(asset_id)
@@ -134,8 +134,8 @@ def list_kind_findings(
         counts.setdefault(finding_kind, {})[severity] = n
 
     return {
-        "findings": [_serialise(*row) for row in rows[:limit]],
-        "total": len(rows),
+        "findings": [_serialise(*row) for row in rows],
+        "total": total,
         "open_counts": counts,
         "kinds": [{"kind": k, "class_uid": CLASS_UID[k]} for k in KINDS],
     }

@@ -159,6 +159,19 @@ def test_run_scanner_reports_hits_and_version(configured, monkeypatch):
     assert len(report.hits) == 2
 
 
+def test_truncated_instruction_text_makes_the_scanner_run_partial(configured, monkeypatch):
+    monkeypatch.setattr(
+        mcp_scanner,
+        "run_sandboxed",
+        lambda spec: SandboxResult(exit_code=0, stdout=_fixture("static_raw.json"), stderr=""),
+    )
+    entries = _entries()
+    entries[-1].detail = {"scan_truncated": True}
+    report = run_scanner(Discovery(entries=entries))
+    assert report.status == "partial" and not report.complete
+    assert "AGENTS.md" in report.error and len(report.hits) == 2
+
+
 @pytest.mark.parametrize(
     ("result", "status"),
     [

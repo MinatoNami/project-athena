@@ -537,9 +537,13 @@ def agent_configs(
     batch = _collect(configs, MAX_AGENT_CONFIGS, parse)
     rows = _dedupe(batch.rows, "path")
     unread = [r["path"] for r in rows if "unread" in r["detail"]]
+    partial_servers = [
+        r["path"] for r in rows if "parse_error" in r["detail"] or "names_capped" in r["detail"]
+    ]
     complete = (
         not errors
         and not unread
+        and not partial_servers
         and not report.get("truncated")
         and not batch.capped
         and not batch.malformed
