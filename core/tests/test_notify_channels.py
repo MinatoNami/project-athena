@@ -298,12 +298,49 @@ def test_partly_refused_email_retries_only_the_deferred_recipients(engine, clean
 
     assert deliver(str(delivery_id), transport=transport)["delivered"] is True
     row = _delivery(engine, delivery_id)
-    assert row.state == "delivered"
+    assert row.state == "partial"
     assert row.undelivered_recipients is None
+    assert row.refused_recipients == ["c@example.com"]
+    assert "refused" in row.last_error
     assert transport.sent == [
         ("a@example.com", "b@example.com", "c@example.com"),
         ("b@example.com",),
     ]
+
+
+def test_smtp_421_mid_envelope_defers_every_recipient_not_refused_outright(monkeypatch):
+    import smtplib
+
+    from athena.notify.transport import MailEnvelope, StdlibTransport
+
+    recipients = ("a@example.com", "b@example.com", "c@example.com")
+
+    class Server:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self, **k):
+            pass
+
+        def send_message(self, message):
+            raise smtplib.SMTPRecipientsRefused({"b@example.com": (421, b"shutting down")})
+
+    monkeypatch.setattr(smtplib, "SMTP", Server)
+    outcome = StdlibTransport().send_mail(
+        MailEnvelope(
+            host="smtp.example.com", port=587, tls_mode="starttls", username=None,
+            password=None, sender="s@example.com", recipients=recipients,
+            subject="s", body="b",
+        )
+    )
+
+    assert outcome == MailOutcome(accepted=(), deferred=recipients, refused=())
 
 
 def test_email_refused_for_every_recipient_fails_without_retrying(engine, cleanup):

@@ -112,7 +112,14 @@ class StdlibTransport:
                     client.login(mail.username, mail.password or "")
                 refused = client.send_message(message)
         except smtplib.SMTPRecipientsRefused as exc:
-            return mail_outcome(mail.recipients, exc.recipients)
+            # smtplib aborts before DATA, so nothing was delivered: only explicit
+            # 5xx refusals are permanent, everything else is retried.
+            permanent = {r for r, (code, _) in exc.recipients.items() if int(code) >= 500}
+            return MailOutcome(
+                accepted=(),
+                deferred=tuple(r for r in mail.recipients if r not in permanent),
+                refused=tuple(r for r in mail.recipients if r in permanent),
+            )
         except Exception as exc:
             raise DeliveryError(f"smtp delivery failed ({type(exc).__name__})") from None
         return mail_outcome(mail.recipients, refused)

@@ -182,6 +182,7 @@ class _Attempt:
     number: int
     final: bool
     pending: tuple[str, ...] | None = None
+    refused: tuple[str, ...] = ()
 
 
 def _finish(delivery: NotificationDelivery, state: str, error: str | None = None) -> None:
@@ -236,6 +237,7 @@ def _prepare(session: Session, delivery_id: uuid.UUID) -> _Attempt | dict[str, A
             if delivery.undelivered_recipients is not None
             else None
         ),
+        refused=tuple(delivery.refused_recipients or ()),
     )
 
 
@@ -261,6 +263,7 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
     refused = False
     note: str | None = None
     pending = prepared.pending
+    refused_all = prepared.refused
     try:
         result = channels.send(
             kind=prepared.kind,
@@ -275,6 +278,7 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
         note = _mail_note(result)
         if prepared.kind == "email":
             pending = result.deferred or None
+            refused_all = tuple(dict.fromkeys((*prepared.refused, *result.refused)))
         if not result.ok:
             error = note or f"http status {status}"
             refused = not result.deferred and bool(result.refused)
@@ -291,7 +295,14 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
         delivery.last_status = status
         delivery.payload_sha256 = digest
         delivery.undelivered_recipients = list(pending) if pending else None
-        if error is None:
+        delivery.refused_recipients = list(refused_all) if refused_all else None
+        if error is None and refused_all:
+            _finish(
+                delivery,
+                "partial",
+                f"permanently refused: {len(refused_all)} recipient(s)",
+            )
+        elif error is None:
             delivery.last_error = note
             _finish(delivery, "delivered")
         elif refused or prepared.final:

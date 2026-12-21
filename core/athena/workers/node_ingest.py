@@ -48,13 +48,22 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
         if asset is None:
             return {"status": "skipped", "reason": "asset missing"}
 
-        capability = task.result.get("capability") or task.capability
+        capability = task.capability
+        reported = task.result.get("capability")
+        if reported is not None and reported != capability:
+            log.warning(
+                "node.ingest_capability_mismatch",
+                assigned=capability, reported=reported, task=str(task.id),
+            )
+            return {"status": "skipped", "reason": "result capability differs from the task"}
         data = task.result.get("data")
 
         session.execute(
             select(func.pg_advisory_xact_lock(func.hashtextextended(f"{asset.id}:{capability}", 0)))
         )
-        if _newer_observation_applied(session, task=task, asset=asset):
+        if capability != "list_auth_events" and _newer_observation_applied(
+            session, task=task, asset=asset
+        ):
             log.info("node.ingest_stale", capability=capability, task=str(task.id))
             return {"status": "skipped", "reason": "a newer observation was already applied"}
 
