@@ -158,6 +158,21 @@ def test_a_publisher_that_is_not_the_distribution_cannot_speak_for_it():
             assert r.authority == Authority.VENDOR_BULLETIN
 
 
+def test_a_fix_for_one_distribution_does_not_erase_another_distributions_open_range():
+    products = {
+        "rhel-fixed": csaf._Product(purl="pkg:rpm/redhat/openssl@3.0.7-2.el9?distro=rhel-9"),
+        "rocky-open": csaf._Product(purl="pkg:rpm/rocky/openssl?distro=rocky-9"),
+    }
+    status = {"fixed": ["rhel-fixed"], "known_affected": ["rocky-open"]}
+
+    ranges = csaf._ranges(status, products, {}, trusted_distro=None)
+
+    by_distro = {r.distro: r for r in ranges}
+    assert set(by_distro) == {"redhat", "rocky"}
+    assert by_distro["redhat"].fixed == "3.0.7-2.el9"
+    assert (by_distro["rocky"].introduced, by_distro["rocky"].fixed) == ("0", None)
+
+
 def test_a_platform_that_is_not_an_rpm_distribution_yields_no_range():
     document = _load("rhsa-2099_0001.json")
     for branch in document["product_tree"]["branches"][0]["branches"][0]["branches"]:

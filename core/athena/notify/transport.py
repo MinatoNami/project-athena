@@ -33,10 +33,26 @@ class MailEnvelope:
     body: str
 
 
+@dataclass(frozen=True)
+class MailOutcome:
+    accepted: tuple[str, ...]
+    deferred: tuple[str, ...] = ()
+    refused: tuple[str, ...] = ()
+
+
 class Transport(Protocol):
     def post(self, *, host: str, url: str, body: bytes, headers: dict[str, str]) -> int: ...
 
-    def send_mail(self, mail: MailEnvelope) -> None: ...
+    def send_mail(self, mail: MailEnvelope) -> MailOutcome | None: ...
+
+
+def mail_outcome(recipients: tuple[str, ...], refused: dict[str, tuple[int, bytes]]) -> MailOutcome:
+    transient = {r for r, (code, _) in refused.items() if 400 <= int(code) < 500}
+    return MailOutcome(
+        accepted=tuple(r for r in recipients if r not in refused),
+        deferred=tuple(r for r in recipients if r in transient),
+        refused=tuple(r for r in recipients if r in refused and r not in transient),
+    )
 
 
 def require_host(url: str, host: str) -> None:
@@ -76,7 +92,7 @@ class StdlibTransport:
         except Exception as exc:
             raise DeliveryError(f"connection failed ({type(exc).__name__})") from None
 
-    def send_mail(self, mail: MailEnvelope) -> None:
+    def send_mail(self, mail: MailEnvelope) -> MailOutcome:
         message = EmailMessage()
         message["From"] = mail.sender
         message["To"] = ", ".join(mail.recipients)
@@ -94,9 +110,12 @@ class StdlibTransport:
                     client.starttls(context=context)
                 if mail.username:
                     client.login(mail.username, mail.password or "")
-                client.send_message(message)
+                refused = client.send_message(message)
+        except smtplib.SMTPRecipientsRefused as exc:
+            return mail_outcome(mail.recipients, exc.recipients)
         except Exception as exc:
             raise DeliveryError(f"smtp delivery failed ({type(exc).__name__})") from None
+        return mail_outcome(mail.recipients, refused)
 
 
 _transport: Transport | None = None

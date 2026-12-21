@@ -102,17 +102,21 @@ def _provision_service_logins(database_url: str, secrets_dir: str) -> None:
     log.info("migrate.roles_provisioned", **outcome)
 
 
+def _uvicorn_options(host: str, port: int) -> dict[str, object]:
+    return {
+        "host": host,
+        "port": port,
+        "log_config": None,
+        "access_log": False,
+        "proxy_headers": False,
+    }
+
+
 def _serve() -> int:
     import uvicorn
 
     s = get_settings()
-    uvicorn.run(
-        "athena.api.app:app",
-        host=s.bind_host,
-        port=s.bind_port,
-        log_config=None,
-        access_log=False,
-    )
+    uvicorn.run("athena.api.app:app", **_uvicorn_options(s.bind_host, s.bind_port))
     return 0
 
 
