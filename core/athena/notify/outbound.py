@@ -297,26 +297,32 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
         delivery.undelivered_recipients = list(pending) if pending else None
         delivery.refused_recipients = list(refused_all) if refused_all else None
         if error is None and refused_all:
+            state = "partial"
             _finish(
                 delivery,
                 "partial",
                 f"permanently refused: {len(refused_all)} recipient(s)",
             )
         elif error is None:
+            state = "delivered"
             delivery.last_error = note
             _finish(delivery, "delivered")
         elif refused or prepared.final:
+            state = "failed"
             _finish(delivery, "failed", error)
         else:
+            state = delivery.state
             delivery.last_error = error
 
     outcome = {
         "delivery_id": str(delivery_uuid),
         "attempt": prepared.number,
-        "delivered": error is None,
+        "state": state,
+        "delivered": state == "delivered",
     }
     if error is None:
-        log.info("notify.delivered", **outcome)
+        event = "notify.delivered" if state == "delivered" else "notify.partial"
+        log.info(event, **outcome)
         return outcome
     log.warning("notify.delivery_failed", error=error, **outcome)
     if refused:

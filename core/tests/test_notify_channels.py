@@ -296,7 +296,9 @@ def test_partly_refused_email_retries_only_the_deferred_recipients(engine, clean
     assert row.undelivered_recipients == ["b@example.com"]
     assert row.last_error == "smtp accepted 1 recipient(s), deferred 1, refused 1"
 
-    assert deliver(str(delivery_id), transport=transport)["delivered"] is True
+    outcome = deliver(str(delivery_id), transport=transport)
+    assert outcome["delivered"] is False
+    assert outcome["state"] == "partial"
     row = _delivery(engine, delivery_id)
     assert row.state == "partial"
     assert row.undelivered_recipients is None
