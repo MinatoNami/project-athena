@@ -282,6 +282,7 @@ class Site:
         self.listing_status = 200
         self.garbled_rows: set[str] = set()
         self.metadata_extra: dict = {}
+        self.rolie_override: dict | None = None
         self.requested: list[str] = []
 
     def _stamp(self, name: str, index: int) -> str:
@@ -318,6 +319,8 @@ class Site:
             )
             return httpx.Response(200, text=body)
         if path == "/rolie/white.json":
+            if self.rolie_override is not None:
+                return httpx.Response(200, json=self.rolie_override)
             entries = [
                 {"updated": "2099-02-01T00:00:00Z", "content": {"src": f"../csaf/{name}"}}
                 for name in sorted(self.documents)
@@ -424,6 +427,49 @@ def test_a_partly_unreadable_listing_never_retracts(session, poll):
     site.garbled_rows.clear()
     del site.documents["2099/rhsa-2099_0001.json"]
     assert poll(site)["retracted"] == 1
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("envelope", [{}, {"feed": {}}, {"feed": {"entry": "x"}}, []])
+def test_a_malformed_rolie_feed_beside_a_populated_listing_never_retracts(
+    session, poll, envelope
+):
+    site = Site(
+        {
+            "2099/rhsa-2099_0001.json": _raw("rhsa-2099_0001.json"),
+            "2099/alsa-2099_0007.json": _raw("alsa-2099_0007.json"),
+        }
+    )
+    poll(site)
+
+    del site.documents["2099/rhsa-2099_0001.json"]
+    site.rolie_override = envelope
+    result = poll(site)
+    assert result["retracted"] == 0
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _row(session, poll, "2099/rhsa-2099_0001.json").retracted_at is None
+
+    site.rolie_override = None
+    assert poll(site)["retracted"] == 1
+
+
+@pytest.mark.usefixtures("engine")
+def test_an_advisory_that_recovers_behind_a_later_row_is_still_read(session, poll):
+    site = Site(
+        {
+            "2099/alsa-2099_0007.json": _raw("alsa-2099_0007.json"),
+            "2099/rhsa-2099_0001.json": _raw("rhsa-2099_0001.json"),
+        }
+    )
+    site.garbled_rows.add("2099/alsa-2099_0007.json")
+    assert poll(site)["documents"] == 1
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _ranges(session, "csaf:ALSA-2099:0007") == 0
+    assert session.get(IntelSource, poll.source).cursor is None
+
+    site.garbled_rows.clear()
+    assert poll(site)["documents"] == 2
+    assert _ranges(session, "csaf:ALSA-2099:0007") > 0
 
 
 @pytest.mark.usefixtures("engine")

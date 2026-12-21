@@ -115,6 +115,8 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
     retracted: list[str] = []
     documents = 0
     error: str | None = None
+    start_cursor = cursor
+    listing_complete = False
 
     def tally(outcomes: dict[str, str]) -> None:
         for vulnerability_id, outcome in outcomes.items():
@@ -171,6 +173,9 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
     except feeds.FeedError as exc:
         error = str(exc)
 
+    # An unreadable listing row may be a new or revised advisory; keep the cursor where it was so
+    # the row is read once it becomes readable, whatever timestamp it carries.
+    cursor = cursor if listing_complete else start_cursor
     with session_scope() as session:
         record_source_result(
             session, name=name, succeeded=error is None, advisories=counts["new"],

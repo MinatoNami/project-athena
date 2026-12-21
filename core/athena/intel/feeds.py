@@ -380,11 +380,13 @@ class NvdClient:
             body = self._get({**params, "resultsPerPage": page_size, "startIndex": start})
             items = body.get("vulnerabilities") or []
             total = body.get("totalResults")
-            if not items and isinstance(total, int) and start < total:
+            if not isinstance(items, list) or not isinstance(total, int) or isinstance(total, bool):
+                raise FeedError(f"NVD: page at {start} lacks a usable totalResults")
+            if not items and start < total:
                 raise FeedError(f"NVD: empty page at {start} of {total} results")
             yield body
             start += len(items)
-            if not items or not isinstance(total, int) or start >= total:
+            if not items or start >= total:
                 return
 
 

@@ -187,9 +187,13 @@ def rolie_entries(feed: dict[str, Any], feed_url: str) -> list[IndexEntry]:
 
 
 def rolie_listing(feed: dict[str, Any], feed_url: str) -> tuple[list[IndexEntry], bool]:
-    entries = []
+    entries: list[IndexEntry] = []
+    envelope = feed.get("feed")
+    rows = envelope.get("entry") if isinstance(envelope, dict) else None
+    if not isinstance(rows, list):
+        return entries, False
     complete = True
-    for entry in (feed.get("feed") or {}).get("entry") or []:
+    for entry in rows:
         if not isinstance(entry, dict):
             complete = False
             continue
