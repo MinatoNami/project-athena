@@ -55,7 +55,7 @@ class Extraction:
 
 
 def safe_relative(name: str) -> str | None:
-    if "\x00" in name or "\\" in name:
+    if "\x00" in name:
         return None
     if name.startswith("/"):
         return None
