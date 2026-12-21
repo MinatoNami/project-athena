@@ -629,6 +629,26 @@ athena_scan_failures_total{tool}
 
 Alerts ship with the product: intel stale > 6h, node unseen > 24h, sustained queue depth, budget > 80%, any egress block, any audit-chain failure.
 
+**Built so far (fleet view F6).** The api process serves `/metrics` in the Prometheus text format with three fleet series; the others above are not exported yet.
+
+| Series | Type | Meaning |
+|---|---|---|
+| `athena_node_last_seen_seconds{node,node_id}` | gauge | Unix time of the node's last signed request; enrolled, unrevoked nodes that have reported. `node` is the display name, `node_id` disambiguates duplicates. |
+| `athena_nodes{status}` | gauge | Nodes by fleet status (`reporting`, `late`, `offline`, `never_reported`, `revoked`), computed at scrape time. |
+| `athena_node_collector_failures_total{capability}` | counter | Failed collector runs in `node_task` across the fleet; resets if task history is pruned. |
+
+`/metrics` is unauthenticated so a scraper can read it, and it carries node names: bind the api listener to the internal network and scrape it there, never through a public proxy. The web BFF only proxies `/api/v1/*`; as a second line, core answers 404 to a `/metrics` request carrying the BFF's `X-Athena-Client-IP` header or any cookie. `ATHENA_OPS_METRICS_ENABLED=false` turns the route off (404).
+
+The node-unseen alert is a notification, raised by the `nodes.status_sweep` worker job (every minute) after it updates statuses. Rules live in `core/athena/nodes/alerts.py`; delivery goes through the normal notify dispatcher, so the existing channels, quiet hours, budget and digest apply.
+
+| Kind | When | Urgency | Dedupe key (`notification.group_key`) |
+|---|---|---|---|
+| `node.offline` | status `offline` and unseen longer than `ATHENA_NODE_ALERT_AFTER_SECONDS` (default 86400). Never-reported and revoked nodes do not alert. | urgent | `(node_id, status_changed_at)` of the offline status |
+| `node.back_online` | the node is `reporting` again and has an offline alert without an answer | routine | the answered offline alert's silence |
+| `node.collection_failing` | the same collector's last 3 completed runs failed (`succeeded=false` or scan `failed`); any run that did not fail ends the streak | routine | `(node_id, capability, first failure of the streak)` |
+
+A key that exists in any notification state is never sent again, and node rows are locked `FOR UPDATE SKIP LOCKED` while their alerts are decided, so re-running the sweep, a restarted worker or two concurrent sweeps do not resend. No new table was needed.
+
 ---
 
 # 18. Deployment

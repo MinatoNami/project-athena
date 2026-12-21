@@ -38,6 +38,7 @@ from athena.api.routers import (
     nodes,
     notifications,
     notify_channels,
+    ops_metrics,
     playbooks,
     proposals,
     remediation,
@@ -98,6 +99,7 @@ def create_app() -> FastAPI:
     app.middleware("http")(idempotent)
 
     app.include_router(health.router)
+    app.include_router(ops_metrics.router)
     for r in (
         auth.router, assets.router, findings.router, nodes.router, host_state.router,
         jobs.router, audit.router, events.router, suppressions.router,
