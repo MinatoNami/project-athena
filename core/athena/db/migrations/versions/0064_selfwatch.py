@@ -36,7 +36,8 @@ def upgrade() -> None:
         CREATE TABLE selfwatch_bucket (
             bucket_start timestamptz PRIMARY KEY,
             evaluated    boolean NOT NULL,
-            computed_at  timestamptz NOT NULL DEFAULT now()
+            digest       text,
+            computed_at timestamptz NOT NULL DEFAULT now()
         )
         """
     )

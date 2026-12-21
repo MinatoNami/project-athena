@@ -263,8 +263,9 @@ async def authenticated_node(
 @router.get("/tasks")
 def poll_tasks(node: Node = Depends(authenticated_node), session: Session = Depends(db)) -> dict:
     now = datetime.now(UTC)
-    from athena.control import is_halted
+    from athena.control import is_halted, lock_controls
 
+    lock_controls(session, exclusive=False)
     query = select(NodeTask).where(
         NodeTask.node_id == node.id,
         NodeTask.completed_at.is_(None),

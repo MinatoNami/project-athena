@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -74,6 +76,18 @@ class Observation:
     def add(self, agent: str, feature: str, value: float) -> None:
         if value:
             self.counts[(agent, feature)] += float(value)
+
+    def digest(self) -> str:
+        def dump(item: object) -> str:
+            return json.dumps(item, default=str, sort_keys=True)
+
+        body = {
+            "counts": sorted([a, f, v] for (a, f), v in self.counts.items()),
+            "destinations": {a: sorted(h) for a, h in sorted(self.destinations.items())},
+            "grants": sorted(dump(g) for g in self.grant_requests),
+            "tools": sorted(dump(t) for t in self.unregistered_tools),
+        }
+        return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
     def finish(self) -> Observation:
         for agent, hosts in self.destinations.items():

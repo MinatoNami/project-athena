@@ -269,6 +269,9 @@ def record_reachability(
     return counts
 
 
+MAX_ANALYSES_RETURNED = 50
+
+
 def reachability_for(
     session: Session, *, asset_id: Any, component_id: Any, vulnerability_id: str
 ) -> dict[str, Any]:
@@ -285,19 +288,22 @@ def reachability_for(
         .all()
     )
     analyses: list[dict[str, Any]] = []
+    statuses: list[str] = []
     if findings:
         evidence = (
             session.execute(
                 select(Evidence)
                 .where(Evidence.finding_id.in_(findings), Evidence.kind == EVIDENCE_KIND)
                 .order_by(Evidence.observed_at.desc())
-                .limit(50)
             )
             .scalars()
             .all()
         )
         for item in evidence:
             value = item.value or {}
+            statuses.append(normalise_status(value.get("status")))
+            if len(analyses) >= MAX_ANALYSES_RETURNED:
+                continue
             analyses.append(
                 {
                     "source": value.get("source") or item.source_ref,
@@ -308,7 +314,7 @@ def reachability_for(
                     "observed_at": item.observed_at.isoformat() if item.observed_at else None,
                 }
             )
-    status = combine(a["status"] for a in analyses)
+    status = combine(statuses)
     return {"status": status, "meaning": MEANING[status], "analyses": analyses}
 
 

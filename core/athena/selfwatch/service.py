@@ -33,7 +33,7 @@ FEATURE_SPIKE = "feature_spike"
 NEW_DESTINATION = "new_destination"
 GRANT_REQUEST = "grant_request"
 UNREGISTERED_TOOL = "unregistered_tool"
-RECONCILE = 2 * BUCKET
+SEVERITY_RANK = {MEDIUM: 1, HIGH: 2}
 
 
 @dataclass(frozen=True)
@@ -187,14 +187,18 @@ def store_samples(session: Session, bucket: datetime, observation: Observation) 
         )
 
 
-def mark_bucket(session: Session, bucket: datetime, *, evaluated: bool) -> None:
+def mark_bucket(
+    session: Session, bucket: datetime, *, evaluated: bool, digest: str | None = None
+) -> None:
     session.execute(
         text(
-            "INSERT INTO selfwatch_bucket (bucket_start, evaluated) VALUES (:bucket, :evaluated) "
+            "INSERT INTO selfwatch_bucket (bucket_start, evaluated, digest) "
+            "VALUES (:bucket, :evaluated, :digest) "
             "ON CONFLICT (bucket_start) DO UPDATE SET "
-            "evaluated = selfwatch_bucket.evaluated OR EXCLUDED.evaluated, computed_at = now()"
+            "evaluated = selfwatch_bucket.evaluated OR EXCLUDED.evaluated, "
+            "digest = COALESCE(EXCLUDED.digest, selfwatch_bucket.digest), computed_at = now()"
         ),
-        {"bucket": bucket, "evaluated": evaluated},
+        {"bucket": bucket, "evaluated": evaluated, "digest": digest},
     )
 
 
@@ -263,6 +267,15 @@ def _drifts(
 
 
 def _raise(session: Session, drift: Drift) -> bool:
+    params = {
+        "agent": drift.agent,
+        "kind": drift.kind,
+        "feature": drift.feature,
+        "bucket": drift.bucket,
+        "severity": drift.severity,
+        "observed": drift.observed,
+        "detail": _json(drift.detail),
+    }
     drift.id = session.execute(
         text(
             """
@@ -273,18 +286,27 @@ def _raise(session: Session, drift: Drift) -> bool:
             RETURNING id
             """
         ),
-        {
-            "agent": drift.agent,
-            "kind": drift.kind,
-            "feature": drift.feature,
-            "bucket": drift.bucket,
-            "severity": drift.severity,
-            "observed": drift.observed,
-            "detail": _json(drift.detail),
-        },
+        params,
     ).scalar_one_or_none()
     if drift.id is None:
-        return False
+        existing = session.execute(
+            text(
+                "SELECT id, severity FROM selfwatch_drift WHERE agent = :agent AND kind = :kind "
+                "AND feature = :feature AND bucket_start = :bucket FOR UPDATE"
+            ),
+            params,
+        ).one()
+        if SEVERITY_RANK.get(drift.severity, 0) <= SEVERITY_RANK.get(existing.severity, 0):
+            return False
+        drift.id = existing.id
+        session.execute(
+            text(
+                "UPDATE selfwatch_drift SET severity = :severity, observed = :observed, "
+                "detail = CAST(:detail AS jsonb) WHERE id = :id"
+            ),
+            {**params, "id": drift.id},
+        )
+        drift.detail = {**drift.detail, "escalated_from": existing.severity}
     record(
         session,
         actor=ACTOR,
@@ -340,44 +362,54 @@ def evaluate_bucket(
     if config.pause:
         pause_for(session, raised)
     store_samples(session, bucket, observation)
-    mark_bucket(session, bucket, evaluated=True)
+    mark_bucket(session, bucket, evaluated=True, digest=observation.digest())
     return raised
 
 
 def seed_bucket(session: Session, bucket: datetime, observation: Observation) -> None:
     store_samples(session, bucket, observation)
     record_destinations(session, bucket, observation)
-    mark_bucket(session, bucket, evaluated=False)
+    mark_bucket(session, bucket, evaluated=False, digest=observation.digest())
 
 
 def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, Any]:
     end = bucket_of(now)
     start = end - config.window
     seeded = session.execute(text("SELECT EXISTS (SELECT 1 FROM selfwatch_bucket)")).scalar()
-    computed = set(
-        session.execute(
+    stored = {
+        row.bucket_start: (row.evaluated, row.digest)
+        for row in session.execute(
             text(
-                "SELECT bucket_start FROM selfwatch_bucket "
+                "SELECT bucket_start, evaluated, digest FROM selfwatch_bucket "
                 "WHERE bucket_start >= :start AND bucket_start < :end"
             ),
             {"start": start, "end": end},
-        ).scalars()
-    )
+        )
+    }
     hours = int(config.window / BUCKET)
-    pending = [b for b in (start + i * BUCKET for i in range(hours)) if b not in computed]
-    recheck = sorted(b for b in computed if b >= end - RECONCILE)
+    pending = [b for b in (start + i * BUCKET for i in range(hours)) if b not in stored]
+    observed = collect(session, start, end)
+    changed = sorted(
+        bucket
+        for bucket, (_, digest) in stored.items()
+        if digest is not None and digest != (observed.get(bucket) or Observation()).digest()
+    )
     raised: list[Drift] = []
     evaluated = 0
-    if pending or recheck:
-        observed = collect(session, min([*pending, *recheck]), end)
-        evaluate_from = end - config.lookback
-        for bucket in [*pending, *recheck]:
-            observation = observed.get(bucket) or Observation()
-            if seeded and bucket >= evaluate_from:
-                raised.extend(evaluate_bucket(session, bucket, observation, config))
-                evaluated += bucket in pending
-            else:
-                seed_bucket(session, bucket, observation)
+    evaluate_from = end - config.lookback
+    for bucket in pending:
+        observation = observed.get(bucket) or Observation()
+        if seeded and bucket >= evaluate_from:
+            raised.extend(evaluate_bucket(session, bucket, observation, config))
+            evaluated += 1
+        else:
+            seed_bucket(session, bucket, observation)
+    for bucket in changed:
+        observation = observed.get(bucket) or Observation()
+        if stored[bucket][0]:
+            raised.extend(evaluate_bucket(session, bucket, observation, config))
+        else:
+            seed_bucket(session, bucket, observation)
     store_baselines(
         session, learn_baselines(session, until=end, config=config), until=end, config=config
     )
@@ -393,7 +425,7 @@ def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, An
         "buckets": len(pending),
         "evaluated": evaluated,
         "seeded_only": len(pending) - evaluated,
-        "reconciled": len(recheck),
+        "reconciled": len(changed),
         "drift": len(raised),
         "high": sum(1 for d in raised if d.severity == HIGH),
     }

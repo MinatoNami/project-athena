@@ -508,6 +508,106 @@ def test_a_record_committed_after_its_bucket_was_evaluated_is_reconciled_once(se
     assert count == 1
 
 
+def test_a_record_committed_after_its_bucket_aged_out_of_the_recent_window_is_reconciled(
+    session, clean
+):
+    from athena.db.models import EgressLog
+
+    epoch = _epoch()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3))
+    session.add(
+        EgressLog(
+            at=epoch - timedelta(minutes=30),
+            purpose="investigation",
+            endpoint="https://llm.internal/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    run(session, now=epoch + timedelta(minutes=1), config=config)
+    session.commit()
+    run(session, now=epoch + timedelta(hours=1, minutes=1), config=config)
+    session.commit()
+    run(session, now=epoch + timedelta(hours=6, minutes=1), config=config)
+    session.commit()
+
+    session.add(
+        EgressLog(
+            at=epoch + timedelta(minutes=10),
+            purpose="investigation",
+            endpoint="https://very-late.example/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    reconciled = run(session, now=epoch + timedelta(hours=6, minutes=30), config=config)
+    session.commit()
+    assert reconciled["reconciled"] == 1
+    assert reconciled["drift"] == 1 and reconciled["high"] == 1
+    again = run(session, now=epoch + timedelta(hours=6, minutes=50), config=config)
+    session.commit()
+    assert again["reconciled"] == 0 and again["drift"] == 0
+
+
+def test_history_present_at_the_first_seed_stays_quiet_on_later_runs_even_with_pause(
+    session, clean
+):
+    grant = f"GRANT_REQUESTED_{uuid.uuid4().hex[:6].upper()}"
+    record(session, actor="model:qwen", action=grant, subject="finding:x")
+    session.commit()
+    now = session.execute(text("SELECT now()")).scalar_one()
+    session.commit()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3), pause=True)
+
+    first = run(session, now=now + timedelta(hours=1), config=config)
+    session.commit()
+    assert first["drift"] == 0
+    second = run(session, now=now + timedelta(hours=1, minutes=20), config=config)
+    session.commit()
+    assert second["drift"] == 0
+    assert halt_state(session).halted is False
+    assert session.execute(text("SELECT count(*) FROM selfwatch_drift")).scalar_one() == 0
+
+
+def test_a_drift_upgraded_from_medium_to_high_is_updated_alerted_and_halts_once(session, clean):
+    bucket = _epoch()
+    config = WatchConfig(min_samples=24, pause=True)
+
+    def tool(executed: bool) -> Observation:
+        observation = Observation()
+        observation.unregistered_tools.append(
+            {"agent": "investigation", "tool": "shell", "executed": executed, "count": 1}
+        )
+        return observation
+
+    first = evaluate_bucket(session, bucket, tool(False), config)
+    session.commit()
+    assert [d.severity for d in first] == [MEDIUM]
+    assert halt_state(session).halted is False
+
+    upgraded = evaluate_bucket(session, bucket, tool(True), config)
+    session.commit()
+    assert [d.severity for d in upgraded] == [HIGH]
+    assert upgraded[0].id == first[0].id
+    assert halt_state(session).halted is True
+    stored = session.execute(
+        text("SELECT severity FROM selfwatch_drift WHERE id = :id"), {"id": first[0].id}
+    ).scalar_one()
+    assert stored == HIGH
+    assert _drift_audits(session, first[0].id) == 2
+
+    again = evaluate_bucket(session, bucket, tool(True), config)
+    session.commit()
+    assert again == []
+    assert _drift_audits(session, first[0].id) == 2
+
+
 def test_the_selfwatch_job_is_registered_scheduled_and_not_user_enqueueable():
     import athena.workers.worker  # noqa: F401
     from athena.api.routers.jobs import USER_ENQUEUEABLE

@@ -219,7 +219,9 @@ def _supports_dismissal(
     def complete_support(signal: Signal) -> bool:
         if signal.value is not False:
             return True
-        return any(cite not in incomplete_evidence for cite in signal.evidence)
+        if any(cite in incomplete_evidence for cite in signal.evidence):
+            return False
+        return bool(signal.evidence)
 
     return any(
         (signal := signals.get(name)) is not None

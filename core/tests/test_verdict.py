@@ -215,6 +215,24 @@ def test_a_truncated_evidence_result_cannot_support_an_absence_dismissal():
     assert verdict.verdict == "uncertain"
 
 
+def test_an_incomplete_result_mixed_with_an_unrelated_citation_cannot_dismiss():
+    verdict = parse_verdict(
+        _reply(
+            verdict="not_applicable",
+            signals={
+                "vulnerable_feature_enabled": {
+                    "value": False,
+                    "confidence": 0.9,
+                    "evidence": ["evidence:q1", "get_asset"],
+                }
+            },
+        ),
+        tools_called={"evidence:q1", "get_asset"},
+        incomplete_evidence=frozenset({"evidence:q1"}),
+    )
+    assert verdict.verdict == "uncertain"
+
+
 def test_a_complete_evidence_result_still_supports_an_absence_dismissal():
     verdict = parse_verdict(
         _evidence_reply("vulnerable_feature_enabled", False),
