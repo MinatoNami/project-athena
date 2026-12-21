@@ -7,8 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -160,42 +160,93 @@ func objectKeys(raw json.RawMessage) []string {
 	return keys
 }
 
-var (
-	tomlServerTable = regexp.MustCompile(`^\[\s*mcp_servers\s*\.\s*("([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]`)
-	// A table below a server, such as [mcp_servers.docs.env], or the parent table itself.
-	tomlServerChild  = regexp.MustCompile(`^\[\s*mcp_servers\s*\.\s*("[^"]+"|'[^']+'|[A-Za-z0-9_-]+)\s*\.`)
-	tomlServerParent = regexp.MustCompile(`^\[\s*mcp_servers\s*\]`)
-	tomlServerHeader = regexp.MustCompile(`^\[\s*mcp_servers(\s|\.|\]|$)`)
-)
+const tomlParentKey = "mcp_servers"
 
-// tomlServerNames lists the [mcp_servers.<name>] tables. A header that opens an mcp_servers table
-// but that none of the patterns understand is an error: its server would otherwise be missing from
-// a report that claims to be complete.
+// tomlServerNames lists the [mcp_servers.<name>] tables, reading each table header structurally so
+// a quoted parent key such as ["mcp_servers".docs] names the same table. A header that mentions
+// mcp_servers but cannot be read is an error: its server would otherwise be missing from a report
+// that claims to be complete.
 func tomlServerNames(data []byte) ([]string, error) {
 	var names []string
 	s := bufio.NewScanner(bytes.NewReader(data))
 	s.Buffer(make([]byte, 0, 64<<10), MaxAgentConfigBytes)
 	for s.Scan() {
 		line := strings.TrimSpace(s.Text())
-		m := tomlServerTable.FindStringSubmatch(line)
-		if m == nil {
-			if tomlServerHeader.MatchString(line) && !tomlServerChild.MatchString(line) &&
-				!tomlServerParent.MatchString(line) {
+		if !strings.HasPrefix(line, "[") {
+			continue
+		}
+		keys, ok := tomlHeaderKeys(line)
+		if !ok {
+			if strings.Contains(line, tomlParentKey) {
 				return nil, errors.New("unreadable mcp_servers table header")
 			}
 			continue
 		}
-		for _, candidate := range m[2:] {
-			if candidate != "" {
-				names = append(names, candidate)
-				break
-			}
+		if len(keys) >= 2 && keys[0] == tomlParentKey {
+			names = append(names, keys[1])
 		}
 	}
 	if err := s.Err(); err != nil {
 		return nil, err
 	}
 	return names, nil
+}
+
+// tomlHeaderKeys decodes the dotted key of a [table] or [[array of tables]] header line.
+func tomlHeaderKeys(line string) ([]string, bool) {
+	rest, closing := line[1:], "]"
+	if strings.HasPrefix(rest, "[") {
+		rest, closing = rest[1:], "]]"
+	}
+	var keys []string
+	for {
+		rest = strings.TrimLeft(rest, " \t")
+		key, tail, ok := tomlKey(rest)
+		if !ok {
+			return nil, false
+		}
+		keys = append(keys, key)
+		rest = strings.TrimLeft(tail, " \t")
+		switch {
+		case strings.HasPrefix(rest, "."):
+			rest = rest[1:]
+		case strings.HasPrefix(rest, closing):
+			rest = strings.TrimSpace(rest[len(closing):])
+			return keys, rest == "" || strings.HasPrefix(rest, "#")
+		default:
+			return nil, false
+		}
+	}
+}
+
+func tomlKey(s string) (key, tail string, ok bool) {
+	if s == "" {
+		return "", "", false
+	}
+	switch s[0] {
+	case '\'':
+		end := strings.IndexByte(s[1:], '\'')
+		if end < 0 {
+			return "", "", false
+		}
+		return s[1 : 1+end], s[end+2:], true
+	case '"':
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\\' {
+				i++
+			} else if s[i] == '"' {
+				decoded, err := strconv.Unquote(s[:i+1])
+				return decoded, s[i+1:], err == nil
+			}
+		}
+		return "", "", false
+	}
+	end := 0
+	for end < len(s) && (s[end] == '_' || s[end] == '-' || s[end] >= '0' && s[end] <= '9' ||
+		s[end] >= 'a' && s[end] <= 'z' || s[end] >= 'A' && s[end] <= 'Z') {
+		end++
+	}
+	return s[:end], s[end:], end > 0
 }
 
 func capNames(names []string) ([]string, bool) {

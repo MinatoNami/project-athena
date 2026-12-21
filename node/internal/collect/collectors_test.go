@@ -230,6 +230,21 @@ func TestATomlServerHeaderThatCannotBeReadIsAParseError(t *testing.T) {
 	}
 }
 
+func TestTomlServerNamesDecodeQuotedParentAndKeys(t *testing.T) {
+	names, err := tomlServerNames([]byte(
+		"[\"mcp_servers\".docs]\n[ 'mcp_servers' . \"quoted name\" ]\n[mcp_servers.\"a.b\".env]\n" +
+			"[[mcp_servers.arr]]\n[mcp_servers.tail] # note\n[\"mcp_servers\"]\n[other.docs]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(names, ","); got != "docs,quoted name,a.b,arr,tail" {
+		t.Fatalf("unexpected names: %s", got)
+	}
+	if _, err := tomlServerNames([]byte("[\"mcp_servers\".docs\n")); err == nil {
+		t.Fatal("an unclosed quoted-parent header must be an error")
+	}
+}
+
 func TestServerNamesAreCappedAndSanitised(t *testing.T) {
 	names := []string{strings.Repeat("é", 100), "\xff\xfebad", ""}
 	for i := 0; i < MaxServerNames+10; i++ {
