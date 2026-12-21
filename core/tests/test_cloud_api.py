@@ -337,3 +337,60 @@ def test_a_disabled_account_is_skipped(app, session, cleanup, monkeypatch):
     session.commit()
     monkeypatch.setattr(prowler, "scan", lambda **_: pytest.fail("scanned"))
     assert cloud_worker.scan_cloud({"cloud_account_id": account_id})["status"] == "skipped"
+
+
+def _as_account(records, account_uid):
+    moved = json.loads(json.dumps(records))
+    for record in moved:
+        record["cloud"]["account"]["uid"] = account_uid
+    return moved
+
+
+def test_a_profile_for_another_account_fails_the_scan_and_resolves_nothing(
+    app, session, cleanup, monkeypatch
+):
+    account_id = _committed_account(app, session)
+    scan = json.loads((FIXTURES / "aws_scan.ocsf.json").read_text())
+    _fake_scan(monkeypatch, records=scan, complete=True)
+    cloud_worker.scan_cloud({"cloud_account_id": account_id})
+    session.expire_all()
+    before = {
+        f.id: f.state
+        for f in session.execute(
+            select(Finding).where(Finding.detail["cloud_account_id"].astext == account_id)
+        ).scalars()
+    }
+    assert before
+    foreign = _as_account(scan, "210987654321")
+    _fake_scan(monkeypatch, records=foreign, complete=True)
+
+    result = cloud_worker.scan_cloud({"cloud_account_id": account_id})
+
+    assert result["status"] == "failed"
+    assert "210987654321" in result["reason"] and "123456789012" in result["reason"]
+    session.expire_all()
+    account = session.get(CloudAccount, uuid.UUID(account_id))
+    assert account.last_scan_status == "failed"
+    assert "210987654321" in session.get(ScanRun, account.last_scan_run_id).error
+    after = {
+        f.id: f.state
+        for f in session.execute(
+            select(Finding).where(Finding.detail["cloud_account_id"].astext == account_id)
+        ).scalars()
+    }
+    assert after == before
+    assert _audited(session, f"cloud_account:{account_id}")[-1] == "CLOUD_SCAN_FAILED"
+
+
+def test_output_that_names_no_account_cannot_mark_the_account_clean(
+    app, session, cleanup, monkeypatch
+):
+    account_id = _committed_account(app, session)
+    _fake_scan(monkeypatch, records=[], complete=True)
+
+    result = cloud_worker.scan_cloud({"cloud_account_id": account_id})
+
+    assert result["status"] == "failed"
+    assert "could not be confirmed" in result["reason"]
+    session.expire_all()
+    assert session.get(CloudAccount, uuid.UUID(account_id)).last_scan_status == "failed"

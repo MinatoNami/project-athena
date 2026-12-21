@@ -6,7 +6,7 @@ from typing import Any
 import structlog
 
 from athena.audit import record
-from athena.cloud.ingest import ingest
+from athena.cloud.ingest import identity_problem, ingest
 from athena.db.base import session_scope
 from athena.db.models import CloudAccount
 from athena.inventory.service import finish_scan, start_scan
@@ -50,6 +50,12 @@ def scan_cloud(payload: dict[str, Any]) -> dict[str, Any]:
         status = "timeout" if run.result.timed_out else "failed"
         _finish(account_id, status=status, error=run.problem, version=None, stats={})
         return {"status": status, "reason": run.problem}
+
+    with session_scope() as session:
+        mismatch = identity_problem(session.get(CloudAccount, account_id), run.records)
+    if mismatch:
+        _finish(account_id, status="failed", error=mismatch, version=run.version, stats={})
+        return {"status": "failed", "reason": mismatch}
 
     status = "succeeded" if run.complete else "partial"
     with session_scope() as session:
