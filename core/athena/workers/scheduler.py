@@ -41,6 +41,7 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("reporting-deadlines", 5 * 60, "reporting.remind", {}),
     ("connector-observations", 60, "connector.observations", {}),
     ("runtime-deployments", 60, "runtime.deployments", {}),
+    ("baseline-scores", 2 * 60, "rescore.baseline", {}),
 ]
 
 
