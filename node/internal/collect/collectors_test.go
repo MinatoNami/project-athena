@@ -204,6 +204,32 @@ func TestAgentConfigsReportServerNamesButNeverValues(t *testing.T) {
 	}
 }
 
+func TestATomlServerHeaderThatCannotBeReadIsAParseError(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "ok.toml"), []byte(
+		"[mcp_servers]\n[mcp_servers.docs]\ncommand = \"d\"\n[mcp_servers.docs.env]\nK = \"v\"\n[mcp_servers_other]\n"))
+	for name, body := range map[string]string{
+		"unclosed.toml":  "[mcp_servers.docs\ncommand = \"d\"\n",
+		"badname.toml":   "[mcp_servers.do cs]\ncommand = \"d\"\n",
+		"emptyname.toml": "[mcp_servers.]\n",
+	} {
+		writeFile(t, filepath.Join(dir, name), []byte(body))
+	}
+	report := scanAgentConfigDirs([]string{dir})
+	byName := map[string]AgentConfig{}
+	for _, c := range report.Configs {
+		byName[filepath.Base(c.Path)] = c
+	}
+	if c := byName["ok.toml"]; c.ParseError != "" || strings.Join(c.ServerNames, ",") != "docs" {
+		t.Fatalf("a readable config must not be flagged: %+v", c)
+	}
+	for _, name := range []string{"unclosed.toml", "badname.toml", "emptyname.toml"} {
+		if byName[name].ParseError == "" {
+			t.Fatalf("%s must be flagged as unreadable: %+v", name, byName[name])
+		}
+	}
+}
+
 func TestServerNamesAreCappedAndSanitised(t *testing.T) {
 	names := []string{strings.Repeat("é", 100), "\xff\xfebad", ""}
 	for i := 0; i < MaxServerNames+10; i++ {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -124,10 +125,10 @@ func readAgentConfig(path, format string) AgentConfig {
 	case "json":
 		names, err = jsonServerNames(data)
 	case "toml":
-		names = tomlServerNames(data)
+		names, err = tomlServerNames(data)
 	}
 	if err != nil {
-		out.ParseError = "not valid JSON"
+		out.ParseError = "not valid " + strings.ToUpper(format)
 	}
 	out.ServerNames, out.NamesCapped = capNames(names)
 	return out
@@ -159,15 +160,29 @@ func objectKeys(raw json.RawMessage) []string {
 	return keys
 }
 
-var tomlServerTable = regexp.MustCompile(`^\[\s*mcp_servers\s*\.\s*("([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]`)
+var (
+	tomlServerTable = regexp.MustCompile(`^\[\s*mcp_servers\s*\.\s*("([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]`)
+	// A table below a server, such as [mcp_servers.docs.env], or the parent table itself.
+	tomlServerChild  = regexp.MustCompile(`^\[\s*mcp_servers\s*\.\s*("[^"]+"|'[^']+'|[A-Za-z0-9_-]+)\s*\.`)
+	tomlServerParent = regexp.MustCompile(`^\[\s*mcp_servers\s*\]`)
+	tomlServerHeader = regexp.MustCompile(`^\[\s*mcp_servers(\s|\.|\]|$)`)
+)
 
-func tomlServerNames(data []byte) []string {
+// tomlServerNames lists the [mcp_servers.<name>] tables. A header that opens an mcp_servers table
+// but that none of the patterns understand is an error: its server would otherwise be missing from
+// a report that claims to be complete.
+func tomlServerNames(data []byte) ([]string, error) {
 	var names []string
 	s := bufio.NewScanner(bytes.NewReader(data))
 	s.Buffer(make([]byte, 0, 64<<10), MaxAgentConfigBytes)
 	for s.Scan() {
-		m := tomlServerTable.FindStringSubmatch(strings.TrimSpace(s.Text()))
+		line := strings.TrimSpace(s.Text())
+		m := tomlServerTable.FindStringSubmatch(line)
 		if m == nil {
+			if tomlServerHeader.MatchString(line) && !tomlServerChild.MatchString(line) &&
+				!tomlServerParent.MatchString(line) {
+				return nil, errors.New("unreadable mcp_servers table header")
+			}
 			continue
 		}
 		for _, candidate := range m[2:] {
@@ -177,7 +192,10 @@ func tomlServerNames(data []byte) []string {
 			}
 		}
 	}
-	return names
+	if err := s.Err(); err != nil {
+		return nil, err
+	}
+	return names, nil
 }
 
 func capNames(names []string) ([]string, bool) {
