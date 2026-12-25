@@ -138,11 +138,15 @@ def test_the_scan_is_offline_read_only_and_asks_for_ndjson(sandbox):
         "--recursive",
         "--print-meta",
         "--print-namespace",
-        f"--compiled-rules={yarax.ROOT}/{rules.path_in_volume}",
+        "--compiled-rules",
     ):
         assert flag in spec.command
+    assert not any(a.startswith("--compiled-rules=") for a in spec.command)
     assert any(a.startswith("--skip-larger=") for a in spec.command)
-    assert spec.command[-1] == f"{yarax.ROOT}/{CHECKOUT}"
+    assert spec.command[-2:] == [
+        f"{yarax.ROOT}/{rules.path_in_volume}",
+        f"{yarax.ROOT}/{CHECKOUT}",
+    ]
 
 
 def test_a_scan_that_cannot_load_the_rules_discards_the_cache(sandbox, work):

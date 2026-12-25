@@ -8,7 +8,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from athena.approvals.plans import canonical_json, dry_run
+from athena.approvals.plans import IRREVERSIBLE_ACTIONS, canonical_json, dry_run
+from athena.executor_credentials import pin_revisions
 
 _INSERT = (
     "INSERT INTO change_record (action, target, parameters, finding_id, advisory_revision, "
@@ -38,6 +39,8 @@ def create_change_record(
     finding_id: uuid.UUID | None,
     advisory_revision: int | None,
 ) -> dict[str, Any]:
+    if action in IRREVERSIBLE_ACTIONS:
+        parameters = pin_revisions(session, parameters)
     plan, digest = dry_run(action, target, parameters)
     created = session.execute(
         text(_INSERT),

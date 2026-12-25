@@ -46,6 +46,7 @@ HOSTNAME = re.compile(
 )
 ACCESS_KEY_ID = re.compile(r"^AKIA[A-Z0-9]{16}$")
 IAM_USER = re.compile(r"^[A-Za-z0-9+=,.@_-]{1,64}$")
+REVISION = re.compile(r"^[0-9a-f]{64}$")
 CONFIRMER = re.compile(r"^[^\x00-\x1f\x7f]{1,200}$")
 
 
@@ -123,6 +124,18 @@ def _exact_list(parameters: Mapping[str, Any], key: str, expected: list[str]) ->
         raise ConnectorPlanError(f"{key} must be exactly {expected}")
 
 
+def _revisions(parameters: Mapping[str, Any]) -> dict[str, str]:
+    """A name can be submitted again after approval, so the grant pins each sealed value."""
+    revisions = parameters.get("credential_revisions")
+    if (
+        not isinstance(revisions, Mapping)
+        or set(revisions) != set(parameters["credentials"])
+        or not all(isinstance(r, str) and REVISION.fullmatch(r) for r in revisions.values())
+    ):
+        raise ConnectorPlanError("credential_revisions must pin every credential to its revision")
+    return dict(revisions)
+
+
 def _call(method: str, host: str, path: str) -> str:
     return f"{method} https://{host}{path}"
 
@@ -151,7 +164,7 @@ def revoke_plan(action: str, target: str, parameters: Mapping[str, Any]) -> dict
     if action not in (REVOKE, ROTATE):
         raise ConnectorPlanError(f"{action} is not a revocation")
     finding_target(target)
-    extra = {"owner_confirmed_by"}
+    extra = {"owner_confirmed_by", "credential_revisions"}
     if action == ROTATE:
         extra.add("replacement_confirmed")
     if parameters.get("provider") == AWS:
@@ -189,6 +202,7 @@ def revoke_plan(action: str, target: str, parameters: Mapping[str, Any]) -> dict
         _exact_list(parameters, "credentials", [credential])
         egress = [f"{host}:443"]
     _exact_list(parameters, "egress", egress)
+    revisions = _revisions(parameters)
     probe_method, probe_path = PROBES[(provider, kind)]
     method, path = REVOCATIONS[(provider, kind)]
     return {
@@ -198,6 +212,7 @@ def revoke_plan(action: str, target: str, parameters: Mapping[str, Any]) -> dict
         "token_kind": kind,
         "host": host,
         "credential": credential,
+        "credential_revisions": revisions,
         "egress": egress,
         "aws": aws,
         "preconditions": preconditions,

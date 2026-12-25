@@ -89,13 +89,42 @@ def claim(session: Session, *, kinds: list[str] | None = None) -> Job | None:
     kind_cap = max(1, settings.worker_concurrency - 1)
 
     base = {"lease": lease, "kind_cap": kind_cap}
-    sql, params = (
-        (CLAIM_OF_KIND, {**base, "kinds": kinds}) if kinds else (CLAIM_ANY, base)
-    )
+    sql, params = (CLAIM_OF_KIND, {**base, "kinds": kinds}) if kinds else (CLAIM_ANY, base)
     row = session.execute(text(sql), params).first()
     if row is None:
         return None
     return session.get(Job, row.id)
+
+
+def renew(session: Session, *, job_id: int, attempt: int) -> bool:
+    row = session.execute(
+        text(
+            """
+            UPDATE job SET lease_until = now() + make_interval(secs => :lease)
+             WHERE id = :id AND attempts = :attempt AND finished_at IS NULL
+            RETURNING id
+            """
+        ),
+        {"id": job_id, "attempt": attempt, "lease": get_settings().job_lease_seconds},
+    ).first()
+    return row is not None
+
+
+def release(session: Session, *, job_id: int, attempt: int, delay_seconds: int) -> bool:
+    row = session.execute(
+        text(
+            """
+            UPDATE job SET
+                attempts    = GREATEST(0, attempts - 1),
+                lease_until = NULL,
+                run_after   = now() + make_interval(secs => :delay)
+             WHERE id = :id AND attempts = :attempt AND finished_at IS NULL
+            RETURNING id
+            """
+        ),
+        {"id": job_id, "attempt": attempt, "delay": delay_seconds},
+    ).first()
+    return row is not None
 
 
 def finish(
@@ -105,13 +134,16 @@ def finish(
     succeeded: bool,
     result: dict[str, Any] | None = None,
     error: str | None = None,
-) -> None:
+    attempt: int | None = None,
+) -> bool:
     current = session.execute(
-        text("SELECT finished_at FROM job WHERE id = :id FOR UPDATE"),
+        text("SELECT finished_at, attempts FROM job WHERE id = :id FOR UPDATE"),
         {"id": job.id},
     ).first()
     if current is None or current[0] is not None:
-        return
+        return False
+    if attempt is not None and current[1] != attempt:
+        return False
     if succeeded or job.attempts >= job.max_attempts:
         job.finished_at = datetime.now(UTC)
         job.succeeded = succeeded
@@ -124,6 +156,7 @@ def finish(
         job.lease_until = None
         job.last_error = error
     session.flush()
+    return True
 
 
 def publish(session: Session, *, topic: str, subject_id: str, version: int = 1) -> None:

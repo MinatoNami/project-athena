@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import event
 
 from athena.codefindings.reachability import (
     NOT_REACHABLE,
@@ -321,3 +322,79 @@ def test_not_reachable_analysis_is_not_established_as_a_fact(worker_session):
     after = _load(str(finding.id))
     assert "reachable_in_code" not in after["established"]
     assert before["fingerprint"] != after["fingerprint"]
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_reachable_path_beyond_the_detail_limit_still_sets_the_status(session):
+    from datetime import timedelta
+
+    asset, component, vulnerability, finding = _estate(session)
+    statuses = [REACHABLE] + [NOT_REACHABLE] * 60
+    record_reachability(
+        session,
+        asset=asset,
+        observations=[
+            ReachabilityObservation(
+                ecosystem="golang",
+                package=component.name,
+                version=component.version,
+                ids=(vulnerability.id,),
+                status=status,
+                source="osv-scanner",
+                analysed=(vulnerability.id,),
+                source_path=f"/src/{i}/go.mod",
+            )
+            for i, status in enumerate(statuses)
+        ],
+    )
+    rows = session.query(Evidence).filter_by(finding_id=finding.id, kind="reachability").all()
+    for row in rows:
+        if row.value["status"] == REACHABLE:
+            row.observed_at = datetime(2020, 1, 1, tzinfo=UTC)
+        else:
+            row.observed_at = datetime(2021, 1, 1, tzinfo=UTC) + timedelta(seconds=len(rows))
+    session.flush()
+
+    fetched = []
+
+    def count_rows(conn, cursor, statement, parameters, context, executemany):
+        if "FROM evidence" in statement:
+            fetched.append(cursor.rowcount)
+
+    event.listen(session.get_bind(), "after_cursor_execute", count_rows)
+    try:
+        answer = reachability_for(
+            session, asset_id=asset.id, component_id=component.id,
+            vulnerability_id=vulnerability.id,
+        )
+    finally:
+        event.remove(session.get_bind(), "after_cursor_execute", count_rows)
+    assert fetched == [50]
+    assert len(answer["analyses"]) == 50
+    assert REACHABLE not in [a["status"] for a in answer["analyses"]]
+    assert answer["status"] == REACHABLE
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("order", [(REACHABLE, NOT_REACHABLE), (NOT_REACHABLE, REACHABLE)])
+def test_two_manifests_with_conflicting_analyses_stay_reachable_in_either_order(session, order):
+    asset, component, vulnerability, finding = _estate(session)
+    observations = [
+        ReachabilityObservation(
+            ecosystem="golang",
+            package=component.name,
+            version=component.version,
+            ids=(vulnerability.id,),
+            status=status,
+            source="osv-scanner",
+            analysed=(vulnerability.id,),
+            source_path=f"/src/{i}/go.mod",
+        )
+        for i, status in enumerate(order)
+    ]
+    record_reachability(session, asset=asset, observations=observations)
+    answer = reachability_for(
+        session, asset_id=asset.id, component_id=component.id, vulnerability_id=vulnerability.id
+    )
+    assert answer["status"] == REACHABLE
+    assert len(answer["analyses"]) == 2

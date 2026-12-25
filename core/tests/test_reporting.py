@@ -478,6 +478,65 @@ def test_a_corrective_measure_starts_the_cra_final_report_clock(session):
         )
 
 
+def _submit(session, event, report, config, *, submitted_at, now):
+    mark_ready(session, report, actor="user:op", now=now)
+    mark_submitted(
+        session,
+        event,
+        report,
+        config=config,
+        actor="user:approver",
+        reference="REF-1",
+        submitted_at=submitted_at,
+        now=now,
+    )
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_final_report_waits_for_the_notification_it_runs_from(session):
+    config = _config()
+    event = _open(session, config)
+    reports = _reports(session, event)
+    final, notification = reports[FINAL_REPORT], reports[NOTIFICATION]
+    provisional = final.due_at
+    notified = T0 + timedelta(hours=10)
+    sent = provisional - timedelta(hours=1)
+
+    with pytest.raises(ReportingError, match="notification's submission first") as caught:
+        _submit(session, event, final, config, submitted_at=sent, now=sent)
+    assert caught.value.kind == "conflict"
+    assert (final.state, final.submitted_at) == ("ready", None)
+
+    _submit(session, event, notification, config, submitted_at=notified, now=sent)
+    _submit(session, event, final, config, submitted_at=sent, now=sent)
+
+    assert final.due_at == add_months(notified, 1) < sent < provisional
+    [audit] = _audit(session, "REGULATORY_REPORT_SUBMITTED", f"regulatory_report:{final.id}")
+    assert audit.detail["due_at"] == final.due_at.isoformat()
+    assert audit.detail["late"] is True
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_cra_final_report_waits_for_the_corrective_measure(session):
+    config = _config()
+    event = _open(session, config, regime=CRA, trigger=EXPLOITED_VULNERABILITY, product_key="fw")
+    final = _reports(session, event)[FINAL_REPORT]
+    fixed = T0 + timedelta(days=3)
+    sent = fixed + timedelta(days=15)
+
+    with pytest.raises(ReportingError, match="corrective measure") as caught:
+        _submit(session, event, final, config, submitted_at=sent, now=sent)
+    assert caught.value.kind == "conflict"
+
+    record_corrective_measure(
+        session, event, config=config, available_at=fixed, actor="user:op", now=sent
+    )
+    _submit(session, event, final, config, submitted_at=sent, now=sent)
+    assert final.due_at == fixed + timedelta(days=14)
+    [audit] = _audit(session, "REGULATORY_REPORT_SUBMITTED", f"regulatory_report:{final.id}")
+    assert audit.detail["late"] is True
+
+
 @pytest.mark.usefixtures("engine")
 def test_editing_a_ready_draft_sends_it_back_to_draft(session):
     config = _config()

@@ -105,13 +105,28 @@ def test_an_opaque_whiteout_hides_only_lower_layers(tmp_path):
     assert sorted(p.name for p in (root / "app").iterdir()) == ["new.py"]
 
 
-@pytest.mark.parametrize("name", ["../escape.pth", "/etc/passwd", "a/../../b", "a\\..\\b"])
+@pytest.mark.parametrize("name", ["../escape.pth", "/etc/passwd", "a/../../b"])
 def test_a_path_outside_the_root_is_refused_and_the_extraction_is_partial(tmp_path, name):
     result, root = _run(tmp_path, [_layer([(name, b"import os\n"), ("ok.txt", b"ok")])])
     assert not result.complete
     assert result.reason == "path escapes the image root"
     assert (root / "ok.txt").exists()
     assert not (tmp_path / "escape.pth").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "usr/lib/systemd/system/system-systemd\\x2dcryptsetup.slice",
+        "a\\..\\b",
+    ],
+)
+def test_a_backslash_is_an_ordinary_character_and_stays_inside_the_root(tmp_path, name):
+    result, root = _run(tmp_path, [_layer([(name, b"unit"), ("ok.txt", b"ok")])])
+    assert result.complete, result.refused
+    written = root.joinpath(*name.split("/"))
+    assert written.read_bytes() == b"unit"
+    assert written.resolve().is_relative_to(root.resolve())
 
 
 def test_device_and_special_files_are_never_created(tmp_path):

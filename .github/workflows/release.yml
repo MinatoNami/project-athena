@@ -45,6 +45,8 @@ jobs:
   self-scan:
     needs: identity
     uses: ./.github/workflows/self-scan.yml
+    with:
+      export-images: true
 
   images:
     needs: [identity, self-scan]
@@ -64,20 +66,31 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: { persist-credentials: false }
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: ${{ matrix.component }}
-          push: true
-          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
-          provenance: false
-          sbom: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: { name: "scanned-image-${{ matrix.component }}", path: scanned }
+      - name: Push the image archive that Trivy scanned, without rebuilding
+        id: build
+        run: |
+          (cd scanned && sha256sum --check --strict "$COMPONENT.sha256")
+          docker load --input "scanned/$COMPONENT.tar"
+          scanned_id="$(cat "scanned/$COMPONENT.id")"
+          loaded_id="$(docker image inspect --format '{{.Id}}' "athena-$COMPONENT:self-scan")"
+          if [[ "$loaded_id" != "$scanned_id" ]]; then
+            echo "::error::$COMPONENT image $loaded_id is not the scanned image $scanned_id"; exit 1
+          fi
+          docker tag "athena-$COMPONENT:self-scan" "$IMAGE:$GITHUB_REF_NAME"
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+          digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$GITHUB_REF_NAME" | grep -F "$IMAGE@" | head -n1)"
+          digest="${digest#"$IMAGE@"}"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no registry digest for $IMAGE:$GITHUB_REF_NAME after push"; exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-name: ${{ env.IMAGE }}
@@ -104,21 +117,23 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        binary: [athena-node, athena-helper]
         goarch: [amd64, arm64]
     env:
-      ARTIFACT: athena-node-linux-${{ matrix.goarch }}
+      BINARY: ${{ matrix.binary }}
+      ARTIFACT: ${{ matrix.binary }}-linux-${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: { persist-credentials: false }
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with: { go-version: "1.27.3", cache: false }
-      - name: Build the node agent
+      - name: Build the node binary
         working-directory: node
         env:
           CGO_ENABLED: "0"
           GOOS: linux
           GOARCH: ${{ matrix.goarch }}
-        run: go build -trimpath -ldflags "-s -w -buildid=" -o "../dist/$ARTIFACT" ./cmd/athena-node
+        run: go build -trimpath -ldflags "-s -w -buildid=" -o "../dist/$ARTIFACT" "./cmd/$BINARY"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: dist/${{ env.ARTIFACT }}
@@ -127,7 +142,7 @@ jobs:
       - name: Sign the binary with Sigstore (keyless)
         run: cosign sign-blob --yes --bundle "dist/$ARTIFACT.sigstore.json" "dist/$ARTIFACT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with: { name: "release-node-${{ matrix.goarch }}", path: "dist/", if-no-files-found: error }
+        with: { name: "release-${{ matrix.binary }}-${{ matrix.goarch }}", path: "dist/", if-no-files-found: error }
 
   publish:
     needs: [images, node]
@@ -154,7 +169,7 @@ jobs:
         working-directory: dist
         run: |
           cosign sign-blob --yes --bundle athena-images.txt.sigstore.json athena-images.txt
-          sha256sum athena-node-linux-* athena-images.txt | grep -v sigstore > SHA256SUMS
+          sha256sum athena-node-linux-* athena-helper-linux-* athena-images.txt | grep -v sigstore > SHA256SUMS
       - name: Publish the GitHub release
         working-directory: dist
         env:

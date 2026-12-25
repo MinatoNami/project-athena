@@ -151,7 +151,7 @@ def scan(path_in_volume: str, *, rules: CompiledRules) -> SandboxResult:
             command=[
                 BINARY,
                 "scan",
-                f"--compiled-rules={ROOT}/{rules.path_in_volume}",
+                "--compiled-rules",
                 "--output-format=ndjson",
                 "--recursive",
                 "--print-meta",
@@ -160,6 +160,7 @@ def scan(path_in_volume: str, *, rules: CompiledRules) -> SandboxResult:
                 f"--skip-larger={settings.yarax_max_file_bytes}",
                 f"--timeout={SCAN_TIMEOUT - 60}",
                 "--threads=1",
+                f"{ROOT}/{rules.path_in_volume}",
                 f"{ROOT}/{path_in_volume}",
             ],
             mounts=[Mount(volume=settings.work_volume, target=ROOT, read_only=True)],

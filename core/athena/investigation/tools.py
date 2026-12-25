@@ -87,7 +87,7 @@ def get_component(session: Session, *, component_id: str) -> dict[str, Any]:
     scopes = session.execute(
         select(AssetComponent.scope, AssetComponent.is_running, AssetComponent.install_path)
         .where(AssetComponent.component_id == component.id)
-        .limit(MAX_ROWS)
+        .limit(MAX_ROWS + 1)
     ).all()
     return {
         "name": component.name,
@@ -95,8 +95,9 @@ def get_component(session: Session, *, component_id: str) -> dict[str, Any]:
         "ecosystem": component.ecosystem,
         "purl": component.purl,
         "installations": [
-            {"scope": s, "is_running": r, "path": p} for s, r, p in scopes
+            {"scope": s, "is_running": r, "path": p} for s, r, p in scopes[:MAX_ROWS]
         ],
+        **({"truncated": True} if len(scopes) > MAX_ROWS else {}),
     }
 
 

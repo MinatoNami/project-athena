@@ -8,7 +8,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import column, exists, func, select, table
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session
 
 from athena.audit import record, record_isolated
@@ -27,11 +28,14 @@ from athena.queue import enqueue
 
 log = structlog.get_logger(__name__)
 
+investigation_hold = table("investigation_hold", column("finding_id", PG_UUID(as_uuid=True)))
+
 EVIDENCE_KIND = "evidence_query_result"
 MAX_EVIDENCE_REQUESTS = 2
 MAX_EVIDENCE_REQUESTS_PER_FINDING = 6
 MAX_STORED_ROWS = 200
 MAX_CELL_CHARS = 500
+MAX_KEY_CHARS = 64
 MAX_COLUMNS = 32
 MAX_RESULTS_FOR_MODEL = 5
 MAX_RECORDED_CHARS = 200
@@ -126,6 +130,33 @@ def _outstanding_ledger(session: Session, finding_id: uuid.UUID) -> CallLedger:
     return CallLedger(evidence_requests=count)
 
 
+@dataclass(frozen=True)
+class DeferredRequest:
+    row: EvidenceRequestRecord
+    detail: dict[str, Any]
+
+
+def _file(session: Session, request: DeferredRequest) -> None:
+    row = request.row
+    session.add(row)
+    session.flush()
+    if row.status != "queued":
+        return
+    record(
+        session,
+        actor=row.requested_by,
+        action="EVIDENCE_REQUEST_FILED",
+        subject=f"finding:{row.finding_id}",
+        detail=request.detail,
+    )
+    dispatch(session, row)
+
+
+def file_deferred(session: Session, deferred: list[DeferredRequest]) -> None:
+    for request in deferred:
+        _file(session, request)
+
+
 def file_evidence_request(
     session: Session,
     *,
@@ -136,6 +167,7 @@ def file_evidence_request(
     scope: InvestigationScope,
     ledger: CallLedger | None = None,
     step: int | None = None,
+    deferred: list[DeferredRequest] | None = None,
 ) -> EvidenceRequestOutcome:
     finding_uuid = uuid.UUID(str(finding_id))
     ledger = ledger if ledger is not None else _outstanding_ledger(session, finding_uuid)
@@ -164,15 +196,21 @@ def file_evidence_request(
         "policy_sha256": decision.policy_sha256,
     }
 
+    request = DeferredRequest(row, detail)
+
     if not decision.allowed:
-        session.add(row)
-        session.flush()
-        record_isolated(
-            actor="system:policy",
-            action="EVIDENCE_REQUEST_DENIED",
-            subject=subject,
-            detail={**detail, "rule": decision.rule, "reason": decision.reason},
-        )
+        denial = {
+            "actor": "system:policy",
+            "action": "EVIDENCE_REQUEST_DENIED",
+            "subject": subject,
+            "detail": {**detail, "rule": decision.rule, "reason": decision.reason},
+        }
+        if deferred is None:
+            _file(session, request)
+            record(session, **denial)
+        else:
+            deferred.append(request)
+            record_isolated(**denial)
         log.info("evidence.request_denied", rule=decision.rule)
         return EvidenceRequestOutcome(
             request_id=str(row.id),
@@ -193,6 +231,14 @@ def file_evidence_request(
         )
         .scalars()
         .first()
+    ) or next(
+        (
+            d.row
+            for d in deferred or ()
+            if d.row.status == "queued"
+            and (d.row.asset_id, d.row.query_id) == (row.asset_id, row.query_id)
+        ),
+        None,
     )
     if existing is not None:
         return EvidenceRequestOutcome(
@@ -205,16 +251,10 @@ def file_evidence_request(
         )
 
     ledger.record_evidence_request()
-    session.add(row)
-    session.flush()
-    record(
-        session,
-        actor=requested_by,
-        action="EVIDENCE_REQUEST_FILED",
-        subject=subject,
-        detail=detail,
-    )
-    dispatch(session, row)
+    if deferred is None:
+        _file(session, request)
+    else:
+        deferred.append(request)
     return EvidenceRequestOutcome(
         request_id=str(row.id),
         allowed=True,
@@ -259,9 +299,12 @@ def dispatch(session: Session, row: EvidenceRequestRecord) -> bool:
     return True
 
 
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, default=str)
+
+
 def _cell(value: Any) -> str:
-    text = value if isinstance(value, str) else json.dumps(value, default=str)
-    return text[:MAX_CELL_CHARS]
+    return _text(value)[:MAX_CELL_CHARS]
 
 
 def _normalise(data: Any) -> dict[str, Any]:
@@ -279,19 +322,32 @@ def _normalise(data: Any) -> dict[str, Any]:
         return {"status": UNAVAILABLE, "reason": "the node returned rows in an unknown shape"}
     kept: list[dict[str, str]] = []
     malformed = 0
+    shortened = False
     for raw in rows[:MAX_STORED_ROWS]:
         if not isinstance(raw, dict):
             malformed += 1
             continue
-        kept.append({_cell(k)[:64]: _cell(v) for k, v in list(raw.items())[:MAX_COLUMNS]})
-    truncated = bool(data.get("truncated")) or len(rows) > MAX_STORED_ROWS or malformed > 0
+        shortened = (
+            shortened
+            or len(raw) > MAX_COLUMNS
+            or any(
+                len(_text(k)) > MAX_KEY_CHARS or len(_text(v)) > MAX_CELL_CHARS
+                for k, v in raw.items()
+            )
+        )
+        kept.append(
+            {_text(k)[:MAX_KEY_CHARS]: _cell(v) for k, v in list(raw.items())[:MAX_COLUMNS]}
+        )
+    truncated = (
+        bool(data.get("truncated")) or len(rows) > MAX_STORED_ROWS or malformed > 0 or shortened
+    )
     return {
         "status": "incomplete" if truncated else "ok",
         "rows": kept,
         "row_count": len(kept),
         "truncated": truncated,
         **(
-            {"reason": "the result was cut short; absent rows are not evidence of absence"}
+            {"reason": "the result was cut short; what is missing is not evidence of absence"}
             if truncated
             else {}
         ),
@@ -446,7 +502,14 @@ def sweep(session: Session, *, limit: int = 50) -> dict[str, int]:
     queued = (
         session.execute(
             select(EvidenceRequestRecord)
-            .where(EvidenceRequestRecord.status == "queued")
+            .where(
+                EvidenceRequestRecord.status == "queued",
+                ~exists(
+                    select(1)
+                    .select_from(investigation_hold)
+                    .where(investigation_hold.c.finding_id == EvidenceRequestRecord.finding_id)
+                ),
+            )
             .order_by(EvidenceRequestRecord.created_at)
             .limit(limit)
             .with_for_update(skip_locked=True)

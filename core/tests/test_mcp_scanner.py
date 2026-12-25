@@ -127,7 +127,7 @@ def test_scan_runs_the_pinned_image_offline_and_removes_its_inputs(configured, m
     assert spec.image == PINNED and spec.network == NO_NETWORK and spec.egress is None
     assert all(m.read_only for m in spec.mounts)
     assert spec.env["MCP_SCANNER_LLM_API_KEY"] == "" and spec.env["MCP_SCANNER_API_KEY"] == ""
-    assert "--network" in (args := docker_arguments(spec, network=NO_NETWORK))
+    assert "--network" in (args := docker_arguments(spec, name="x", network=NO_NETWORK))
     assert args[args.index("--network") + 1] == "none"
     assert len(seen["tools"]["tools"]) == 2
     assert list(configured.iterdir()) == []

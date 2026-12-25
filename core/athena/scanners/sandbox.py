@@ -5,7 +5,11 @@ import os
 import re
 import shlex
 import subprocess
+import threading
+import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import structlog
@@ -26,6 +30,9 @@ DEFAULT_TIMEOUT = 300
 DEFAULT_MEMORY = "1g"
 DEFAULT_PIDS = 512
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+REMOVE_TIMEOUT = 30
+STOP_TIMEOUT = 30.0
+STOP_POLL = 0.2
 
 
 NO_NETWORK = "none"
@@ -89,9 +96,21 @@ class Mount:
     volume: str
     target: str
     read_only: bool = True
+    subpath: str | None = None
 
-    def as_arg(self) -> str:
-        return f"{self.volume}:{self.target}:{'ro' if self.read_only else 'rw'}"
+    def as_args(self) -> list[str]:
+        if self.subpath is None:
+            return ["-v", f"{self.volume}:{self.target}:{'ro' if self.read_only else 'rw'}"]
+        # The directory must exist: Docker refuses to start rather than mount the whole volume.
+        options = [
+            "type=volume",
+            f"source={self.volume}",
+            f"target={self.target}",
+            f"volume-subpath={self.subpath}",
+        ]
+        if self.read_only:
+            options.append("readonly")
+        return ["--mount", ",".join(options)]
 
 
 @dataclass
@@ -181,10 +200,11 @@ def proxy_environment(run_id: uuid.UUID, proxy: str) -> dict[str, str]:
 
 
 def docker_arguments(
-    spec: SandboxSpec, *, network: str, extra_env: dict[str, str] | None = None
+    spec: SandboxSpec, *, name: str, network: str, extra_env: dict[str, str] | None = None
 ) -> list[str]:
     args = [
         "docker", "run", "--rm",
+        "--name", name,
         "--network", network,
         "--memory", spec.memory,
         "--pids-limit", str(spec.pids),
@@ -196,7 +216,7 @@ def docker_arguments(
         "--user", "10001:10001",
     ]
     for mount in spec.mounts:
-        args += ["-v", mount.as_arg()]
+        args += mount.as_args()
     for key, value in {**spec.env, **(extra_env or {})}.items():
         args += ["-e", f"{key}={value}"]
     for key in spec.secret_env:
@@ -208,6 +228,10 @@ def docker_arguments(
     return args
 
 
+NO_NATIVE_MANIFEST = "no matching manifest"
+EMULATED_PLATFORM = "linux/amd64"
+
+
 def ensure_image(image: str, *, timeout: int = 600) -> None:
     inspect = subprocess.run(  # noqa: S603
         ["docker", "image", "inspect", image],  # noqa: S607
@@ -216,10 +240,10 @@ def ensure_image(image: str, *, timeout: int = 600) -> None:
     if inspect.returncode == 0:
         return
     log.info("sandbox.pull", image=image)
-    pull = subprocess.run(  # noqa: S603
-        ["docker", "pull", "--quiet", image],  # noqa: S607
-        capture_output=True, timeout=timeout, check=False,
-    )
+    pull = _pull(image, None, timeout)
+    if pull.returncode != 0 and NO_NATIVE_MANIFEST in pull.stderr.decode("utf-8", "replace"):
+        log.info("sandbox.pull_emulated", image=image, platform=EMULATED_PLATFORM)
+        pull = _pull(image, EMULATED_PLATFORM, timeout)
     if pull.returncode != 0:
         raise SandboxError(
             f"Could not pull scanner image {image}: "
@@ -227,18 +251,28 @@ def ensure_image(image: str, *, timeout: int = 600) -> None:
         )
 
 
+def _pull(image: str, platform: str | None, timeout: int) -> subprocess.CompletedProcess:
+    command = ["docker", "pull", "--quiet"]
+    if platform is not None:
+        command += ["--platform", platform]
+    return subprocess.run(  # noqa: S603
+        [*command, image],
+        capture_output=True, timeout=timeout, check=False,
+    )
+
+
 def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> SandboxResult:
     check_network_declaration(spec)
+    if spec.credential_profile is not None:
+        raise SandboxError(
+            f"credential profile {spec.credential_profile} is held only by the sandbox runner, "
+            "which builds the cloud scan itself"
+        )
     settings = get_settings()
     if settings.sandbox_runner_url:
         from athena.scanners.runner_client import RunnerClient
 
         return RunnerClient.from_settings(settings).run(spec)
-    if spec.credential_profile is not None:
-        raise SandboxError(
-            f"credential profile {spec.credential_profile} is held only by the sandbox runner; "
-            "set ATHENA_SANDBOX_RUNNER_URL"
-        )
     return run_locally(spec, ledger=ledger)
 
 
@@ -253,9 +287,11 @@ def run_locally(
         raise SandboxError(
             f"credential profile {spec.credential_profile} was not resolved by the sandbox runner"
         )
+    name = f"athena-sandbox-{uuid.uuid4().hex}"
     if spec.egress is None:
         ensure_image(spec.image)
-        return _execute(spec, docker_arguments(spec, network=NO_NETWORK), network=NO_NETWORK)
+        args = docker_arguments(spec, name=name, network=NO_NETWORK)
+        return _execute(spec, args, name=name, network=NO_NETWORK)
 
     settings = settings or get_settings()
     allowlist = permit_egress(spec, settings)
@@ -270,6 +306,7 @@ def run_locally(
         ) from exc
     args = docker_arguments(
         spec,
+        name=name,
         network=settings.sandbox_network,
         extra_env=proxy_environment(run_id, settings.sandbox_egress_proxy),
     )
@@ -277,7 +314,7 @@ def run_locally(
              destinations=[str(d) for d in allowlist.destinations])
     result: SandboxResult | None = None
     try:
-        result = _execute(spec, args, network=settings.sandbox_network)
+        result = _execute(spec, args, name=name, network=settings.sandbox_network)
     finally:
         ledger.close_run(
             run_id,
@@ -296,8 +333,82 @@ def _outcome(result: SandboxResult | None) -> str:
     return "ok" if result.ok else "failed"
 
 
-def _execute(spec: SandboxSpec, args: list[str], *, network: str) -> SandboxResult:
-    log.info("sandbox.run", image=spec.image, command=shlex.join(spec.command),
+class LiveSandboxes:
+    """The containers this process started and still waits for, so a shutdown can remove them."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._names: set[str] = set()
+        self.stopping = False
+
+    @contextmanager
+    def track(self, name: str) -> Iterator[None]:
+        with self._changed:
+            if self.stopping:
+                raise SandboxError("the sandbox runner is stopping; no new sandbox starts")
+            self._names.add(name)
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._names.discard(name)
+                self._changed.notify_all()
+
+    def stop(self, timeout: float = STOP_TIMEOUT) -> bool:
+        """Refuse new sandboxes and remove live ones; return whether every one ended in time."""
+        deadline = time.monotonic() + timeout
+        with self._changed:
+            self.stopping = True
+        while True:
+            with self._changed:
+                names = sorted(self._names)
+            if not names:
+                return True
+            if time.monotonic() >= deadline:
+                log.error("sandbox.stop_incomplete", containers=names)
+                return False
+            # Repeated because the daemon may not have created a just-started container yet.
+            for name in names:
+                _remove_container(name)
+            with self._changed:
+                self._changed.wait_for(lambda: not self._names, STOP_POLL)
+
+
+live = LiveSandboxes()
+
+
+def _remove_container(name: str) -> None:
+    """Stop and remove one sandbox. Failure is logged, never raised over the original outcome."""
+    try:
+        removal = subprocess.run(  # noqa: S603
+            ["docker", "rm", "--force", "--volumes", name],  # noqa: S607
+            capture_output=True, timeout=REMOVE_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.error("sandbox.cleanup_failed", container=name, error=str(exc))
+        return
+    error = removal.stderr.decode("utf-8", "replace").strip()
+    already_gone = any(
+        text in error.lower() for text in ("no such container", "is already in progress")
+    )
+    if removal.returncode != 0 and not already_gone:
+        log.error("sandbox.cleanup_failed", container=name, error=error[-300:])
+
+
+def _execute(
+    spec: SandboxSpec, args: list[str], *, name: str, network: str
+) -> SandboxResult:
+    with live.track(name):
+        result = _run_container(spec, args, name=name, network=network)
+    if live.stopping and not result.ok:
+        raise SandboxError("the sandbox was stopped because the sandbox runner is shutting down")
+    return result
+
+
+def _run_container(
+    spec: SandboxSpec, args: list[str], *, name: str, network: str
+) -> SandboxResult:
+    log.info("sandbox.run", container=name, image=spec.image, command=shlex.join(spec.command),
              network=network, timeout=spec.timeout)
 
     try:
@@ -309,12 +420,19 @@ def _execute(spec: SandboxSpec, args: list[str], *, network: str) -> SandboxResu
             env={**os.environ, **spec.secret_env} if spec.secret_env else None,
         )
     except subprocess.TimeoutExpired:
-        log.warning("sandbox.timeout", image=spec.image, timeout=spec.timeout)
+        log.warning("sandbox.timeout", container=name, image=spec.image, timeout=spec.timeout)
+        _remove_container(name)
         return SandboxResult(exit_code=-1, stdout="", stderr="timed out", timed_out=True)
     except FileNotFoundError as exc:
         raise SandboxError(
             "docker is not available to the worker; the scanner sandbox cannot start"
         ) from exc
+    except BaseException:
+        # Interrupting the wait kills only the Docker CLI; the daemon keeps the container going.
+        _remove_container(name)
+        raise
+    if proc.returncode < 0:
+        _remove_container(name)
 
     truncated = len(proc.stdout) > MAX_OUTPUT_BYTES
     stdout = proc.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace")

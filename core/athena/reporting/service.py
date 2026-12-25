@@ -333,6 +333,23 @@ def mark_ready(session: Session, report: RegulatoryReport, *, actor: str, now: d
     )
 
 
+def _require_final_deadline(event: RegulatoryEvent, reports: dict[str, RegulatoryReport]) -> None:
+    if event.trigger_kind == EXPLOITED_VULNERABILITY:
+        if event.corrective_measure_at is None:
+            raise ReportingError(
+                "Record when the corrective measure became available first: the final "
+                "report's deadline runs from it",
+                kind="conflict",
+            )
+        return
+    notification = reports.get(NOTIFICATION)
+    if notification is None or notification.state != "submitted":
+        raise ReportingError(
+            "Record the notification's submission first: the final report's deadline runs from it",
+            kind="conflict",
+        )
+
+
 def mark_submitted(
     session: Session,
     event: RegulatoryEvent,
@@ -359,6 +376,10 @@ def mark_submitted(
         raise ReportingError("submitted_at is in the future")
     if submitted_at < event.aware_at:
         raise ReportingError("submitted_at is before the operator became aware")
+    if report.stage == FINAL_REPORT:
+        reports = _reports(session, event)
+        _require_final_deadline(event, reports)
+        report.due_at = _schedule(event, reports)[FINAL_REPORT]
     report.state = "submitted"
     report.submitted_by = actor
     report.submitted_at = submitted_at

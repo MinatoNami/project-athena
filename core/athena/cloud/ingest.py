@@ -77,6 +77,34 @@ def _belongs(result: ProwlerResult, account: CloudAccount) -> str | None:
     return None
 
 
+def observed_accounts(records: list[dict[str, Any]]) -> set[str]:
+    accounts: set[str] = set()
+    for record in records:
+        try:
+            result = parse_record(record)
+        except RecordRejected:
+            continue
+        if result.account_uid:
+            accounts.add(result.account_uid.lower())
+    return accounts
+
+
+def identity_problem(account: CloudAccount, records: list[dict[str, Any]]) -> str | None:
+    accounts = observed_accounts(records)
+    if account.account_ref.lower() in accounts:
+        return None
+    if not accounts:
+        return (
+            f"no Prowler result named an account, so the credentials could not be confirmed "
+            f"to belong to {account.account_ref}"
+        )
+    seen = ", ".join(sorted(accounts)[:3])
+    return (
+        f"the credential profile resolved to {seen}, not {account.account_ref}; "
+        f"nothing was ingested"
+    )
+
+
 def _aggregate(results: list[ProwlerResult]) -> list[ProwlerResult]:
     worst: dict[tuple[str, str], ProwlerResult] = {}
     for result in results:

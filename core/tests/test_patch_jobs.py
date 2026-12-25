@@ -303,15 +303,23 @@ def test_the_job_links_an_equivalent_open_pr(engine, estate, repo_for, work, mon
                     f"Update dependency {made['package']} to v4.17.21",
                     f"renovate/{made['package']}-4.x",
                     url="https://github.com/acme/app/pull/8",
+                    base_branch="main",
+                    head_commit="a" * 40,
                 )
             ]
+
+        def read_file(self, repository, commit, path):
+            lock = _lock("4.17.21")
+            lock["packages"][f"node_modules/{made['package']}"] = {"version": "4.17.21"}
+            manifest = {"dependencies": {made["package"]: "^4.17.21"}}
+            return json.dumps(lock if path.endswith("lock.json") else manifest)
 
     monkeypatch.setattr(patch_jobs, "forge_reader", Forge)
     assert patch_jobs.prepare_patch({"finding_id": str(made["finding_id"])})["status"] == "linked"
     [row] = _workspaces(engine, made["finding_id"])
     assert row.linked_pr["number"] == 8
     assert row.dedupe_checked is True
-    assert sandbox.specs == []
+    assert not sandbox.ran("npm")
 
 
 def test_the_job_refuses_an_unpatchable_finding_and_audits_it(engine, estate):

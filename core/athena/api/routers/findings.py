@@ -281,7 +281,7 @@ def get_finding(
             }
             for r in ranges
         ],
-        "not_yet_investigated": finding.risk_band is None,
+        "not_yet_investigated": finding.investigation_id is None,
         "deferred": _deferred(finding, asset, vulnerability),
         "risk_band": finding.risk_band,
         "risk_score": finding.risk_score,

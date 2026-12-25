@@ -16,6 +16,7 @@ EXPIRY_GRACE = timedelta(seconds=60)
 class RunGrant:
     run_id: uuid.UUID
     destinations: tuple[Destination, ...]
+    seconds_left: float
 
     def permits(self, host: str, port: int) -> Destination | None:
         for destination in self.destinations:
@@ -81,18 +82,23 @@ class DatabaseLedger:
         from athena.db.models import SandboxRun
 
         with session_scope() as session:
-            destinations = session.scalar(
-                select(SandboxRun.destinations).where(
+            row = session.execute(
+                select(
+                    SandboxRun.destinations,
+                    func.extract("epoch", SandboxRun.expires_at - func.now()),
+                ).where(
                     SandboxRun.id == run_id,
                     SandboxRun.finished_at.is_(None),
                     SandboxRun.expires_at > func.now(),
                 )
-            )
-        if destinations is None:
+            ).one_or_none()
+        if row is None:
             return None
+        destinations, seconds_left = row
         return RunGrant(
             run_id=run_id,
             destinations=tuple(Destination.from_record(d) for d in destinations),
+            seconds_left=float(seconds_left),
         )
 
     def connection_opened(

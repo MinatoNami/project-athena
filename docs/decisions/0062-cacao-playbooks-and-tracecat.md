@@ -58,7 +58,7 @@ The API role may select and insert versions, and select, insert and update runs 
 
   `POST /playbooks/runs/{id}/advance` retries blocked steps.
 - **Operator-supplied parameters:** a connector or host action needs facts that a playbook cannot know in advance, such as the provider, the credential name, who confirmed with the owner, or the indicator to block. An operator supplies them with `POST /playbooks/runs/{id}/steps/{step}/parameters`. The parameters the playbook fixes cannot be overridden. The planner still validates everything, and the result is only a proposal.
-- **Workspace actions:** `package.pin` is proposed from a patch workspace (ADR 0061), never by the engine. Its step stays `blocked` until a proposal from a patch workspace exists for the same finding and action, was created after the run started, and is linked to no other step. The engine then links that proposal (`PLAYBOOK_STEP_LINKED`).
+- **Workspace actions:** `package.pin` is proposed from a patch workspace (ADR 0061), never by the engine. Its step stays `blocked` until a proposal from a patch workspace exists for the same finding and action, was created after the run started, and is linked to no other step. The engine then links that proposal (`PLAYBOOK_STEP_LINKED`). A unique index (migration 0075) lets only one step hold a proposal, so of two runs advanced at once one links it and the other stays `blocked`.
 - **Settling executor steps:** `advance` also reads the state of each proposed step's change record.
   - `verified` counts as success.
   - `failed`, `rolled_back`, `cancelled` or `needs_human` counts as failure.

@@ -93,7 +93,7 @@ def test_a_fresh_install_is_migrated_by_a_non_superuser_owner(fresh_database, tm
         enabled = provision_logins(connection, tmp_path)
     assert enabled == {"enabled": sorted(SERVICE_ROLES.values()), "skipped": []}
 
-    _alembic(migrate_dsn, "downgrade", "0030")
+    _alembic(migrate_dsn, "downgrade", "0032")
     _alembic(migrate_dsn, "upgrade", "head")
     assert _owners(superuser)["superuser_owners"] == []
 

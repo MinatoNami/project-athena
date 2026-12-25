@@ -5,7 +5,7 @@ from alembic import op
 from athena.db.roles import API, WORKER, grant_privileges, revoke_privileges
 
 revision = "0080"
-down_revision = "0074"
+down_revision = "0076"
 branch_labels = None
 depends_on = None
 

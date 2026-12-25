@@ -1,0 +1,10 @@
+Metadata-Version: 2.1
+Name: altgraph
+Version: 0.17.2
+Summary: Python graph (network) package
+Home-page: https://altgraph.readthedocs.io
+License: MIT
+Keywords: graph
+
+Name: not-a-header
+Version: 9.9.9

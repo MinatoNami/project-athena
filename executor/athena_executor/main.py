@@ -33,6 +33,7 @@ def serve(executor: Executor, *, poll_interval: float, stop: threading.Event) ->
             outcome = executor.run_once()
         except RETRYABLE as exc:
             log.warning("executor.retry", error=type(exc).__name__)
+            recovered = False
             stop.wait(poll_interval)
             continue
         if outcome is None or outcome.result == "halted":
@@ -53,8 +54,10 @@ def build_registry(settings: ExecutorSettings) -> ActionRegistry:
         host=NodeHostActions(),
         noop_health_window=settings.noop_health_window,
         noop_healthy=settings.noop_healthy,
+        host_health_window=settings.host_health_window,
         forge_hosts=settings.forge_hosts,
         forge_timeout=settings.forge_timeout_seconds,
+        forge_rollback_window=settings.forge_rollback_window,
     )
 
 
@@ -87,6 +90,7 @@ def main() -> int:
     nodes = NodeChannel(
         engine,
         timeout=settings.node_result_timeout,
+        probe_timeout=settings.node_health_timeout,
         poll_interval=settings.node_poll_interval_seconds,
     )
     contexts = context_factory(store, settings.egress_proxy, nodes)

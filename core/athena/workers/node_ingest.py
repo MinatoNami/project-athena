@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import re
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from athena.audit import record
 from athena.db.base import session_scope
-from athena.db.models import Asset, AssetEdge, Node, NodeTask
+from athena.db.models import Asset, AssetEdge, Node, NodeTask, ScanRun
 from athena.inventory.classify import derive
 from athena.inventory.identity import AssetKind, IdentityError, identity_for
 from athena.inventory.purl import build_purl
@@ -31,7 +32,9 @@ from athena.supplychain import agent_framework
 
 log = structlog.get_logger(__name__)
 
-PACKAGE_ECOSYSTEM = {"deb": "deb", "rpm": "rpm", "apk": "apk"}
+PACKAGE_ECOSYSTEM = {
+    "deb": "deb", "rpm": "rpm", "apk": "apk", "brew": "brew", "pypi": "pypi", "npm": "npm",
+}
 
 
 @handler(INGEST_KIND)
@@ -53,8 +56,31 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
         if asset is None:
             return {"status": "skipped", "reason": "asset missing"}
 
-        capability = task.result.get("capability") or task.capability
+        capability = task.capability
+        reported = task.result.get("capability")
+        if reported is not None and reported != capability:
+            log.warning(
+                "node.ingest_capability_mismatch",
+                assigned=capability, reported=reported, task=str(task.id),
+            )
+            publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
+            return {"status": "skipped", "reason": "result capability differs from the task"}
         data = task.result.get("data")
+
+        session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended(f"{asset.id}:{capability}", 0)))
+        )
+        newer_run = (
+            _newer_applied_run(session, task=task, asset=asset)
+            if capability != "list_auth_events"
+            else None
+        )
+        if newer_run is not None:
+            # That run covers this result too, so the collector is not reported as failed.
+            task.scan_run_id = newer_run
+            publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
+            log.info("node.ingest_stale", capability=capability, task=str(task.id))
+            return {"status": "skipped", "reason": "a newer observation was already applied"}
 
         run = start_scan(
             session,
@@ -135,6 +161,24 @@ def sweep_evidence_requests(payload: dict[str, Any]) -> dict[str, Any]:
         return {"status": "succeeded", **sweep(session)}
 
 
+def _newer_applied_run(session, *, task: NodeTask, asset: Asset) -> uuid.UUID | None:
+    """The run of a later-issued task that reached the inventory. Failed runs are linked to
+    their task as well, but they changed nothing."""
+    return session.execute(
+        select(NodeTask.scan_run_id)
+        .join(Node, Node.id == NodeTask.node_id)
+        .join(ScanRun, ScanRun.id == NodeTask.scan_run_id)
+        .where(
+            Node.asset_id == asset.id,
+            NodeTask.capability == task.capability,
+            ScanRun.status != "failed",
+            NodeTask.issued_at > task.issued_at,
+        )
+        .order_by(NodeTask.issued_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+
 def _apply(
     session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None,
     node_id=None,
@@ -213,6 +257,7 @@ def _system_info(session, *, asset: Asset, data: dict) -> dict[str, Any]:
         "distro": distro,
         "distro_release": release,
         "kernel": data.get("kernel"),
+        "os_build": data.get("os_build"),
         "arch": data.get("arch"),
         "hostname": data.get("hostname"),
     }
@@ -261,7 +306,7 @@ def _process_name(raw: str | None) -> str | None:
     match = re.search(r'\(\("([^"]+)"', raw)
     if match:
         return match.group(1)
-    return raw if raw.replace("-", "").replace("_", "").isalnum() else None
+    return raw if raw.replace("-", "").replace("_", "").replace(".", "").isalnum() else None
 
 
 def _ports(session, *, asset: Asset, data: list) -> dict[str, Any]:

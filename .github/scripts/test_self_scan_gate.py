@@ -297,6 +297,13 @@ class GateTests(GateCase):
         self.assertEqual(code, 1)
         self.assertIn("saw nothing is not clean", err)
 
+    def test_trivy_target_with_no_packages_fails_even_beside_a_clean_osv_report(self):
+        osv = self.write("osv.json", osv_report(osv_package("vue")))
+        trivy = self.write("trivy.json", trivy_report(packages=0))
+        code, _, err = self.run_gate(*self.gate_args(self.allowlist(), osv=[osv], trivy=[trivy]))
+        self.assertEqual(code, 1)
+        self.assertIn("no package inventory", err)
+
     def test_missing_report_fails(self):
         code, _, err = self.run_gate(
             *self.gate_args(self.allowlist(), osv=[self.dir / "absent.json"])

@@ -289,11 +289,11 @@ def test_collection_health_names_failing_and_partial_collectors(app, session):
     assert collection["collectors"]["list_packages"]["state"] == health.FRESH
 
 
-def _upload(app, session, node_id, key, capability, data):
+def _upload(app, session, node_id, key, capability, data, *, issued_ago=timedelta(0)):
     """Submit a result the way the agent does, and return its queued ingestion job."""
     now = datetime.now(UTC)
     task = NodeTask(
-        node_id=node_id, capability=capability, args={}, issued_at=now,
+        node_id=node_id, capability=capability, args={}, issued_at=now - issued_ago,
         expires_at=now + timedelta(minutes=10), nonce=secrets.token_hex(16), dispatched_at=now,
     )
     session.add(task)
@@ -390,6 +390,64 @@ def test_an_ingestion_job_that_runs_out_of_attempts_is_a_failed_collector(
     assert collector["state"] == health.FAILED
     assert collector["error"] == fleet.NEVER_INGESTED
     assert _events(session, node_id) == before + 1
+
+
+def test_a_superseded_upload_is_covered_by_the_newer_run(app, session, monkeypatch):
+    node_id, key, hostname = _enrol(app, session)
+    viewer = _signed_in(app, session, "viewer")
+    newer = _upload(app, session, node_id, key, "list_packages", PACKAGES)
+    _run_ingest(session, monkeypatch, newer)
+    older = _upload(
+        app, session, node_id, key, "list_packages", PACKAGES, issued_ago=timedelta(minutes=5)
+    )
+    before = _events(session, node_id)
+    _run_ingest(session, monkeypatch, older)
+    assert session.get(Job, older.id).result["status"] == "skipped"
+    assert _collector(viewer, hostname, "list_packages")["state"] == health.FRESH
+    assert _events(session, node_id) == before + 1
+
+
+def test_a_newer_failed_ingestion_does_not_supersede_an_older_good_one(app, session, monkeypatch):
+    node_id, key, hostname = _enrol(app, session)
+    viewer = _signed_in(app, session, "viewer")
+    broken = _upload(app, session, node_id, key, "list_packages", {"not": "a list"})
+    _run_ingest(session, monkeypatch, broken)
+    older = _upload(
+        app, session, node_id, key, "list_packages", PACKAGES, issued_ago=timedelta(minutes=5)
+    )
+    _run_ingest(session, monkeypatch, older)
+    assert session.get(Job, older.id).result["status"] == "succeeded"
+    assert _collector(viewer, hostname, "list_packages")["state"] == health.FRESH
+
+
+def test_redelivering_a_task_or_its_result_does_not_change_collection_health(
+    app, session, monkeypatch
+):
+    node_id, key, hostname = _enrol(app, session)
+    viewer = _signed_in(app, session, "viewer")
+    now = datetime.now(UTC)
+    task = NodeTask(
+        node_id=node_id, capability="list_packages", args={}, issued_at=now,
+        expires_at=now + timedelta(minutes=10), nonce=secrets.token_hex(16),
+    )
+    session.add(task)
+    session.commit()
+    for _ in range(2):
+        polled = _signed(app, node_id, key, "GET", "/api/v1/nodes/tasks")
+        assert len(polled["tasks"]) == 1
+        assert _collector(viewer, hostname, "list_packages")["state"] == health.NOT_OBSERVED
+
+    def submit(data):
+        body = {"task_id": str(task.id), "succeeded": True, "result": {"data": data}}
+        path = "/api/v1/nodes/results"
+        return _signed(app, node_id, key, "POST", path, json.dumps(body).encode())["accepted"]
+
+    assert submit(PACKAGES) is True
+    job = session.execute(select(Job).where(Job.key == str(task.id))).scalar_one()
+    _run_ingest(session, monkeypatch, job)
+    assert _collector(viewer, hostname, "list_packages")["state"] == health.FRESH
+    assert submit({"not": "a list"}) is False
+    assert _collector(viewer, hostname, "list_packages")["state"] == health.FRESH
 
 
 def test_interleaved_enrolments_are_reported_against_their_own_token(app, session):

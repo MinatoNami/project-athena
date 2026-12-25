@@ -317,13 +317,14 @@ _STEADY = ObservedComponent(ecosystem="pypi", name="steady-dependency", version=
 
 
 def _absence_scan(
-    session, asset, components, *, status="succeeded", tool="syft", conclusive=True
+    session, asset, components, *, status="succeeded", tool="syft", conclusive=True,
+    kind="repository", stats=None,
 ):
-    run = start_scan(session, asset=asset, kind="repository", tool=tool)
+    run = start_scan(session, asset=asset, kind=kind, tool=tool)
     record_components(
         session, asset=asset, run=run, components=components, conclusive=conclusive
     )
-    finish_scan(session, run, status=status)
+    finish_scan(session, run, status=status, stats=stats)
     session.flush()
     return run
 

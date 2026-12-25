@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -29,10 +30,28 @@ class Vault:
     def __init__(self, values: dict[str, bytes]) -> None:
         self.values = values
 
-    def open(self, name: str) -> bytes:
+    def open(self, name: str, revision: str | None = None) -> bytes:
         if name not in self.values:
             raise CredentialUnavailable(name)
         return self.values[name]
+
+
+class ReplaceableVault:
+    """Append-only like the sealed store: the latest value unless a revision is named."""
+
+    def __init__(self) -> None:
+        self.rows: list[tuple[str, str, bytes]] = []
+
+    def submit(self, name: str, value: bytes) -> str:
+        revision = hashlib.sha256(b"%d" % len(self.rows) + value).hexdigest()
+        self.rows.append((name, revision, value))
+        return revision
+
+    def open(self, name: str, revision: str | None = None) -> bytes:
+        for stored, known, value in reversed(self.rows):
+            if stored == name and revision in (None, known):
+                return value
+        raise CredentialUnavailable(name)
 
 
 def grant(action: str, plan: Any, parameters: dict[str, Any]) -> VerifiedGrant:
@@ -200,7 +219,11 @@ def test_the_target_must_be_a_finding():
 
 
 def revoke_parameters(provider: str, **extra: Any) -> dict[str, Any]:
-    return {**validate_parameters(provider, **extra), "owner_confirmed_by": "alice (owner)"}
+    return {
+        **validate_parameters(provider, **extra),
+        "owner_confirmed_by": "alice (owner)",
+        "credential_revisions": {"leaked": "a" * 64},
+    }
 
 
 @pytest.mark.parametrize(
@@ -225,6 +248,45 @@ def test_a_revocation_is_verified_by_the_old_token_being_rejected(
     assert provider.tokens["tok-9"]["active"] is False
     assert result.observation["old_credential_rejected"] is True
     assert "tok-9" not in repr(result)
+
+
+@pytest.mark.parametrize("replaced_during", ["approval", "apply"])
+def test_a_replaced_credential_never_stands_in_for_the_approved_one(provider, replaced_during):
+    provider.token("leaked-token", kind="pat")
+    provider.token("replacement", kind="pat")
+    vault = ReplaceableVault()
+    approved = vault.submit("leaked", b"leaked-token")
+    parameters = {
+        **revoke_parameters("github", token_kind=PAT),
+        "credential_revisions": {"leaked": approved},
+    }
+
+    class Replacing(CredentialRevokeAction):
+        def apply(self, request, plan):
+            applied = super().apply(request, plan)
+            if replaced_during == "apply":
+                vault.submit("leaked", b"replacement")
+            return applied
+
+    action = Replacing("credential.revoke", Loopback(provider.port))
+    if replaced_during == "approval":
+        vault.submit("leaked", b"replacement")
+
+    result = run(action, parameters, vault)
+
+    assert result.status is RunStatus.VERIFIED
+    assert provider.tokens["leaked-token"]["active"] is False
+    assert provider.tokens["replacement"]["active"] is True
+
+
+@pytest.mark.parametrize(
+    "revisions",
+    [None, {}, {"other": "a" * 64}, {"leaked": "latest"}, {"leaked": "a" * 64, "x": "a" * 64}],
+)
+def test_a_revocation_must_pin_every_credential(revisions):
+    parameters = {**revoke_parameters("slack"), "credential_revisions": revisions}
+    with pytest.raises(ConnectorPlanError, match="credential_revisions"):
+        revoke_plan("credential.revoke", TARGET, parameters)
 
 
 def test_a_revocation_the_provider_ignores_needs_a_human(provider):
@@ -262,6 +324,7 @@ def aws_parameters(action: str = "credential.revoke") -> dict[str, Any]:
         "access_key_id": LEAKED_AKID,
         "user_name": "deploy",
         "owner_confirmed_by": "alice",
+        "credential_revisions": {"leaked": "a" * 64, "iam-admin": "b" * 64},
     }
     if action == "secret.rotate":
         parameters["replacement_confirmed"] = True

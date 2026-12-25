@@ -9,6 +9,7 @@ from athena_signer.canonical import b64url_encode
 from athena_signer.webauthn import (
     EDDSA,
     ES256,
+    RS256,
     RelyingParty,
     WebAuthnError,
     parse_assertion,
@@ -36,7 +37,7 @@ def _verify(authenticator, registration, assertion, *, stored=0, rp=RELYING_PART
     )
 
 
-@pytest.mark.parametrize("algorithm", [ES256, EDDSA])
+@pytest.mark.parametrize("algorithm", [ES256, EDDSA, RS256])
 def test_a_registered_authenticator_proves_a_challenge(algorithm):
     authenticator = FakeAuthenticator(algorithm)
     registration = _enrol(authenticator)
@@ -111,6 +112,22 @@ def test_user_verification_can_be_relaxed_only_by_configuration():
 def test_only_attestation_none_is_accepted():
     with pytest.raises(WebAuthnError, match="attestation format"):
         parse_registration(FakeAuthenticator().registration(fmt="packed"), RELYING_PARTY)
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        ({"rsa_bits": 1024}, "at least 2048 bits"),
+        ({"rsa_bits": 2047}, "at least 2048 bits"),
+        ({"rsa_bits": 1024, "modulus_padding": 128}, "leading zeros"),
+        ({"rsa_bits": 2040, "modulus_padding": 1}, "leading zeros"),
+        ({"rsa_bits": 2048, "modulus_padding": 1}, "leading zeros"),
+        ({"rsa_bits": 2048, "exponent_padding": 1}, "leading zeros"),
+    ],
+)
+def test_short_or_padded_rsa_keys_cannot_be_registered(key, message):
+    with pytest.raises(WebAuthnError, match=message):
+        _enrol(FakeAuthenticator(RS256, **key))
 
 
 def test_a_registration_whose_id_differs_from_its_credential_is_refused():

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from athena.approvals.announce import announce_proposal
@@ -29,6 +30,7 @@ RECORD_SUCCESS = frozenset({"verified"})
 RECORD_FAILURE = frozenset({"failed", "rolled_back", "cancelled", "needs_human"})
 SETTLED_RECORD_STATES = RECORD_SUCCESS | RECORD_FAILURE
 SYSTEM_ACTOR = "system:playbooks"
+PROPOSAL_INDEX = "playbook_step_one_proposal"
 MAX_OUTPUT_TEXT = 500
 MAX_SUPPLIED = 16
 MAX_SUPPLIED_LIST = 8
@@ -253,6 +255,24 @@ def _supplied(ctx: _Context, step_id: str) -> dict[str, Any]:
     return dict(supplied) if isinstance(supplied, dict) else {}
 
 
+def _claim_proposal(ctx: _Context, step_id: str, proposal_id: uuid.UUID) -> bool:
+    """Runs hold separate locks, so the unique index decides which one gets a proposal."""
+    try:
+        with ctx.session.begin_nested():
+            ctx.session.execute(
+                text(
+                    "UPDATE playbook_step_state SET proposal_id = :proposal "
+                    "WHERE run_id = :run AND step_id = :step"
+                ),
+                {"proposal": proposal_id, "run": ctx.run_id, "step": step_id},
+            )
+    except IntegrityError as exc:
+        if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) != PROPOSAL_INDEX:
+            raise
+        return False
+    return True
+
+
 def _link_workspace(ctx: _Context, step: Step) -> tuple[str, uuid.UUID | None, str | None]:
     found = ctx.session.execute(
         text(
@@ -272,6 +292,13 @@ def _link_workspace(ctx: _Context, step: Step) -> tuple[str, uuid.UUID | None, s
             None,
             f"{step.action} is proposed from a patch workspace: prepare one for this "
             "finding and propose it; the run links it",
+        )
+    if not _claim_proposal(ctx, step.id, found):
+        return (
+            "blocked",
+            None,
+            f"another run took the patch workspace proposal for {step.action}: propose "
+            "another one for this run to link",
         )
     _audit(
         ctx,

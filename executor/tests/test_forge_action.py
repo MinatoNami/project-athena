@@ -13,7 +13,9 @@ from athena_executor.actions.forge import (
     ACTION,
     BranchTaken,
     ForgeError,
+    GitHub,
     OpenPullRequest,
+    RollbackIncomplete,
     check_parameters,
     locate,
     parse_forge_hosts,
@@ -368,3 +370,82 @@ def test_check_parameters_requires_the_digest_of_the_diff(github):
     params["diff"] += " "
     with pytest.raises(ValueError, match="not the digest"):
         check_parameters(params)
+
+
+def _opened(github, **override):
+    params = parameters(github, **override)
+    forge = action(github)
+    request = applying(params)
+    plan = forge.plan(request)
+    return params, forge, request, plan, forge.apply(request, plan)
+
+
+def test_rollback_fails_while_a_refused_delete_leaves_the_branch(github):
+    params, forge, request, plan, applied = _opened(github)
+    github.failures[("DELETE", "/git/refs/heads/")] = 422
+
+    with pytest.raises(RollbackIncomplete, match="still exists"):
+        forge.rollback(request, plan, applied)
+    assert params["branch"] in github.refs
+
+    result = Runner(ActionRegistry([forge]), context_factory(Vault(), PROXY)).roll_back(
+        grant(params, sha256_hex(plan)), plan, "a person requested a rollback", applied=applied
+    )
+    assert result.status is RunStatus.ROLLBACK_FAILED
+
+    github.failures.clear()
+    forge.rollback(request, plan, applied)
+    assert params["branch"] not in github.refs
+
+
+def test_rollback_succeeds_when_the_branch_is_already_gone(github):
+    params, forge, request, plan, applied = _opened(github)
+    del github.refs[params["branch"]]
+
+    forge.rollback(request, plan, applied)
+    assert github.open_pulls() == []
+
+    http = github.http(frozenset({"api.github.com"}), f"http://{GRANT_ID}:@{PROXY}")
+    location = locate(TARGET, parse_forge_hosts("github.com=github"))
+    GitHub(http, location, TOKEN).delete_ref(params["branch"])
+    assert github.requests[-2][0] == "DELETE"
+
+
+@pytest.mark.parametrize("delete_branch", [False, True])
+def test_a_merged_pull_request_is_never_reported_as_rolled_back(github, delete_branch):
+    _, forge, request, plan, applied = _opened(github)
+    github.merge(1, delete_branch=delete_branch)
+
+    with pytest.raises(RollbackIncomplete, match="already merged"):
+        forge.rollback(request, plan, applied)
+
+
+def test_rollback_does_not_claim_success_over_commits_it_did_not_push(github):
+    params, forge, request, plan, applied = _opened(github)
+    pushed = github._commit(github.commits[applied["commit"]]["tree"], [applied["commit"]], "more")
+    github.refs[params["branch"]] = pushed
+
+    with pytest.raises(RollbackIncomplete, match="did not push"):
+        forge.rollback(request, plan, applied)
+    assert github.refs[params["branch"]] == pushed
+
+
+def test_a_verified_apply_and_its_recovery_name_the_same_pull_request(github):
+    params = parameters(github)
+    forge = action(github)
+    runner = Runner(ActionRegistry([forge]), context_factory(Vault(), PROXY))
+    plan = forge.plan(ActionRequest(TARGET, params))
+    admitted = grant(params, sha256_hex(plan))
+
+    ran = runner.run(admitted)
+    recovered = runner.recover(admitted, plan)
+
+    assert ran.reference == {
+        "number": 1,
+        "url": "https://github.com/acme/app/pull/1",
+        "branch": params["branch"],
+        "base": "main",
+        "commit": github.refs[params["branch"]],
+    }
+    assert recovered.status is RunStatus.VERIFIED
+    assert recovered.reference == ran.reference
