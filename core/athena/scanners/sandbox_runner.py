@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import signal
 import threading
 from collections.abc import Callable
 from http import HTTPStatus
@@ -11,6 +12,7 @@ from typing import Any, Protocol
 import structlog
 
 from athena.config import Settings, get_settings
+from athena.scanners import sandbox
 from athena.scanners.egress_ledger import DatabaseLedger, EgressLedger
 from athena.scanners.runner_auth import (
     SIGNATURE_HEADER,
@@ -204,7 +206,8 @@ class SandboxRunner:
 
 
 class RunnerHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+    # server_close() waits for these, so a stopped run still closes its ledger and audit entries.
+    daemon_threads = False
 
     def __init__(
         self,
@@ -316,7 +319,16 @@ def run() -> None:
         host=settings.sandbox_runner_bind_host,
         port=settings.sandbox_runner_bind_port,
     )
+
+    def handle(signum: int, _frame: Any) -> None:
+        log.info("sandbox_runner.stopping", signal=signum)
+        # shutdown() waits for serve_forever(), which runs on this thread.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle)
+    signal.signal(signal.SIGINT, handle)
     try:
         server.serve_forever()
     finally:
+        sandbox.live.stop()
         server.server_close()

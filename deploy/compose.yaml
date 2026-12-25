@@ -153,6 +153,7 @@ services:
   sandbox-runner:
     <<: *core
     command: ["sandbox-runner"]
+    stop_grace_period: 45s
     environment:
       <<: *core-env
       ATHENA_DB_USER: athena_sandbox_runner
