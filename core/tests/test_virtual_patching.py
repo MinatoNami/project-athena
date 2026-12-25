@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import delete, text
 from sqlalchemy.orm import Session
 
-from athena.approvals.controls import approval_refusal
+from athena.approvals.controls import approval_refusal, configure_autonomy
 from athena.approvals.plans import PLANNERS, dry_run
 from athena.approvals.proposals import proposal_for_record, propose_from_plan
 from athena.approvals.records import load_change_record
@@ -240,6 +240,20 @@ def test_observe_then_enforce_then_remove_runs_through_approvals(engine, people,
     observe_change = _change(engine, observe.json())
     assert observe_change["action"] == POLICY_APPLY and observe_change["mode"] == "observe"
     assert _refusal(engine, observe_change["id"]).code == "recommend_only"
+    with Session(engine) as s:
+        # An admin has to raise the action to level 1 before anyone can approve it.
+        configure_autonomy(
+            s,
+            action_class=POLICY_APPLY,
+            level=1,
+            max_concurrent=None,
+            requires_window=False,
+            actor="user:admin",
+        )
+        change = load_change_record(s, uuid.UUID(observe_change["id"]))
+        proposal = proposal_for_record(s, change.id)
+        assert approval_refusal(s, change, proposal, now=datetime.now(UTC)) is None
+        s.rollback()
     with Session(engine) as s:
         assert s.get(RuntimePolicy, uuid.UUID(policy_id)).status == "validated"
         requested = s.execute(

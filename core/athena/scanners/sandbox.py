@@ -37,7 +37,7 @@ STOP_POLL = 0.2
 
 NO_NETWORK = "none"
 REDACTED = "[redacted]"
-_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+SECRET_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 PROXY_ENV = (
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
     "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
@@ -150,7 +150,7 @@ def check_network_declaration(spec: SandboxSpec) -> None:
         raise UndeclaredEgress(
             f"sandbox secrets may not reuse environment or proxy names ({', '.join(clashing)})"
         )
-    malformed = sorted(name for name in secret_names if not _ENV_NAME.fullmatch(name))
+    malformed = sorted(name for name in secret_names if not SECRET_NAME.fullmatch(name))
     if malformed:
         raise SandboxError(f"sandbox secret names must be plain identifiers: {malformed}")
 
