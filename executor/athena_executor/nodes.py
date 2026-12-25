@@ -44,6 +44,8 @@ class NodeResultRejected(Exception):
 class NodeExchange(Protocol):
     def exchange(self, grant: VerifiedGrant, op: str) -> Mapping[str, Any]: ...
 
+    def probe(self, grant: VerifiedGrant) -> Mapping[str, Any]: ...
+
 
 def node_of(target: str) -> uuid.UUID:
     match = NODE_TARGET.fullmatch(target or "")
@@ -66,15 +68,17 @@ class NodeChannel:
         engine: Engine,
         *,
         timeout: timedelta,
+        probe_timeout: timedelta = timedelta(seconds=60),
         poll_interval: float = 1.0,
         clock: Callable[[], datetime] = _utc_now,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        if timeout <= timedelta(0):
+        if timeout <= timedelta(0) or probe_timeout <= timedelta(0):
             raise ValueError("the node result timeout must be positive")
         self._engine = engine
         self._timeout = timeout
+        self._probe_timeout = probe_timeout
         self._poll = poll_interval
         self._clock = clock
         self._sleep = sleep
@@ -83,6 +87,17 @@ class NodeChannel:
     def exchange(self, grant: VerifiedGrant, op: str) -> Mapping[str, Any]:
         if op not in OPS:
             raise ValueError(f"unknown helper operation {op}")
+        expires = self._clock() + self._timeout
+        return self._send(grant, op, self._timeout, max(grant.expires_at, expires))
+
+    def probe(self, grant: VerifiedGrant) -> Mapping[str, Any]:
+        return self._send(
+            grant, "verify", self._probe_timeout, self._clock() + self._probe_timeout
+        )
+
+    def _send(
+        self, grant: VerifiedGrant, op: str, timeout: timedelta, expires: datetime
+    ) -> Mapping[str, Any]:
         if not isinstance(grant, VerifiedGrant) or not grant.signature:
             raise TypeError(
                 "only an authenticated grant with its signature can go to a node"
@@ -105,10 +120,10 @@ class NodeChannel:
                     "payload": signed_payload(grant),
                     "signature": base64.b64encode(grant.signature).decode("ascii"),
                     "nonce": secrets.token_hex(16),
-                    "expires": max(grant.expires_at, self._clock() + self._timeout),
+                    "expires": expires,
                 },
             )
-        row = self._await(task_id)
+        row = self._await(task_id, timeout)
         return _verified_result(
             public_key,
             row.result_payload,
@@ -119,8 +134,8 @@ class NodeChannel:
             op=op,
         )
 
-    def _await(self, task_id: uuid.UUID) -> Any:
-        deadline = self._monotonic() + self._timeout.total_seconds()
+    def _await(self, task_id: uuid.UUID, timeout: timedelta) -> Any:
+        deadline = self._monotonic() + timeout.total_seconds()
         while True:
             with self._engine.connect() as connection:
                 row = connection.execute(TASK_RESULT, {"id": task_id}).one()

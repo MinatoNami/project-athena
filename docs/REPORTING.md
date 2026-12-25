@@ -30,7 +30,7 @@ Both regimes are off by default.
 1. An operator opens a record on **Reports**, choosing the regime, trigger, product (CRA) and, optionally, the finding. Athena drafts all three stages from recorded facts, with prompts for what a person must add.
 2. Operators edit or regenerate drafts and mark a stage **ready**.
 3. A person submits it through the authority's channel.
-4. An approver or admin, after confirming their identity, records the submission with the authority's reference and the time it was sent. The record is then fixed and audited.
+4. An approver or admin, after confirming their identity, records the submission with the authority's reference and the time it was sent. The record is then fixed and audited. A final report can be recorded only after the event its deadline runs from: the notification's submission, or, for an actively exploited vulnerability, the corrective measure.
 
 ## CSAF VEX export
 

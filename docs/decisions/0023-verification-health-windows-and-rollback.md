@@ -23,7 +23,8 @@ ADR 0012 settled claiming, finalization and restart recovery, and left grant rev
 
 ## Consequences
 
-- A long-running health check holds a row lock and a transaction while it runs; actions should keep health checks short.
+- A health check runs before the record is locked, so a slow one does not hold up a person's rollback request. It still occupies the executor loop while it runs, so actions should keep health checks short.
+- Host actions and `indicator.block` declare a one-hour window (`ATHENA_HOST_HEALTH_WINDOW_SECONDS`). Their health check asks the node helper to verify the change, at most every five minutes, and waits up to `ATHENA_NODE_HEALTH_TIMEOUT_SECONDS` (60). A helper that reports drift causes a rollback. An unreachable node is no answer: the watch stays open for up to an hour after the window, then the record moves to `needs_human` without undoing the change. Verification and `max_concurrent` treat these changes as watched for that long.
 - Health and rollback happen only while an executor is running; a stopped executor leaves watches open, and they resume on restart.
 - A record without a health window cannot be rolled back from the UI; such actions must declare a window to offer it.
 - `forge.open_pull_request` declares no health window: opening a pull request changes no running system, so there is nothing to watch, and a person who wants it undone closes the pull request on the forge. Its verification run instead waits for the merge: a rescan that still reports the finding keeps the run open and requests another rescan at most hourly, until a rescan no longer reports it (resolved) or `ATHENA_VERIFY_MERGE_DEADLINE_DAYS` passes (inconclusive, reopened and alerted).

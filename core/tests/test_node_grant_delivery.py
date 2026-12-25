@@ -30,6 +30,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 
+from athena.api import auth as A
 from athena.approvals.controls import configure_autonomy
 from athena.approvals.helper_plans import helper_plan as core_host_plan
 from athena.approvals.records import create_change_record
@@ -47,6 +48,7 @@ from tests.signer_support import (
     wipe_signer_state,
 )
 
+PASSWORD = "correct-horse-battery"  # noqa: S105
 SERVICE_STOP = {"unit": "nginx.service", "disable": True}
 
 
@@ -668,3 +670,219 @@ def test_the_helper_planners_are_byte_identical_copies():
     root = pathlib.Path(__file__).resolve().parents[2]
     executor = root / "executor" / "athena_executor" / "actions" / "helper_plans.py"
     assert pathlib.Path(helper_plans.__file__).read_bytes() == executor.read_bytes()
+
+
+class StatefulHelper:
+    """Keeps what the helper's journal would: whether each grant is on the host."""
+
+    def __init__(self) -> None:
+        self.on_host = False
+        self.ops: list[str] = []
+
+    def __call__(self, envelope) -> dict[str, Any]:
+        op = envelope["args"]["op"]
+        self.ops.append(op)
+        if op == "apply":
+            self.on_host = True
+        elif op == "rollback":
+            self.on_host = False
+            return {"status": "rolled_back"}
+        return {"status": "verified" if self.on_host else "drifted"}
+
+
+def _approver_client(api, engine, people) -> TestClient:
+    with engine.begin() as connection:
+        email = connection.execute(
+            text("UPDATE app_user SET password_hash = :h WHERE id = :id RETURNING email"),
+            {"h": A.hash_password(PASSWORD), "id": people["approver"]},
+        ).scalar_one()
+    client = TestClient(api.app, base_url="https://testserver")
+    body = {"email": email, "password": PASSWORD}
+    for path in ("login", "step-up"):
+        assert client.post(f"/api/v1/auth/{path}", json=body).status_code == 200
+    return client
+
+
+@pytest.fixture
+def no_sessions_left(engine, people):
+    yield
+    with engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM app_session WHERE user_id = :id"), {"id": people["approver"]}
+        )
+
+
+def _health(engine, change) -> tuple[str, str]:
+    with engine.connect() as connection:
+        return tuple(
+            connection.execute(
+                text("SELECT state, health_state FROM change_record WHERE id = :id"),
+                {"id": change},
+            ).one()
+        )
+
+
+HOST_CHANGES = [
+    ("host.service_stop", SERVICE_STOP),
+    ("indicator.block", {"indicator": "8.8.8.8", "direction": "inbound"}),
+]
+
+
+@pytest.mark.usefixtures("no_sessions_left")
+@pytest.mark.parametrize(("action", "parameters"), HOST_CHANGES)
+def test_an_approver_rolls_back_a_verified_host_change(
+    engine, role_engines, api, grant_key, signer, people, approver, node, action, parameters
+):
+    change = _change(engine, people, node[0], action=action, parameters=parameters)
+    _approve(signer, people, approver, change)
+    helper = StatefulHelper()
+    fake = FakeNode(api, node, [helper] * 3)
+    executor = _executor(role_engines, grant_key, fake, host=NodeHostActions())
+    assert executor.run_once().record_state == "verified"
+    assert executor.watch() == []
+    assert _health(engine, change) == ("verified", "watching")
+    assert helper.on_host is True
+
+    response = _approver_client(api, engine, people).post(
+        f"/api/v1/change-records/{change}/rollback", json={"reason": "wrong host"}
+    )
+    assert response.status_code == 202, response.text
+    [outcome] = executor.watch()
+
+    assert outcome.record_state == "rolled_back", outcome
+    assert helper.ops == ["apply", "verify", "rollback"]
+    assert helper.on_host is False
+    assert _health(engine, change) == ("rolled_back", "cancelled")
+
+
+@pytest.mark.usefixtures("no_sessions_left")
+def test_a_rollback_requested_during_a_health_check_is_carried_out(
+    engine, role_engines, api, grant_key, granted, people, node
+):
+    _, change = granted
+    helper = StatefulHelper()
+    client = _approver_client(api, engine, people)
+
+    def request_then_verify(envelope):
+        response = client.post(
+            f"/api/v1/change-records/{change}/rollback", json={"reason": "wrong host"}
+        )
+        assert response.status_code == 202, response.text
+        return helper(envelope)
+
+    fake = FakeNode(api, node, [helper, request_then_verify, helper])
+    executor = _executor(role_engines, grant_key, fake)
+    executor.run_once()
+
+    [outcome] = executor.watch()
+
+    assert outcome.record_state == "rolled_back"
+    assert helper.ops == ["apply", "verify", "rollback"]
+    assert _health(engine, change) == ("rolled_back", "cancelled")
+
+
+def test_a_host_that_drifts_inside_the_window_is_rolled_back(
+    engine, role_engines, api, grant_key, granted, node
+):
+    _, change = granted
+    helper = StatefulHelper()
+    executor = _executor(role_engines, grant_key, FakeNode(api, node, [helper] * 3))
+    executor.run_once()
+    helper.on_host = False
+
+    [outcome] = executor.watch()
+
+    assert outcome.record_state == "rolled_back"
+    assert _health(engine, change) == ("rolled_back", "failed")
+
+
+def test_a_node_that_never_answers_leaves_the_change_to_a_person(
+    engine, role_engines, api, grant_key, granted, node, monkeypatch
+):
+    from athena_executor import service
+
+    _, change = granted
+    helper = StatefulHelper()
+    silent = {"status": "unavailable"}
+    executor = _executor(
+        role_engines,
+        grant_key,
+        FakeNode(api, node, [helper, silent, silent]),
+        host_health_window=timedelta(milliseconds=1),
+    )
+    executor.run_once()
+
+    assert executor.watch() == []
+    assert _health(engine, change) == ("verified", "watching")
+    monkeypatch.setattr(service, "HEALTH_ANSWER_GRACE", timedelta(0))
+    executor._health_checked.clear()
+    [outcome] = executor.watch()
+
+    assert outcome.record_state == "needs_human"
+    assert "no health check got an answer" in outcome.reason
+    assert helper.ops == ["apply"]
+    assert helper.on_host is True
+    assert _health(engine, change) == ("needs_human", "failed")
+
+
+def _insert_task(engine, node_id, grant_id, op) -> uuid.UUID:
+    task_id = uuid.uuid4()
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO node_grant_task (id, grant_id, node_id, op, grant_payload, "
+                "grant_signature, nonce, expires_at) SELECT :id, id, :n, :op, payload, "
+                "signature, :nonce, now() + interval '15 minutes' FROM approval_grant "
+                "WHERE id = :g"
+            ),
+            {
+                "id": task_id,
+                "g": grant_id,
+                "n": node_id,
+                "op": op,
+                "nonce": secrets.token_hex(16),
+            },
+        )
+    return task_id
+
+
+def _age_delivery(engine, task_id, seconds) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE node_grant_task SET dispatched_at = now() - make_interval(secs => :s) "
+                "WHERE id = :id"
+            ),
+            {"s": seconds, "id": task_id},
+        )
+
+
+def test_a_dropped_poll_response_does_not_lose_the_rollback(engine, api, task_key, granted, node):
+    grant_id, _ = granted
+    task_id = _insert_task(engine, node[0], grant_id, "rollback")
+    [lost] = _poll(api, *node)
+
+    assert _poll(api, *node) == []
+    _age_delivery(engine, task_id, 30)
+    assert _poll(api, *node) == []
+    _age_delivery(engine, task_id, 61)
+    [again] = _poll(api, *node)
+
+    assert again["task_id"] == lost["task_id"] == str(task_id)
+    assert again["args"] == lost["args"]
+    assert datetime.fromisoformat(again["issued_at"]) > datetime.fromisoformat(lost["issued_at"])
+    task_key.public_key().verify(base64.b64decode(again["signature"]), canonical_envelope(again))
+    assert _poll(api, *node) == []
+
+    assert _answer(api, *node, again, {"status": "rolled_back"}).status_code == 200
+    assert _answer(api, *node, lost, {"status": "rolled_back"}).status_code in (200, 404, 409)
+    assert _poll(api, *node) == []
+    with engine.connect() as connection:
+        redelivered = connection.execute(
+            text(
+                "SELECT detail->>'redelivery' FROM audit_event WHERE subject = :s "
+                "AND action = 'NODE_GRANT_DELIVERED' ORDER BY seq"
+            ),
+            {"s": f"node:{node[0]}"},
+        ).scalars()
+        assert list(redelivered) == ["false", "true"]

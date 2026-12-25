@@ -4,18 +4,24 @@ import re
 from collections import Counter
 from pathlib import Path
 
-VERSIONS = Path(__file__).resolve().parents[1] / "athena/db/migrations/versions"
+CORE = Path(__file__).resolve().parents[1]
+MIGRATIONS = CORE / "athena/db/migrations"
 
 
-def _assigned(name: str) -> list[str]:
-    pattern = re.compile(rf'^{name} = "(\w+)"', re.M)
-    return [m for path in VERSIONS.glob("*.py") for m in pattern.findall(path.read_text())]
-
-
-def test_revision_ids_are_unique_and_form_one_line():
+def test_revision_ids_are_unique():
     # alembic only warns when two files share a revision id, and drops one of them
-    revisions = _assigned("revision")
-    assert [r for r, n in Counter(revisions).items() if n > 1] == []
-    parents = _assigned("down_revision")
-    assert [r for r, n in Counter(parents).items() if n > 1] == []
-    assert len(set(revisions) - set(parents)) == 1
+    found = Counter(
+        revision
+        for path in (MIGRATIONS / "versions").glob("*.py")
+        for revision in re.findall(r'^revision = "(\w+)"', path.read_text(), re.M)
+    )
+    assert [revision for revision, count in found.items() if count > 1] == []
+
+
+def test_there_is_one_head():
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    assert len(ScriptDirectory.from_config(config).get_heads()) == 1

@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import structlog
@@ -83,19 +84,24 @@ CANARIES = text(
     "JOIN change_record c ON c.id = p.change_record_id "
     "WHERE p.rollout_group = :group AND p.rollout_stage = 'canary' AND p.state <> 'withdrawn'"
 )
+# How long after its window a change may wait for a health check to get an answer
+# before a person has to look at it.
+HEALTH_ANSWER_GRACE = timedelta(hours=1)
 WATCHED = text(
-    "SELECT id FROM change_record WHERE state = 'verified' "
+    "SELECT id, action FROM change_record WHERE state = 'verified' "
     "AND (health_state = 'watching' OR rollback_requested_at IS NOT NULL) "
     "ORDER BY updated_at, id"
 )
-WATCH_ROW = text(
+WATCH_COLUMNS = (
     "SELECT id, action, target, parameters, dry_run_output, dry_run_digest, state, "
     "claimed_by_grant, health_state, window_ends_at, rollback_requested_at, "
-    "rollback_requested_by, rollback_reason, now() >= window_ends_at AS window_over "
+    "rollback_requested_by, rollback_reason, now() >= window_ends_at AS window_over, "
+    "now() >= window_ends_at + CAST(:grace AS interval) AS answer_overdue "
     "FROM change_record WHERE id = :id AND state = 'verified' "
     "AND (health_state = 'watching' OR rollback_requested_at IS NOT NULL) "
-    "FOR UPDATE SKIP LOCKED"
 )
+WATCH_PEEK = text(WATCH_COLUMNS)
+WATCH_ROW = text(WATCH_COLUMNS + "FOR UPDATE SKIP LOCKED")
 END_WATCH = text(
     "UPDATE change_record SET state = :state, health_state = :health "
     "WHERE id = :id AND claimed_by_grant = :grant AND state = 'verified'"
@@ -319,47 +325,83 @@ class Executor:
 
     def watch(self) -> list[Outcome]:
         with self._engine.connect() as connection, connection.begin():
-            watched = list(connection.execute(WATCHED).scalars())
+            watched = {row.id: row.action for row in connection.execute(WATCHED)}
         for gone in set(self._health_checked) - set(watched):
             del self._health_checked[gone]
         outcomes = []
-        for record_id in watched:
-            outcome = self._watch_one(record_id)
+        for record_id, action in watched.items():
+            outcome = self._watch_one(record_id, action)
             if outcome is not None:
                 outcomes.append(outcome)
         return outcomes
 
-    def _health_due(self, record_id: uuid.UUID) -> bool:
+    def _health_due(self, record_id: uuid.UUID, action: str) -> bool:
         last = self._health_checked.get(record_id)
-        return last is None or self._clock() - last >= self._health_interval
+        interval = max(
+            self._health_interval, self._runner.health_interval(action).total_seconds()
+        )
+        return last is None or self._clock() - last >= interval
 
-    def _watch_one(self, record_id: uuid.UUID) -> Outcome | None:
+    def _check_health(self, record_id: uuid.UUID) -> bool | None:
         with self._engine.connect() as connection, connection.begin():
-            record = connection.execute(WATCH_ROW, {"id": record_id}).one_or_none()
+            record = connection.execute(WATCH_PEEK, {"id": record_id, "grace": HEALTH_ANSWER_GRACE}).one_or_none()
+            if record is None or record.rollback_requested_at is not None:
+                return None
+            row = connection.execute(GRANT_ROW, {"id": record.claimed_by_grant}).one()
+        self._health_checked[record_id] = self._clock()
+        try:
+            grant = self._authenticated(row, record)
+        except GrantRejected:
+            return False
+        healthy = self._runner.check_health(grant, record.dry_run_output)
+        if healthy is None:
+            log.warning("executor.health_unknown", change_record_id=str(record_id))
+        return healthy
+
+    def _authenticated(self, row: Any, record: Any) -> VerifiedGrant:
+        payload, signature = _decode(row)
+        grant = self._verifier.authenticate(payload, signature)
+        _check_binding(grant, row, record)
+        return grant
+
+    def _watch_one(self, record_id: uuid.UUID, action: str) -> Outcome | None:
+        # A check may wait for a node, so it runs before the record is locked: an
+        # approver can request a rollback meanwhile, and that request wins below.
+        due = self._health_due(record_id, action)
+        healthy = self._check_health(record_id) if due else None
+        with self._engine.connect() as connection, connection.begin():
+            record = connection.execute(WATCH_ROW, {"id": record_id, "grace": HEALTH_ANSWER_GRACE}).one_or_none()
             if record is None:
                 return None
             requested = record.rollback_requested_at is not None
-            if not requested and not self._health_due(record_id):
+            unanswered = not requested and healthy is None
+            if unanswered and not (due and record.answer_overdue):
                 return None
             grant_id = record.claimed_by_grant
             trigger = "human" if requested else "health"
             row = connection.execute(GRANT_ROW, {"id": grant_id}).one()
             try:
-                payload, signature = _decode(row)
-                grant = self._verifier.authenticate(payload, signature)
-                _check_binding(grant, row, record)
+                grant = self._authenticated(row, record)
             except GrantRejected as rejected:
                 result = RunResult(RunStatus.NEEDS_HUMAN, record.action, (), None, rejected.reason)
             else:
                 plan = record.dry_run_output
                 if requested:
                     result = self._runner.roll_back(grant, plan, "a person requested a rollback")
+                elif unanswered:
+                    # Silence is no reason to undo a containment, nor to call it healthy.
+                    result = RunResult(
+                        RunStatus.NEEDS_HUMAN,
+                        record.action,
+                        (),
+                        None,
+                        "the window ended and no health check got an answer",
+                    )
+                elif healthy:
+                    if not record.window_over:
+                        return None
+                    return self._pass_watch(connection, record, grant_id)
                 else:
-                    self._health_checked[record_id] = self._clock()
-                    if self._runner.check_health(grant, plan):
-                        if not record.window_over:
-                            return None
-                        return self._pass_watch(connection, record, grant_id)
                     result = self._runner.roll_back(
                         grant, plan, "the health check failed within the window"
                     )

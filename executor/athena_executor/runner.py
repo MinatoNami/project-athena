@@ -6,7 +6,7 @@ from datetime import timedelta
 from enum import StrEnum
 from typing import Any
 
-from athena_executor.actions.base import Action, ActionRequest
+from athena_executor.actions.base import Action, ActionRequest, HealthUnknown
 from athena_executor.canonical import sha256_hex
 from athena_executor.credentials import (
     ApplyContext,
@@ -159,7 +159,14 @@ class Runner:
             context.close()
             deactivate(token)
 
-    def check_health(self, grant: VerifiedGrant, approved_plan: Any) -> bool:
+    def health_interval(self, action_name: str) -> timedelta:
+        try:
+            return self._registry.get(action_name).health_interval
+        except UnknownAction:
+            return timedelta(0)
+
+    def check_health(self, grant: VerifiedGrant, approved_plan: Any) -> bool | None:
+        """True or False for a judged change, None when the check got no answer."""
         if not isinstance(grant, VerifiedGrant):
             raise TypeError("the runner only accepts a grant the verifier authenticated")
         if not _plan_matches(approved_plan, grant):
@@ -170,12 +177,16 @@ class Runner:
             return False
         context = self._context(grant)
         request = ActionRequest(target=grant.target, parameters=grant.parameters, context=context)
+        token = activate(context)
         try:
             return action.health(request, approved_plan) is True
+        except HealthUnknown:
+            return None
         except Exception:
             return False
         finally:
             context.close()
+            deactivate(token)
 
     def roll_back(self, grant: VerifiedGrant, approved_plan: Any, reason: str) -> RunResult:
         if not isinstance(grant, VerifiedGrant):
@@ -199,10 +210,12 @@ class Runner:
             return result(RunStatus.NEEDS_HUMAN, f"{reason}; the action is irreversible")
         context = self._context(grant)
         request = ActionRequest(target=grant.target, parameters=grant.parameters, context=context)
+        token = activate(context)
         try:
             return self._compensate(action, request, approved_plan, None, steps, result, reason)
         finally:
             context.close()
+            deactivate(token)
 
     @staticmethod
     def _compensate(

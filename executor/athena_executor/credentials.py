@@ -138,14 +138,22 @@ class ApplyContext:
     def grant(self) -> VerifiedGrant | None:
         return self._grant
 
-    def node_exchange(self, op: str) -> Mapping[str, Any]:
+    def _node_channel(self) -> tuple[NodeExchange, VerifiedGrant]:
         if not self._open:
             raise NodeUnavailable("a node is only reachable while applying a grant")
         if self._nodes is None:
             raise NodeUnavailable("the executor has no node channel configured")
         if self._grant is None:
             raise NodeUnavailable("no signed grant is bound to this apply")
-        return self._nodes.exchange(self._grant, op)
+        return self._nodes, self._grant
+
+    def node_exchange(self, op: str) -> Mapping[str, Any]:
+        nodes, grant = self._node_channel()
+        return nodes.exchange(grant, op)
+
+    def node_probe(self) -> Mapping[str, Any]:
+        nodes, grant = self._node_channel()
+        return nodes.probe(grant)
 
 
 _ACTIVE: ContextVar[ApplyContext | None] = ContextVar("athena_apply_context", default=None)

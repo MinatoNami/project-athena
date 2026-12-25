@@ -40,9 +40,14 @@ OBSERVE_CAPABILITIES = sorted(CAPABILITIES)
 MAX_GRANT_RESULT_BYTES = 1024 * 1024
 REVOCATION_LOOKBACK = timedelta(hours=1)
 
+# A poll response can be lost after core commits the dispatch, so an unfinished
+# delivery is leased, not final. The node answers a repeat without applying twice.
+GRANT_DELIVERY_LEASE = timedelta(seconds=60)
+
 PENDING_GRANT_TASKS = text(
-    "SELECT id, grant_id, op, grant_payload, grant_signature, nonce, created_at "
-    "FROM node_grant_task WHERE node_id = :node AND dispatched_at IS NULL "
+    "SELECT id, grant_id, op, grant_payload, grant_signature, nonce, dispatched_at "
+    "FROM node_grant_task WHERE node_id = :node "
+    "AND (dispatched_at IS NULL OR dispatched_at <= :lease_cutoff) "
     "AND completed_at IS NULL AND expires_at > :now AND NOT (op = 'apply' AND :halted) "
     "ORDER BY created_at, id LIMIT 10 FOR UPDATE SKIP LOCKED"
 )
@@ -328,7 +333,13 @@ def _grant_envelopes(session: Session, node: Node, now: datetime, key) -> list[d
     from athena.control import is_halted
 
     rows = session.execute(
-        PENDING_GRANT_TASKS, {"node": node.id, "now": now, "halted": is_halted(session)}
+        PENDING_GRANT_TASKS,
+        {
+            "node": node.id,
+            "now": now,
+            "lease_cutoff": now - GRANT_DELIVERY_LEASE,
+            "halted": is_halted(session),
+        },
     ).all()
     if not rows:
         return []
@@ -347,7 +358,7 @@ def _grant_envelopes(session: Session, node: Node, now: datetime, key) -> list[d
                         "grant_signature": row.grant_signature,
                     },
                     nonce=row.nonce.strip(),
-                    issued_at=row.created_at,
+                    issued_at=now,
                 ),
                 key,
             )
@@ -357,7 +368,12 @@ def _grant_envelopes(session: Session, node: Node, now: datetime, key) -> list[d
             actor=f"node:{node.id}",
             action="NODE_GRANT_DELIVERED",
             subject=f"node:{node.id}",
-            detail={"task_id": str(row.id), "grant_id": str(row.grant_id), "op": row.op},
+            detail={
+                "task_id": str(row.id),
+                "grant_id": str(row.grant_id),
+                "op": row.op,
+                "redelivery": row.dispatched_at is not None,
+            },
         )
     return envelopes
 

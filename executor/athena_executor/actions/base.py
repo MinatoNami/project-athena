@@ -17,10 +17,15 @@ class ActionRequest:
     context: ApplyContext | None = field(default=None, compare=False, repr=False)
 
 
+class HealthUnknown(Exception):
+    """The health check got no answer, which says nothing about the change."""
+
+
 class Action(ABC):
     name: ClassVar[str]
     reversible: ClassVar[bool] = True
     health_window: timedelta = timedelta(0)
+    health_interval: timedelta = timedelta(0)
 
     @abstractmethod
     def plan(self, request: ActionRequest) -> Any: ...
