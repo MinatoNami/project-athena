@@ -38,6 +38,7 @@ def virtual_patch_payload(
         "policy_name": parameters["policy_name"],
         "policy_version": parameters["policy_version"],
         "content_hash": parameters["content_hash"],
+        "replaces": parameters["replaces"],
         "document": parameters["document"],
         "node_id": str(sensor_node(target)),
         "grant_id": str(grant.payload.get("grant_id", "")),
@@ -70,7 +71,13 @@ class NodeVirtualPatches:
                 "the sensor policy targets another node than the grant"
             )
         signed = grant.parameters
-        for key in ("policy_id", "content_hash", "mode", "policy_version"):
+        for key in (
+            "policy_id",
+            "content_hash",
+            "mode",
+            "policy_version",
+            "replaces",
+        ):
             if signed.get(key) != payload.get(key):
                 raise NodeUnavailable(
                     f"the sensor policy {key} does not match the signed grant"
@@ -135,6 +142,7 @@ class SensorPolicyAction(Action):
             "policy_id": change["policy_id"],
             "policy_version": change["policy_version"],
             "content_hash": change["content_hash"],
+            "replaces": change["replaces"],
             "mode": change["mode"],
         }
 

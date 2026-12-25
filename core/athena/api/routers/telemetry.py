@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,10 @@ from athena.telemetry.service import (
 router = APIRouter(prefix="/telemetry", tags=["telemetry"])
 
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
+BODY_LIMITS = {
+    "/api/v1/telemetry/batches": MAX_UPLOAD_BYTES,
+    "/api/v1/telemetry/node/batches": MAX_UPLOAD_BYTES,
+}
 DEFAULT_LOOKBACK = timedelta(hours=24)
 
 
@@ -55,13 +59,9 @@ def _aware(value: datetime | None, default: datetime) -> datetime:
 @router.post("/batches", status_code=status.HTTP_202_ACCEPTED)
 def upload_batch(
     body: UploadBatch,
-    request: Request,
     principal: Principal = Depends(can_operate),
     session: Session = Depends(db),
 ) -> dict:
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "Telemetry batch too large")
     if body.source_id.startswith(NODE_SOURCE_PREFIX):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "Node sources are written by their node only"

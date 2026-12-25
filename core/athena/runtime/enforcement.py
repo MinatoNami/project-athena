@@ -20,7 +20,9 @@ from athena.runtime.validate import validate_policy
 PAYLOAD_VERSION = 1
 ACTIONS = {"apply": POLICY_APPLY, "remove": POLICY_REMOVE}
 OBSERVE_STATUSES = frozenset({"validated", "observing", "enforcing", "removed"})
-ENFORCE_STATUSES = frozenset({"observing"})
+# The status is the aggregate over all nodes, so another node may already enforce. Whether this
+# node observed the policy is checked separately.
+ENFORCE_STATUSES = frozenset({"observing", "enforcing"})
 REMOVE_STATUSES = frozenset({"observing", "enforcing"})
 APPLICABLE_STATUSES = OBSERVE_STATUSES
 MAX_ENFORCE_ACTIONS = 3
@@ -42,6 +44,7 @@ class VirtualPatchRequest(BaseModel):
     policy_version: int = Field(ge=1)
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     document: dict[str, Any]
+    replaces: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     node_id: uuid.UUID
     grant_id: uuid.UUID
     finding_id: uuid.UUID | None = None
@@ -63,6 +66,7 @@ class VirtualPatchRequest(BaseModel):
             "content_hash": self.content_hash,
             "mode": self.mode,
             "document": self.document,
+            "replaces": self.replaces,
         }
 
 
@@ -164,6 +168,7 @@ def grant_parameters(
     mode: Literal["observe", "enforce"] = "observe",
     document: Mapping[str, Any] | None = None,
     observed: bool = False,
+    replaces: str | None = None,
 ) -> dict[str, Any]:
     check_record(record)
     if operation == "remove":
@@ -195,6 +200,7 @@ def grant_parameters(
         "content_hash": t.content_hash(document),
         "mode": mode,
         "document": dict(document),
+        "replaces": replaces,
     }
 
 
@@ -207,9 +213,15 @@ def build_request(
     mode: Literal["observe", "enforce"] = "observe",
     document: Mapping[str, Any] | None = None,
     observed: bool = False,
+    replaces: str | None = None,
 ) -> VirtualPatchRequest:
     parameters = grant_parameters(
-        record, operation=operation, mode=mode, document=document, observed=observed
+        record,
+        operation=operation,
+        mode=mode,
+        document=document,
+        observed=observed,
+        replaces=replaces,
     )
     return VirtualPatchRequest(
         action=ACTIONS[operation],

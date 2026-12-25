@@ -274,3 +274,95 @@ def test_an_unsigned_or_tampered_node_push_is_refused(engine, node):
     replay = _client()
     assert replay.post(NODE_PATH, content=body, headers=headers).status_code == 202
     assert replay.post(NODE_PATH, content=body, headers=headers).status_code == 401
+
+
+UPLOAD_PATH = "/api/v1/telemetry/batches"
+
+
+@pytest.fixture
+def small_limit(monkeypatch):
+    from athena.api.routers import telemetry
+
+    for path in telemetry.BODY_LIMITS:
+        monkeypatch.setitem(telemetry.BODY_LIMITS, path, 4096)
+    return 4096
+
+
+def _oversized_record() -> bytes:
+    record = _exec(datetime.now(UTC), 40, cmd="x" * 5000)
+    return json.dumps({"source_id": "upload.big", "records": [record]}).encode()
+
+
+def _pieces(body: bytes, size: int = 1000):
+    for start in range(0, len(body), size):
+        yield body[start : start + size]
+
+
+def test_both_telemetry_routes_have_a_body_limit():
+    from athena.api.routers.telemetry import BODY_LIMITS
+
+    routes = create_app().openapi()["paths"]
+    assert set(BODY_LIMITS) == {UPLOAD_PATH, NODE_PATH}
+    assert all("post" in routes[path] for path in BODY_LIMITS)
+
+
+@pytest.mark.parametrize("idempotent", [False, True])
+def test_an_oversized_record_is_refused_with_or_without_a_declared_length(
+    people, small_limit, idempotent
+):
+    body = _oversized_record()
+    headers = {"Content-Type": "application/json"}
+    if idempotent:
+        headers["Idempotency-Key"] = uuid.uuid4().hex
+    client = _client(people["operator"][1])
+    declared = client.post(UPLOAD_PATH, content=body, headers=headers)
+    chunked = client.post(UPLOAD_PATH, content=_pieces(body), headers=headers)
+    assert "content-length" not in chunked.request.headers
+    assert (declared.status_code, chunked.status_code) == (413, 413)
+
+    small = {"source_id": "upload.small", "records": [_exec(datetime.now(UTC), 41)]}
+    allowed = client.post(UPLOAD_PATH, content=_pieces(json.dumps(small).encode()), headers=headers)
+    assert allowed.status_code == 202, allowed.text
+
+
+def test_an_oversized_signed_node_batch_is_refused(node, small_limit):
+    node_id, _, key = node
+    record = _exec(datetime.now(UTC), 42, cmd="x" * 5000)
+    body = json.dumps({"records": [record]}).encode()
+    for content in (body, _pieces(body)):
+        response = _client().post(NODE_PATH, content=content, headers=_signed(node_id, key, body))
+        assert response.status_code == 413
+
+
+@pytest.mark.parametrize("path", [UPLOAD_PATH, NODE_PATH])
+def test_an_endless_upload_is_cut_off_at_the_limit(small_limit, path):
+    import asyncio
+
+    read = 0
+    sent = []
+
+    async def receive():
+        nonlocal read
+        read += 1000
+        assert read <= small_limit + 1000, "kept reading past the limit"
+        return {"type": "http.request", "body": b"x" * 1000, "more_body": True}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(create_app()(scope, receive, send))
+    assert sent[0]["status"] == 413

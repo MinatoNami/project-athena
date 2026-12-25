@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from athena.approvals.sensor_plans import POLICY_APPLY, POLICY_REMOVE, SENSOR_ACTIONS
@@ -13,6 +13,7 @@ from athena.db.models import Node, RuntimePolicy
 from athena.runtime import tetragon as t
 from athena.runtime.enforcement import (
     ACTIONS,
+    ENFORCE_STATUSES,
     EnforcementUnavailable,
     enforcing_document,
     grant_parameters,
@@ -26,6 +27,7 @@ EXECUTOR_ACTOR = "executor"
 SWEEP_ACTOR = "system:worker"
 PRESENT = "present"
 ABSENT = "absent"
+SUPERSEDED = "superseded"
 WINDOW = "2 days"
 SEEN_WINDOW = "4 days"
 BATCH = 500
@@ -72,6 +74,31 @@ def node_states(session: Session, policy_id: uuid.UUID) -> dict[str, dict[str, A
 
 def node_state(session: Session, policy_id: uuid.UUID, node_id: uuid.UUID) -> dict | None:
     return node_states(session, policy_id).get(str(node_id))
+
+
+def _same_name(session: Session, policy: RuntimePolicy) -> Sequence[RuntimePolicy]:
+    return (
+        session.execute(
+            select(RuntimePolicy)
+            .where(RuntimePolicy.name == policy.name)
+            .order_by(RuntimePolicy.version)
+        )
+        .scalars()
+        .all()
+    )
+
+
+def deployed_on(
+    session: Session, policy: RuntimePolicy, node_id: uuid.UUID
+) -> tuple[RuntimePolicy, dict[str, Any]] | None:
+    """The version of this policy's name that holds the node's single slot for that name."""
+    held = [
+        (version, state)
+        for version in _same_name(session, policy)
+        if (state := node_state(session, version.id, node_id)) is not None
+        and state.get("state") == PRESENT
+    ]
+    return max(held, key=lambda entry: entry[1]["seq"], default=None)
 
 
 def observed_on(session: Session, policy: RuntimePolicy, node_id: uuid.UUID) -> bool:
@@ -128,6 +155,53 @@ def _settle(
     )
 
 
+def _restored(before: Mapping[str, Any] | None, node_id: str) -> dict[str, Any]:
+    state = {
+        "node_id": node_id,
+        "operation": "rollback",
+        "state": before.get("state") if before else ABSENT,
+        "mode": before.get("mode") if before else None,
+        "content_hash": before.get("content_hash") if before else None,
+    }
+    if before:
+        # The restored document came from this change, not from the one rolled back.
+        state["document_change_record"] = before.get("document_change_record") or before.get(
+            "change_record"
+        )
+    return state
+
+
+def _settle_other_versions(
+    session: Session, policy: RuntimePolicy, node_id: str, source_seq: int, change: str, kind: str
+) -> None:
+    for other in _same_name(session, policy):
+        if other.id == policy.id:
+            continue
+        if kind == "rollback":
+            history = deployment_history(session, other.id)
+            latest = next((e for e in reversed(history) if e.get("node_id") == node_id), None)
+            if (
+                latest is None
+                or latest.get("operation") != SUPERSEDED
+                or latest.get("change_record") != change
+            ):
+                continue
+            state = _restored(_previous_state(history, node_id, change), node_id)
+        else:
+            held = node_states(session, other.id).get(node_id)
+            if held is None or held.get("state") != PRESENT:
+                continue
+            state = {
+                "node_id": node_id,
+                "operation": SUPERSEDED,
+                "state": ABSENT,
+                "mode": None,
+                "content_hash": None,
+                "superseded_by": str(policy.id),
+            }
+        _settle(session, other, source_seq, change, state)
+
+
 def _observation(session: Session, row: Any) -> Mapping[str, Any] | None:
     detail = row.detail if isinstance(row.detail, Mapping) else {}
     if row.action == "CHANGE_APPLIED":
@@ -176,13 +250,7 @@ def record_deployments(session: Session) -> dict[str, int]:
         if row.action == "CHANGE_ROLLED_BACK":
             history = deployment_history(session, policy.id)
             before = _previous_state(history, node_id, change)
-            state = {
-                "node_id": node_id,
-                "operation": "rollback",
-                "state": before.get("state") if before else ABSENT,
-                "mode": before.get("mode") if before else None,
-                "content_hash": before.get("content_hash") if before else None,
-            }
+            state = _restored(before, node_id)
         else:
             removing = observation.get("operation") == "remove"
             state = {
@@ -194,12 +262,17 @@ def record_deployments(session: Session) -> dict[str, int]:
                 "policy_version": observation.get("policy_version"),
             }
         _settle(session, policy, row.seq, change, state)
+        if state["operation"] in ("apply", "rollback"):
+            _settle_other_versions(
+                session, policy, node_id, row.seq, change, str(state["operation"])
+            )
         counts["recorded"] += 1
     return counts
 
 
 def _deployed_document(session: Session, state: Mapping[str, Any]) -> dict[str, Any] | None:
-    change = str(state.get("change_record", "")).removeprefix("change_record:")
+    source = state.get("document_change_record") or state.get("change_record", "")
+    change = str(source).removeprefix("change_record:")
     try:
         record_id = uuid.UUID(change)
     except ValueError:
@@ -218,13 +291,18 @@ def deployment_parameters(
     node_id: uuid.UUID,
     operation: Literal["apply", "remove"],
     enforce_actions: Sequence[Mapping[str, Any]] = (),
+    replaces: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     node = session.get(Node, node_id)
     if node is None or node.revoked_at is not None:
         raise DeploymentRefused("the node is unknown or revoked")
     state = node_state(session, policy.id, node_id)
+    current = deployed_on(session, policy, node_id)
+    current_hash = current[1].get("content_hash") if current else None
     try:
         if operation == "remove":
+            if replaces is not None:
+                raise DeploymentRefused("removal replaces nothing")
             if enforce_actions:
                 raise DeploymentRefused("removal takes no enforcing actions")
             if state is None or state.get("state") != PRESENT:
@@ -242,11 +320,24 @@ def deployment_parameters(
                 mode="enforce",
                 document=enforcing_document(policy.document, enforce_actions),
                 observed=observed_on(session, policy, node_id),
+                replaces=current_hash,
             )
+            if replaces not in (None, current_hash):
+                raise DeploymentRefused("the policy named in replaces is not on that node")
         else:
             if state is not None and state.get("state") == PRESENT:
                 raise DeploymentRefused("the policy is already deployed on that node")
-            parameters = grant_parameters(policy, operation="apply", mode="observe")
+            if replaces != current_hash:
+                if current is None:
+                    raise DeploymentRefused("no version of this policy is on that node to replace")
+                raise DeploymentRefused(
+                    f"version {current[0].version} of this policy is deployed on that node "
+                    f"({current[1].get('mode')}); to replace it, send its content_hash "
+                    f"{current_hash} as replaces"
+                )
+            parameters = grant_parameters(
+                policy, operation="apply", mode="observe", replaces=replaces
+            )
     except EnforcementUnavailable as exc:
         raise DeploymentRefused(str(exc)) from exc
     return ACTIONS[operation], parameters
@@ -275,8 +366,11 @@ def staleness(session: Session, change: Any) -> str | None:
         if not present or state.get("content_hash") != parameters.get("content_hash"):
             return "the policy on that node is no longer the version this request removes"
         return None
+    current = deployed_on(session, policy, node_id)
+    if parameters.get("replaces") != (current[1].get("content_hash") if current else None):
+        return "the policy on that node is no longer the one this request replaces"
     if change.action == POLICY_APPLY and mode == "enforce":
-        if policy.status != OBSERVING or not observed_on(session, policy, node_id):
+        if policy.status not in ENFORCE_STATUSES or not observed_on(session, policy, node_id):
             return "enforcement needs the policy observing on that node first"
         return None
     if policy.status not in (VALIDATED, OBSERVING, ENFORCING, REMOVED):

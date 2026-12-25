@@ -179,6 +179,7 @@ def test_the_sensor_actions_have_deterministic_dry_runs():
         "content_hash": generated.content_hash,
         "mode": "observe",
         "document": generated.document,
+        "replaces": None,
     }
     target = f"node:{uuid.uuid4()}"
     plan, digest = dry_run(POLICY_APPLY, target, parameters)
@@ -298,6 +299,104 @@ def test_observe_then_enforce_then_remove_runs_through_approvals(engine, people,
     assert listed.status_code == 200
     assert listed.json()["status"] == "enforcing"
     assert listed.json()["nodes"][0]["state"] == "present"
+
+
+@pytest.fixture
+def second_node(engine):
+    node_id = uuid.uuid4()
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO node (id, display_name, public_key, capabilities) "
+                "VALUES (:id, 'tetragon-host-2', :key, '[]'::jsonb)"
+            ),
+            {"id": node_id, "key": secrets.token_bytes(32)},
+        )
+    yield node_id
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM node WHERE id = :id"), {"id": node_id})
+
+
+def _validated(operator, name: str, path: str) -> dict:
+    created = operator.post(
+        "/api/v1/runtime-policies",
+        json={"spec": {"type": "protect_file", "path": path, "name": name}},
+    ).json()
+    operator.post(f"/api/v1/runtime-policies/{created['id']}/validate")
+    return created
+
+
+def _deploy(engine, operator, policy_id, node_id, **body) -> dict:
+    response = _request(operator, policy_id, node_id, **body)
+    assert response.status_code == 201, response.text
+    change = _change(engine, response.json())
+    assert _refusal(engine, change["id"]).code == "recommend_only"
+    _applied(engine, change)
+    _sweep(engine)
+    return change
+
+
+def _status(engine, policy_id: str) -> str:
+    with Session(engine) as s:
+        return s.get(RuntimePolicy, uuid.UUID(policy_id)).status
+
+
+def test_a_policy_observed_on_two_nodes_can_enforce_on_both(engine, people, node, second_node):
+    operator = _client(people["operator"][1])
+    policy_id = _validated(operator, _unique("vp"), "/etc/shadow")["id"]
+    _deploy(engine, operator, policy_id, node)
+    _deploy(engine, operator, policy_id, node, enforce_actions=SIGKILL)
+    assert _status(engine, policy_id) == "enforcing"
+
+    unobserved = _request(operator, policy_id, second_node, enforce_actions=SIGKILL)
+    assert unobserved.status_code == 409 and "observing on this node first" in unobserved.text
+    _deploy(engine, operator, policy_id, second_node)
+    _deploy(engine, operator, policy_id, second_node, enforce_actions=SIGKILL)
+    with Session(engine) as s:
+        states = node_states(s, uuid.UUID(policy_id))
+    assert {states[str(n)]["mode"] for n in (node, second_node)} == {"enforce"}
+
+
+def test_a_new_version_replaces_a_deployed_one_only_when_it_names_it(engine, people, node):
+    operator = _client(people["operator"][1])
+    name = _unique("vp")
+    first = _validated(operator, name, "/etc/shadow")
+    early = _validated(operator, name, "/etc/gshadow")
+    assert (first["version"], early["version"]) == (1, 2)
+    stale = _change(engine, _request(operator, early["id"], node).json())
+    assert stale["replaces"] is None
+
+    assert _deploy(engine, operator, first["id"], node)["replaces"] is None
+    enforced = _deploy(engine, operator, first["id"], node, enforce_actions=SIGKILL)
+    assert enforced["replaces"] == first["content_hash"]
+    assert _refusal(engine, stale["id"]).code == "stale"
+
+    silent = _request(operator, early["id"], node)
+    assert silent.status_code == 409 and "version 1" in silent.text
+    assert enforced["content_hash"] in silent.text
+    wrong = _request(operator, early["id"], node, replaces=first["content_hash"])
+    assert wrong.status_code == 409
+
+    replaced = _deploy(engine, operator, early["id"], node, replaces=enforced["content_hash"])
+    assert replaced["replaces"] == enforced["content_hash"]
+    assert (_status(engine, first["id"]), _status(engine, early["id"])) == ("removed", "observing")
+    with Session(engine) as s:
+        old = node_states(s, uuid.UUID(first["id"]))[str(node)]
+    assert (old["state"], old["operation"], old["superseded_by"]) == (
+        "absent",
+        "superseded",
+        early["id"],
+    )
+    assert _request(operator, first["id"], node, operation="remove").status_code == 409
+
+    _executor_event(engine, replaced["id"], POLICY_APPLY, {}, kind="ROLLED_BACK")
+    _sweep(engine)
+    assert (_status(engine, first["id"]), _status(engine, early["id"])) == ("enforcing", "removed")
+    removal = _deploy(engine, operator, first["id"], node, operation="remove")
+    assert removal["content_hash"] == enforced["content_hash"]
+    assert _status(engine, first["id"]) == "removed"
+    nothing = _request(operator, early["id"], node, replaces=enforced["content_hash"])
+    assert nothing.status_code == 409 and "to replace" in nothing.text
 
 
 def test_a_revoked_or_unknown_node_cannot_receive_a_policy(engine, people, node):

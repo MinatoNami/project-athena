@@ -67,6 +67,7 @@ def parameters(doc: dict[str, Any] | None = None, mode: str = "observe") -> dict
         "content_hash": hashlib.sha256(canonical_document(doc)).hexdigest(),
         "mode": mode,
         "document": doc,
+        "replaces": None,
     }
 
 
@@ -149,6 +150,7 @@ def test_the_plan_refuses_a_tampered_or_misshapen_request():
         (f"node:{NODE}", {**params, "policy_version": True}, "positive"),
         (f"node:{NODE}", {**params, "policy_name": "other"}, "metadata.name"),
         (f"node:{NODE}", {**params, "mode": "audit"}, "mode"),
+        (f"node:{NODE}", {**params, "replaces": "x"}, "replaces"),
         (f"node:{NODE}", {**params, "policy_id": "x"}, "UUID"),
     ]
     for target, bad, match in cases:
@@ -158,6 +160,14 @@ def test_the_plan_refuses_a_tampered_or_misshapen_request():
     namespaced["kind"] = "TracingPolicyNamespaced"
     with pytest.raises(SensorPlanError, match="cluster-scoped"):
         sensor_plan(POLICY_APPLY, f"node:{NODE}", parameters(namespaced))
+
+
+def test_the_plan_shows_what_an_apply_replaces_and_a_remove_replaces_nothing():
+    params = {**parameters(), "replaces": "a" * 64}
+    plan = sensor_plan(POLICY_APPLY, f"node:{NODE}", params)
+    assert plan["change"]["replaces"] == "a" * 64
+    with pytest.raises(SensorPlanError, match="only an apply"):
+        sensor_plan(POLICY_REMOVE, f"node:{NODE}", params)
 
 
 def test_the_content_hash_matches_core_canonical_json():

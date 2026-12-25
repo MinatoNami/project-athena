@@ -117,6 +117,7 @@ func policyParamsFor(t *testing.T, doc map[string]any, mode string) map[string]a
 	return map[string]any{
 		"policy_id": testPolicyID, "policy_name": "athena-block-exec", "policy_version": 1,
 		"content_hash": digestOf(canonical.Bytes()), "mode": mode, "document": doc,
+		"replaces": nil,
 	}
 }
 
@@ -252,6 +253,11 @@ func TestPolicyApplyRefusesTamperingAndEnforcementInObserveMode(t *testing.T) {
 			p["shell"] = "x"
 			return p
 		},
+		"replaces must": func() map[string]any {
+			p := policyParamsFor(t, policyDocument(), "observe")
+			p["replaces"] = "x"
+			return p
+		},
 		"cluster-scoped": func() map[string]any {
 			doc := policyDocument()
 			doc["kind"] = "TracingPolicyNamespaced"
@@ -303,5 +309,57 @@ func TestPolicyApplyRefusesWithoutTetraOrAForeignLoadedPolicy(t *testing.T) {
 	payload, sig = r.grant(ActionSensorPolicyApply, params, nil)
 	if resp := r.do(OpApply, payload, sig); resp.Status != StatusRefused || !strings.Contains(resp.Reason, "not from Athena") {
 		t.Fatalf("foreign policy: %+v", resp)
+	}
+}
+
+func TestPolicyApplyReplacesOnlyTheHashTheGrantNames(t *testing.T) {
+	r, _, dir := tetraRig(t)
+	path := filepath.Join(dir, "athena-athena-block-exec.yaml")
+	onDisk := func() any {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return digestOf(content)
+	}
+	first := policyParamsFor(t, policyDocument("Post", "Sigkill"), "enforce")
+	second := policyParamsFor(t, policyDocument(), "observe")
+
+	first["replaces"] = second["content_hash"]
+	payload, sig := r.grant(ActionSensorPolicyApply, first, nil)
+	if resp := r.do(OpApply, payload, sig); resp.Status != StatusRefused {
+		t.Fatalf("replace with nothing installed: %+v", resp)
+	}
+	first["replaces"] = nil
+	payload, sig = r.grant(ActionSensorPolicyApply, first, nil)
+	if resp := r.do(OpApply, payload, sig); resp.Status != StatusVerified {
+		t.Fatalf("apply: %+v", resp)
+	}
+
+	for _, replaces := range []any{nil, strings.Repeat("0", 64)} {
+		second["replaces"] = replaces
+		payload, sig = r.grant(ActionSensorPolicyApply, second, nil)
+		resp := r.do(OpApply, payload, sig)
+		if resp.Status != StatusRefused || !strings.Contains(resp.Reason, "not the one the grant replaces") {
+			t.Fatalf("replaces %v: %+v", replaces, resp)
+		}
+		if onDisk() != first["content_hash"] {
+			t.Fatal("a refused apply changed the policy")
+		}
+	}
+
+	second["replaces"] = first["content_hash"]
+	payload, sig = r.grant(ActionSensorPolicyApply, second, nil)
+	if resp := r.do(OpApply, payload, sig); resp.Status != StatusVerified || onDisk() != second["content_hash"] {
+		t.Fatalf("named replacement: %+v", resp)
+	}
+	if resp := r.do(OpRollback, payload, sig); resp.Status != StatusRolledBack || onDisk() != first["content_hash"] {
+		t.Fatalf("rollback: %+v", resp)
+	}
+
+	second["replaces"] = first["content_hash"]
+	payload, sig = r.grant(ActionSensorPolicyRemove, second, nil)
+	if resp := r.do(OpApply, payload, sig); resp.Status != StatusRefused || !strings.Contains(resp.Reason, "only an apply") {
+		t.Fatalf("remove with replaces: %+v", resp)
 	}
 }
