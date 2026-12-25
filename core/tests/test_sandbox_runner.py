@@ -221,7 +221,7 @@ def test_a_job_directory_mount_reaches_docker_as_a_volume_subpath():
     )
     received = spec_from_wire(spec_to_wire(spec, SETTINGS), SETTINGS)
     assert received == spec
-    args = docker_arguments(received, network="none")
+    args = docker_arguments(received, name="athena-sandbox-x", network="none")
     assert "-v" not in args
     assert [args[i + 1] for i, a in enumerate(args) if a == "--mount"] == [
         f"type=volume,source=athena-work,target=/work/{JOB},volume-subpath={JOB},readonly",
