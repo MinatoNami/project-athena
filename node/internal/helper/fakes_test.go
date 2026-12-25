@@ -15,6 +15,8 @@ type fakeRunner struct {
 	tableUp   bool
 	chains    []string
 	units     map[string]*unitState
+	aliases   map[string]string
+	onShow    func()
 	pkgVer    string
 	pkgHeld   bool
 	failOn    string
@@ -145,14 +147,22 @@ func (f *fakeRunner) nft(args []string) (string, error) {
 
 func (f *fakeRunner) systemctl(args []string) (string, error) {
 	unit := args[len(args)-1]
+	if args[0] == "show" && f.onShow != nil {
+		defer f.onShow()
+	}
+	names := []string{unit}
+	if id, ok := f.aliases[unit]; ok {
+		names = []string{id, unit}
+		unit = id
+	}
 	st, ok := f.units[unit]
 	if !ok {
 		st = &unitState{LoadState: "not-found", ActiveState: "inactive", UnitFileState: ""}
 	}
 	switch args[0] {
 	case "show":
-		return fmt.Sprintf("LoadState=%s\nActiveState=%s\nUnitFileState=%s\n",
-			st.LoadState, st.ActiveState, st.UnitFileState), nil
+		return fmt.Sprintf("Id=%s\nNames=%s\nLoadState=%s\nActiveState=%s\nUnitFileState=%s\n",
+			unit, strings.Join(names, " "), st.LoadState, st.ActiveState, st.UnitFileState), nil
 	case "stop":
 		st.ActiveState = "inactive"
 	case "start":

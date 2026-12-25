@@ -77,7 +77,7 @@ sudo ./install-node.sh --core https://athena.example --token <token> \
 | Action | What the helper does | Refuses | Inverse |
 |---|---|---|---|
 | `host.firewall_block`, `indicator.block` | adds a `drop` rule to its own nftables table `inet athena_helper` (`input`, `output` or both) | Athena's core host (from the agent's core URL, resolved at apply time; fail closed), extra `protected_hosts`, loopback, networks wider than /8 or /16 | deletes the rule by handle |
-| `host.service_stop` | `systemctl stop` and optionally `disable` | sshd/ssh, the agent, the helper, docker, containerd, dbus, polkit, networking, `systemd-*`, `getty@*`, extra `protected_units` | `enable` and `start` back to the snapshot |
+| `host.service_stop` | `systemctl stop` and optionally `disable` | sshd/ssh, the agent, the helper, docker, containerd, dbus, polkit, networking, `systemd-*`, `getty@*`, extra `protected_units`, and any alias of these | `enable` and `start` back to the snapshot |
 | `host.container_isolate` | disconnects the container from every network via the Docker API socket | containers named `athena*`, compose project `athena`, `org.athena.*` labels, host-network containers, extra `protected_containers` | reconnects each network with its aliases and IPAM config |
 | `host.package_pin` | `apt-get install pkg=ver` and `apt-mark hold`, or `dnf -y install pkg-ver` | packages that are not installed | unhold, and reinstall the previous version only if the grant says `reinstall_previous` |
 

@@ -509,8 +509,8 @@ func TestServiceStopAndDisableWithItsInverse(t *testing.T) {
 	r := newRig(t)
 	payload, sig := r.grant(ActionServiceStop, service("nginx.service", true), nil)
 	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
-	show := "systemctl show --property=LoadState,ActiveState,UnitFileState -- nginx.service"
-	want := []string{show, "systemctl stop -- nginx.service", "systemctl disable -- nginx.service", show}
+	show := "systemctl show --property=Id,Names,LoadState,ActiveState,UnitFileState -- nginx.service"
+	want := []string{show, show, show, "systemctl stop -- nginx.service", "systemctl disable -- nginx.service", show}
 	if got := r.run.argv(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("argv:\n got %q\nwant %q", got, want)
 	}
@@ -538,6 +538,69 @@ func TestProtectedUnitsAreRefused(t *testing.T) {
 	}
 	if len(r.run.calls) != 0 {
 		t.Fatalf("touched a protected unit: %v", r.run.argv())
+	}
+}
+
+func changedUnits(r *rig) []string {
+	var changed []string
+	for _, line := range r.run.argv() {
+		if !strings.HasPrefix(line, "systemctl show ") {
+			changed = append(changed, line)
+		}
+	}
+	return changed
+}
+
+func TestAnAliasOfAProtectedUnitIsRefused(t *testing.T) {
+	r := newRig(t)
+	r.helper.Verbs[ActionServiceStop].(*Services).Extra = []string{"postgresql.service"}
+	r.run.aliases = map[string]string{}
+	for alias, unit := range map[string]string{
+		"remote-login.service": "sshd.service",
+		"fleet.service":        "athena-node.service",
+		"db.service":           "postgresql.service",
+	} {
+		r.run.units[unit] = &unitState{LoadState: "loaded", ActiveState: "active", UnitFileState: "enabled"}
+		r.run.aliases[alias] = unit
+		payload, sig := r.grant(ActionServiceStop, service(alias, true), nil)
+		expectStatus(t, r.do(OpApply, payload, sig), StatusRefused, unit+", which is on the protected list")
+	}
+	if changed := changedUnits(r); len(changed) != 0 {
+		t.Fatalf("changed a protected unit: %q", changed)
+	}
+}
+
+func TestAnAliasThatMovesToAProtectedUnitIsNotFollowed(t *testing.T) {
+	r := newRig(t)
+	r.run.units["sshd.service"] = &unitState{LoadState: "loaded", ActiveState: "active", UnitFileState: "enabled"}
+	r.run.aliases = map[string]string{"web.service": "nginx.service"}
+	r.run.onShow = func() { r.run.aliases["web.service"] = "sshd.service" }
+	payload, sig := r.grant(ActionServiceStop, service("web.service", false), nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusRolledBack, "protected list")
+	if st := r.run.units["sshd.service"]; st.ActiveState != "active" {
+		t.Fatal("stopped the protected unit")
+	}
+	for _, line := range changedUnits(r) {
+		if strings.Contains(line, " stop ") {
+			t.Fatalf("stopped a unit after its alias moved: %q", line)
+		}
+	}
+}
+
+func TestAnAllowedAliasIsStoppedAndRestoredByItsCanonicalName(t *testing.T) {
+	r := newRig(t)
+	r.run.aliases = map[string]string{"web.service": "nginx.service"}
+	payload, sig := r.grant(ActionServiceStop, service("web.service", true), nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
+	delete(r.run.aliases, "web.service")
+	expectStatus(t, r.do(OpVerify, payload, sig), StatusVerified, "")
+	expectStatus(t, r.do(OpRollback, payload, sig), StatusRolledBack, "")
+	want := []string{
+		"systemctl stop -- nginx.service", "systemctl disable -- nginx.service",
+		"systemctl enable -- nginx.service", "systemctl start -- nginx.service",
+	}
+	if got := changedUnits(r); !reflect.DeepEqual(got, want) {
+		t.Fatalf("argv:\n got %q\nwant %q", got, want)
 	}
 }
 
