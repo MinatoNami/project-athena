@@ -31,7 +31,7 @@ SPEC_KEYS = frozenset(
         "tmpfs_size",
     }
 )
-MOUNT_KEYS = frozenset({"volume", "target", "read_only"})
+MOUNT_KEYS = frozenset({"volume", "target", "read_only", "subpath"})
 EGRESS_KEYS = frozenset({"purpose", "subject", "destinations"})
 DESTINATION_KEYS = frozenset({"host", "port", "internal"})
 PULL_KEYS = frozenset({"image"})
@@ -53,6 +53,7 @@ PINNED_IMAGE = re.compile(
 _SIZE = re.compile(r"^([1-9][0-9]{0,6})([mg])$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _MOUNT_TARGET = re.compile(r"^/[a-z][a-z0-9_-]{0,31}$")
+_JOB_DIRECTORY = re.compile(r"^checkout-[0-9a-f]{12}(?:-deps)?$")
 _VOLUME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 RESERVED_TARGETS = frozenset(
     {
@@ -94,7 +95,13 @@ def spec_to_wire(spec: SandboxSpec, settings: Settings) -> dict[str, Any]:
         "image": spec.image,
         "command": list(spec.command),
         "mounts": [
-            {"volume": m.volume, "target": m.target, "read_only": m.read_only} for m in spec.mounts
+            {
+                "volume": m.volume,
+                "target": m.target,
+                "read_only": m.read_only,
+                "subpath": m.subpath,
+            }
+            for m in spec.mounts
         ],
         "network": declared_network(spec, settings),
         "egress": None
@@ -212,21 +219,33 @@ def _mounts(value: Any, settings: Settings) -> list[Mount]:
     for raw in value:
         entry = _keys(raw, MOUNT_KEYS, "mount")
         if set(entry) != MOUNT_KEYS:
-            raise SpecRefused("a mount names its volume, target and read_only")
+            raise SpecRefused("a mount names its volume, target, read_only and subpath")
         volume = _text(entry["volume"], "mount volume", limit=64)
         if not _VOLUME.fullmatch(volume) or volume != settings.work_volume:
             raise SpecRefused(
                 f"mount {volume!r} is not the scan work volume; host paths and other "
                 "volumes are never mounted"
             )
-        target = _text(entry["target"], "mount target", limit=33)
-        if not _MOUNT_TARGET.fullmatch(target) or target in RESERVED_TARGETS:
+        subpath = entry["subpath"]
+        target = _text(entry["target"], "mount target", limit=64)
+        if subpath is not None:
+            subpath = _text(subpath, "mount subpath", limit=64)
+            if not _JOB_DIRECTORY.fullmatch(subpath):
+                raise SpecRefused(f"mount subpath {subpath!r} is not one job's directory")
+            if target != f"/work/{subpath}":
+                raise SpecRefused(f"mount target {target!r} is not allowed for a job directory")
+        elif not _MOUNT_TARGET.fullmatch(target) or target in RESERVED_TARGETS:
             raise SpecRefused(f"mount target {target!r} is not allowed")
         if target in targets:
             raise SpecRefused(f"mount target {target} is used twice")
         targets.add(target)
         mounts.append(
-            Mount(volume=volume, target=target, read_only=_bool(entry["read_only"], "read_only"))
+            Mount(
+                volume=volume,
+                target=target,
+                read_only=_bool(entry["read_only"], "read_only"),
+                subpath=subpath,
+            )
         )
     return mounts
 

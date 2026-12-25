@@ -49,7 +49,8 @@ class FakeForge:
                 if fake.status != 200 or items is None:
                     body, status = b'{"message": "no"}', fake.status if fake.status != 200 else 404
                 else:
-                    chunk = items[(page - 1) * 100 : page * 100]
+                    whole = isinstance(items, dict)
+                    chunk = items if whole else items[(page - 1) * 100 : page * 100]
                     body, status = json.dumps(chunk).encode(), 200
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -236,3 +237,95 @@ def test_the_patch_job_uses_the_configured_reader(monkeypatch, tmp_path):
     assert isinstance(patch_jobs.forge_reader(), ForgeClient)
     monkeypatch.setattr(config, "_settings", config.Settings(forge_read_token_file=None))
     assert patch_jobs.forge_reader() is None
+
+
+MERGE, LATER = "a" * 40, "b" * 40
+
+
+def _reader(fake) -> ForgeClient:
+    return ForgeClient(HOSTS, TOKEN, transport=fake.transport())
+
+
+def _github_pull(**override):
+    return {
+        "number": 7,
+        "state": "open",
+        "merged": False,
+        "merged_at": None,
+        # GitHub fills this with a test merge while the pull request is open.
+        "merge_commit_sha": MERGE,
+        "html_url": "https://github.com/acme/app/pull/7",
+        "head": {"ref": "athena/npm/x"},
+        "base": {"ref": "main"},
+        **override,
+    }
+
+
+def test_a_github_pull_request_is_merged_only_when_the_forge_says_so(fake):
+    path = "/repos/acme/app/pulls/7"
+    client = _reader(fake)
+
+    fake.routes[path] = _github_pull()
+    found = client.pull_request("github.com/acme/app", 7)
+    assert (found.state, found.merge_commit, found.merged) == ("open", None, False)
+
+    fake.routes[path] = _github_pull(state="closed")
+    assert client.pull_request("github.com/acme/app", 7).state == "closed"
+
+    merged = {"state": "closed", "merged": True, "merged_at": "2026-12-21T12:00:00Z"}
+    fake.routes[path] = _github_pull(**merged)
+    found = client.pull_request("github.com/acme/app", 7)
+    assert (found.merged, found.merge_commit, found.base_branch) == (True, MERGE, "main")
+    assert found.merged_at.isoformat() == "2026-12-21T12:00:00+00:00"
+
+    for broken in ({"merge_commit_sha": None}, {"number": 8}, {"merged_at": None}, {"head": None}):
+        fake.routes[path] = _github_pull(**{**merged, **broken})
+        with pytest.raises(ForgeUnavailable):
+            client.pull_request("github.com/acme/app", 7)
+
+
+@pytest.mark.parametrize(
+    ("commits", "expected"),
+    [
+        ({"merge_commit_sha": MERGE, "sha": LATER}, MERGE),
+        ({"merge_commit_sha": None, "squash_commit_sha": MERGE, "sha": LATER}, MERGE),
+        ({"merge_commit_sha": None, "squash_commit_sha": None, "sha": LATER}, LATER),
+    ],
+)
+def test_a_gitlab_merge_request_names_the_commit_that_landed(fake, commits, expected):
+    fake.routes["/api/v4/projects/group%2Fapp/merge_requests/7"] = {
+        "iid": 7,
+        "state": "merged",
+        "merged_at": "2026-12-21T12:00:00.000Z",
+        "source_branch": "athena/npm/x",
+        "target_branch": "main",
+        **commits,
+    }
+    found = _reader(fake).pull_request("gitlab.example.com/group/app", 7)
+    assert (found.merged, found.merge_commit) == (True, expected)
+
+
+@pytest.mark.parametrize(
+    ("status", "contained"),
+    [("ahead", True), ("identical", True), ("behind", False), ("diverged", False)],
+)
+def test_github_ancestry_comes_from_the_comparison(fake, status, contained):
+    fake.routes[f"/repos/acme/app/compare/{MERGE}...{LATER}"] = {"status": status}
+    assert _reader(fake).contains("github.com/acme/app", MERGE, LATER) is contained
+
+
+@pytest.mark.parametrize(("base", "contained"), [(MERGE, True), ("c" * 40, False)])
+def test_gitlab_ancestry_comes_from_the_merge_base(fake, base, contained):
+    fake.routes["/api/v4/projects/group%2Fapp/repository/merge_base"] = {"id": base}
+    client = _reader(fake)
+    assert client.contains("gitlab.example.com/group/app", MERGE, LATER) is contained
+
+
+def test_ancestry_needs_full_commits_and_a_readable_forge(fake):
+    client = _reader(fake)
+    assert client.contains("github.com/acme/app", MERGE, MERGE) is True
+    assert fake.seen == []
+    with pytest.raises(ForgeUnavailable, match="full commit"):
+        client.contains("github.com/acme/app", MERGE, "abc1234")
+    with pytest.raises(ForgeUnavailable, match="answered 404"):
+        client.contains("github.com/acme/app", MERGE, LATER)

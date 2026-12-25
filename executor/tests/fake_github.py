@@ -110,6 +110,30 @@ class FakeGitHub:
     def open_pulls(self) -> list[dict[str, Any]]:
         return [p for p in self.pulls if p["state"] == "open"]
 
+    def merge(self, number: int, *, delete_branch: bool = False) -> str:
+        """Merge a pull request on the forge, as a person would."""
+        pull = self.pulls[number - 1]
+        base, head = pull["base"]["ref"], pull["head"]["sha"]
+        sha = self._commit(self.commits[head]["tree"], [self.refs[base], head], "merge")
+        self.refs[base] = sha
+        pull.update(
+            state="closed", merged=True, merged_at="2026-12-21T12:00:00Z", merge_commit_sha=sha
+        )
+        if delete_branch:
+            del self.refs[pull["head"]["ref"]]
+        return sha
+
+    def descends(self, commit: str, ancestor: str) -> bool:
+        seen, todo = set(), [commit]
+        while todo:
+            sha = todo.pop()
+            if sha == ancestor:
+                return True
+            if sha not in seen:
+                seen.add(sha)
+                todo += self.commits[sha]["parents"]
+        return False
+
     def _commit_json(self, sha: str) -> dict[str, Any]:
         commit = self.commits[sha]
         return {
@@ -233,7 +257,7 @@ class FakeGitHub:
             found = [
                 p
                 for p in self.pulls
-                if p["state"] == query.get("state", "open")
+                if query.get("state", "open") in ("all", p["state"])
                 and (not branch or (owner == self.owner and p["head"]["ref"] == branch))
             ]
             return 200, found
@@ -248,12 +272,26 @@ class FakeGitHub:
                 "state": "open",
                 "title": body["title"],
                 "body": body["body"],
+                "merged": False,
+                "merged_at": None,
+                "merge_commit_sha": None,
                 "html_url": f"https://github.com/{self.owner}/{self.repo}/pull/{number}",
                 "head": {"ref": body["head"], "sha": self.refs[body["head"]]},
                 "base": {"ref": body["base"]},
             }
             self.pulls.append(pull)
             return 201, pull
+        if method == "GET" and (m := re.fullmatch(r"/pulls/(\d+)", path)):
+            found = [p for p in self.pulls if p["number"] == int(m[1])]
+            return (200, found[0]) if found else (404, None)
+        if method == "GET" and (m := re.fullmatch(r"/compare/(\w{40})\.\.\.(\w{40})", path)):
+            if m[1] not in self.commits or m[2] not in self.commits:
+                return 404, None
+            if m[1] == m[2]:
+                return 200, {"status": "identical"}
+            if self.descends(m[2], m[1]):
+                return 200, {"status": "ahead"}
+            return 200, {"status": "behind" if self.descends(m[1], m[2]) else "diverged"}
         if method == "PATCH" and (m := re.fullmatch(r"/pulls/(\d+)", path)):
             for pull in self.pulls:
                 if pull["number"] == int(m[1]):

@@ -29,6 +29,7 @@ from athena.workers import (
     repository,  # noqa: F401
     rescore,  # noqa: F401
     suppression_jobs,  # noqa: F401
+    verify_jobs,  # noqa: F401
 )
 
 log = structlog.get_logger(__name__)

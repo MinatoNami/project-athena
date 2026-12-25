@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -9,6 +10,7 @@ from typing import Any
 import structlog
 from sqlalchemy import text
 
+from athena.approvals.locks import executor_lock_parts
 from athena.config import get_settings
 from athena.scanners.egress import HTTPS_PORT, Destination, EgressPolicyError, split_host_port
 from athena.scanners.egress_ledger import RunGrant
@@ -16,7 +18,13 @@ from athena.scanners.egress_proxy import EgressProxy
 
 log = structlog.get_logger(__name__)
 
-APPLYING_GRANT = text("SELECT parameters FROM approval_grant WHERE id = :id AND state = 'applying'")
+ACTIVE_GRANT = text(
+    "SELECT parameters FROM approval_grant WHERE id = :id AND (state = 'applying' "
+    "OR (state = 'consumed' AND rollback_started_at IS NOT NULL AND EXISTS ("
+    "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 "
+    "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+    "AND classid::bigint = :high AND objid::bigint = :low)))"
+)
 OPEN_CONNECTION = text(
     "INSERT INTO executor_egress_connection "
     "(grant_id, method, host, port, address, allowed, reason, closed_at) "
@@ -46,15 +54,28 @@ def grant_destinations(parameters: Any) -> tuple[Destination, ...]:
 
 
 class GrantEgressLedger:
+    """Permit egress while a claim is applying, or while its executor runs a rollback.
+
+    A rollback is live only while the executor that marked it still holds the grant's session
+    lock, so a mark left behind by a crash opens nothing. The proxy re-reads this for every
+    open connection, which ends the connection when the claim or rollback does. A claim has no
+    end time of its own, hence the unbounded `seconds_left`.
+    """
+
     def active_grant(self, run_id: uuid.UUID) -> RunGrant | None:
         from athena.db.base import session_scope
 
         with session_scope() as session:
-            parameters = session.execute(APPLYING_GRANT, {"id": run_id}).scalar_one_or_none()
+            high, low = executor_lock_parts(run_id)
+            parameters = session.execute(
+                ACTIVE_GRANT, {"id": run_id, "high": high, "low": low}
+            ).scalar_one_or_none()
             found = parameters is not None
         if not found:
             return None
-        return RunGrant(run_id=run_id, destinations=grant_destinations(parameters))
+        return RunGrant(
+            run_id=run_id, destinations=grant_destinations(parameters), seconds_left=math.inf
+        )
 
     def connection_opened(
         self,

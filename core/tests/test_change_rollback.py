@@ -728,7 +728,7 @@ def test_the_guard_sets_a_window_once_and_a_rollback_request_once(
         (EXECUTOR, "UPDATE change_record SET attention_notified_at = now()"),
         (EXECUTOR, "UPDATE change_record SET rollback_reason = 'x'"),
         (EXECUTOR, "SELECT requested_by FROM approval_proposal LIMIT 1"),
-        (EXECUTOR, "SELECT level FROM action_autonomy LIMIT 1"),
+        (EXECUTOR, "SELECT updated_by FROM action_autonomy LIMIT 1"),
         (EXECUTOR, "SELECT 1 FROM verification_run LIMIT 1"),
         (API, "UPDATE change_record SET health_state = 'passed'"),
         (API, "UPDATE change_record SET attention_notified_at = now()"),

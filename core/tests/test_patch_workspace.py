@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +17,13 @@ from athena.remediation import workspace as ws
 from athena.remediation.dedupe import OpenPullRequest
 from athena.remediation.upgrade import ManifestEdit, Upgrade
 from athena.scanners import git as git_scanner
-from athena.scanners.sandbox import NO_NETWORK, SandboxResult, SandboxSpec
+from athena.scanners.sandbox import (
+    NO_NETWORK,
+    Mount,
+    SandboxResult,
+    SandboxSpec,
+    run_locally,
+)
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "fixture",
@@ -597,3 +606,131 @@ def test_pull_request_text_names_the_upgrade_in_a_dedupe_readable_title():
     assert title_target(title) == LODASH.to_version
     assert LODASH.package in title
     assert "finding `f-1`" in ws.pull_request_body(LODASH, "f-1")
+
+
+def _job_only(spec: SandboxSpec) -> str:
+    """The one job directory a sandbox sees; fails if it sees anything else on the volume."""
+    directories = {m.subpath for m in spec.mounts}
+    assert None not in directories, f"{spec.command} mounts the whole work volume"
+    for mount in spec.mounts:
+        assert mount.target == f"/work/{mount.subpath}"
+    [checkout] = {d.removesuffix("-deps") for d in directories}
+    return checkout
+
+
+def test_steps_that_run_after_repository_code_see_only_their_own_job(monkeypatch, work, npm_repo):
+    sandbox = npm_sandbox(monkeypatch, work, npm_repo)
+    outcomes = [ws.prepare_workspace(target(LODASH)) for _ in range(2)]
+    assert [o.status for o in outcomes] == [ws.PROPOSED] * 2
+
+    steps = [
+        s
+        for s in sandbox.specs
+        if s.command[0] not in ("clone", "rm") and s.command[-2:] != ["rev-parse", "HEAD"]
+    ]
+    assert {s.command[0] for s in steps} == {"npm", "--no-optional-locks"}
+    assert len({_job_only(s) for s in steps}) == 2
+
+
+def _docker(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(  # noqa: S603
+        ["docker", *args],  # noqa: S607
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+
+
+@pytest.fixture
+def sandbox_image():
+    """The pinned toolchain image, or a local Python image: the mounts are what is under test."""
+    if shutil.which("docker") is None:
+        pytest.skip("needs Docker")
+    pinned = get_settings().python_image
+    if os.environ.get("CI"):
+        _docker("pull", "--quiet", pinned)
+    for image in (pinned, "python:3.12-slim", "python:3.12-alpine"):
+        if _docker("image", "inspect", image).returncode == 0:
+            return image
+    pytest.skip("needs a local Python image")
+
+
+@pytest.fixture
+def job_volume(sandbox_image):
+    version = _docker("version", "--format", "{{.Server.Version}}").stdout.split(".")[0]
+    if not version.isdigit() or int(version) < 26:
+        pytest.skip("volume-subpath needs Docker Engine 26")
+    name = f"athena-test-{uuid.uuid4().hex[:12]}"
+    assert _docker("volume", "create", name).returncode == 0
+    yield name
+    _docker("volume", "rm", "-f", name)
+
+
+def test_concurrent_jobs_cannot_read_or_write_a_sibling_workspace(
+    job_volume, sandbox_image, monkeypatch
+):
+    settings = get_settings().model_copy(
+        update={"work_volume": job_volume, "python_image": sandbox_image}
+    )
+    monkeypatch.setattr(ws, "run_sandboxed", run_locally)
+    jobs = [f"checkout-{uuid.uuid4().hex[:12]}" for _ in range(2)]
+    seed = "; ".join(
+        f"mkdir -p /work/{j} /work/{j}-deps && echo {j} > /work/{j}/secret" for j in jobs
+    )
+    seeded = _docker(
+        "run", "--rm", "-v", f"{job_volume}:/work", settings.python_image,
+        "sh", "-c", f"{seed}; chown -R 10001:10001 /work",
+    )
+    assert seeded.returncode == 0, seeded.stderr
+
+    attack = """
+import os, pathlib, time
+own, sibling = os.environ["OWN"], os.environ["SIBLING"]
+(pathlib.Path("/work") / own / "ready").write_text("up")
+(pathlib.Path("/work") / f"{own}-deps" / "cache").write_text("mine")
+time.sleep(1.5)
+print("sees", sorted(os.listdir("/work")) == sorted([own, f"{own}-deps"]))
+for path in (f"/work/{sibling}", f"/work/{sibling}-deps", f"/work/{own}/../{sibling}"):
+    try:
+        os.makedirs(path, exist_ok=True)
+        (pathlib.Path(path) / "secret").write_text("poisoned")
+        print("wrote", path)
+    except OSError as exc:
+        print("refused", type(exc).__name__)
+print("own", (pathlib.Path("/work") / own / "secret").read_text().strip() == own)
+"""
+
+    def run(own: str, sibling: str) -> SandboxResult:
+        outcome = ws.WorkspaceOutcome(status=ws.FAILED, branch="b")
+        workspace = ws._Workspace(target(REQUESTS), outcome, settings)
+        workspace.checkout = own
+        plan = SimpleNamespace(project_dir=".")
+        return workspace.toolchain(
+            "test", plan, ["python", "-c", attack], fetch=False,
+            extra_env={"OWN": own, "SIBLING": sibling},
+        )
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(run, jobs, reversed(jobs)))
+    for result in results:
+        assert result.ok, result.stderr
+        assert result.stdout.splitlines() == [
+            "sees True", *["refused OSError"] * 3, "own True"
+        ]
+    check = _docker(
+        "run", "--rm", "-v", f"{job_volume}:/work:ro", settings.python_image,
+        "sh", "-c", "ls /work; cat /work/*/secret",
+    )
+    assert "poisoned" not in check.stdout
+    assert sorted(check.stdout.split()) == sorted([*jobs, *(f"{j}-deps" for j in jobs), *jobs])
+
+
+def test_a_missing_job_directory_stops_the_sandbox_from_starting(job_volume, sandbox_image):
+    absent = "checkout-0123456789ab"
+    result = run_locally(
+        SandboxSpec(
+            image=sandbox_image,
+            command=["python", "-c", "print('ran')"],
+            mounts=[Mount(job_volume, f"/work/{absent}", read_only=False, subpath=absent)],
+        )
+    )
+    assert not result.ok
+    assert "ran" not in result.stdout

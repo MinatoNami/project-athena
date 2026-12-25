@@ -82,9 +82,21 @@ class Mount:
     volume: str
     target: str
     read_only: bool = True
+    subpath: str | None = None
 
-    def as_arg(self) -> str:
-        return f"{self.volume}:{self.target}:{'ro' if self.read_only else 'rw'}"
+    def as_args(self) -> list[str]:
+        if self.subpath is None:
+            return ["-v", f"{self.volume}:{self.target}:{'ro' if self.read_only else 'rw'}"]
+        # The directory must exist: Docker refuses to start rather than mount the whole volume.
+        options = [
+            "type=volume",
+            f"source={self.volume}",
+            f"target={self.target}",
+            f"volume-subpath={self.subpath}",
+        ]
+        if self.read_only:
+            options.append("readonly")
+        return ["--mount", ",".join(options)]
 
 
 @dataclass
@@ -171,7 +183,7 @@ def docker_arguments(
         "--user", "10001:10001",
     ]
     for mount in spec.mounts:
-        args += ["-v", mount.as_arg()]
+        args += mount.as_args()
     for key, value in {**spec.env, **(extra_env or {})}.items():
         args += ["-e", f"{key}={value}"]
     if spec.workdir:

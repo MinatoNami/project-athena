@@ -54,6 +54,7 @@ def main() -> int:
         noop_healthy=settings.noop_healthy,
         forge_hosts=settings.forge_hosts,
         forge_timeout=settings.forge_timeout_seconds,
+        forge_rollback_window=settings.forge_rollback_window,
     )
 
     def handle(signum, _frame):

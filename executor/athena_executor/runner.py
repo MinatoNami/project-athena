@@ -30,6 +30,7 @@ class RunResult:
     reason: str | None = None
     credentials: tuple[str, ...] = ()
     health_window: timedelta | None = None
+    reference: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,8 @@ class Runner:
 
             steps.append("verify")
             if _verified(action, applying, plan, applied):
-                return _watched(result(RunStatus.VERIFIED), action)
+                verified = _watched(result(RunStatus.VERIFIED), action)
+                return _referenced(verified, action, applying, plan, applied)
             if not action.reversible:
                 return result(RunStatus.NEEDS_HUMAN, "verify failed")
             return self._compensate(
@@ -134,7 +136,9 @@ class Runner:
             steps.append("verify")
             if _verified(action, request, approved_plan, None):
                 completed = result(RunStatus.VERIFIED, "the interrupted apply had completed")
-                return _watched(completed, action)
+                return _referenced(
+                    _watched(completed, action), action, request, approved_plan, None
+                )
             return self._compensate(
                 action, request, approved_plan, None, steps, result, "an apply was interrupted"
             )
@@ -159,7 +163,9 @@ class Runner:
         finally:
             context.close()
 
-    def roll_back(self, grant: VerifiedGrant, approved_plan: Any, reason: str) -> RunResult:
+    def roll_back(
+        self, grant: VerifiedGrant, approved_plan: Any, reason: str, *, applied: Any = None
+    ) -> RunResult:
         if not isinstance(grant, VerifiedGrant):
             raise TypeError("the runner only accepts a grant the verifier authenticated")
 
@@ -182,7 +188,9 @@ class Runner:
         context = self._context(grant)
         request = ActionRequest(target=grant.target, parameters=grant.parameters, context=context)
         try:
-            return self._compensate(action, request, approved_plan, None, steps, result, reason)
+            return self._compensate(
+                action, request, approved_plan, applied, steps, result, reason
+            )
         finally:
             context.close()
 
@@ -209,6 +217,16 @@ def _verified(action: Action, request: ActionRequest, plan: Any, applied: Any) -
         return action.verify(request, plan, applied) is True
     except Exception:
         return False
+
+
+def _referenced(
+    verified: RunResult, action: Action, request: ActionRequest, plan: Any, applied: Any
+) -> RunResult:
+    try:
+        found = action.reference(request, plan, applied)
+    except Exception:
+        return verified
+    return replace(verified, reference=dict(found)) if found else verified
 
 
 def _plan_matches(plan: Any, grant: VerifiedGrant) -> bool:

@@ -265,6 +265,18 @@ class _Workspace:
     def root(self) -> pathlib.Path:
         return pathlib.Path(self.settings.work_dir) / str(self.checkout)
 
+    def job_mounts(self) -> list[Mount]:
+        """This job's checkout and dependency directory, never the volume they share."""
+        return [self._job_mount(str(self.checkout), False), self._job_mount(self.deps, False)]
+
+    def _job_mount(self, directory: str, read_only: bool) -> Mount:
+        return Mount(
+            volume=self.settings.work_volume,
+            target=f"/work/{directory}",
+            read_only=read_only,
+            subpath=directory,
+        )
+
     def project_path(self, plan: EditPlan) -> str:
         base = f"/work/{self.checkout}"
         return base if plan.project_dir in ("", ".") else f"{base}/{plan.project_dir}"
@@ -334,7 +346,7 @@ class _Workspace:
             SandboxSpec(
                 image=self.image(),
                 command=command,
-                mounts=[Mount(volume=self.settings.work_volume, target="/work", read_only=False)],
+                mounts=self.job_mounts(),
                 egress=registry_egress(self.ecosystem, self.target.repository) if fetch else None,
                 timeout=timeout,
                 memory=WORKSPACE_MEMORY,
@@ -358,9 +370,9 @@ class _Workspace:
                     f"/work/{self.checkout}",
                     *arguments,
                 ],
-                mounts=[
-                    Mount(volume=self.settings.work_volume, target="/work", read_only=not writable)
-                ],
+                # Repository code has run by now and may have rewritten .git/config, so git
+                # sees no more of the volume than that code did.
+                mounts=[self._job_mount(str(self.checkout), not writable)],
                 timeout=120,
                 env={"HOME": "/tmp", "GIT_CONFIG_NOSYSTEM": "1"},  # noqa: S108
             ),
@@ -545,6 +557,7 @@ def _prepare(
         target.clone_url, work_volume=settings.work_volume, ref=target.base_branch
     )
     workspace.checkout = checkout
+    (pathlib.Path(settings.work_dir) / workspace.deps).mkdir(mode=0o700)
     outcome.base_commit = commit or None
     root = workspace.root
 

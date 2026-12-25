@@ -16,7 +16,6 @@ DEFAULT_LEVEL = RECOMMEND_ONLY
 MAINTENANCE = "maintenance"
 FREEZE = "freeze"
 WINDOW_KINDS = (MAINTENANCE, FREEZE)
-OCCUPYING_STATES = ("approved", "applying")
 STALE_REVISION = "the finding or advisory was revised since the dry run"
 STALE_FINDING = "the finding no longer exists"
 
@@ -217,12 +216,15 @@ def staleness(session: Session, change: Any) -> str | None:
 
 
 def _occupied(session: Session, action_class: str, record_id: uuid.UUID) -> int:
+    """Count changes that hold a slot: applying, or approved with a grant that can still run."""
     return session.execute(
         text(
-            "SELECT count(*) FROM change_record WHERE action = :a AND id <> :id "
-            "AND state = ANY(:states)"
+            "SELECT count(*) FROM change_record c WHERE c.action = :a AND c.id <> :id "
+            "AND (c.state = 'applying' OR (c.state = 'approved' AND EXISTS ("
+            "SELECT 1 FROM approval_grant g WHERE g.change_record_id = c.id "
+            "AND g.state = 'issued' AND g.expires_at > now())))"
         ),
-        {"a": action_class, "id": record_id, "states": list(OCCUPYING_STATES)},
+        {"a": action_class, "id": record_id},
     ).scalar_one()
 
 

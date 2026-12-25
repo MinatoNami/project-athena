@@ -13,6 +13,7 @@ from athena.db.models import Asset
 from athena.inventory.service import (
     finish_scan,
     record_components,
+    scan_tag,
     start_scan,
 )
 from athena.queue import enqueue, publish
@@ -46,7 +47,10 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
         checkout, commit = clone(url, work_volume=work_volume, ref=ref)
         if get_settings().code_scans_enabled:
             try:
-                _scan_code(asset_id, checkout, work_volume=work_volume, commit=commit)
+                _scan_code(
+                    asset_id, checkout, work_volume=work_volume, commit=commit,
+                    tag=scan_tag(payload),
+                )
             except Exception as exc:  # noqa: BLE001
                 log.warning("repository.code_scan_aborted", asset=asset_id, error=str(exc))
         result, tool_version = syft.scan_directory(checkout, work_volume=work_volume)
@@ -89,6 +93,7 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
             stats={
                 "components": count,
                 "commit": commit,
+                **scan_tag(payload),
                 "manifests": [
                     {"path": d.path, "ecosystem": d.ecosystem, "declared": d.declared}
                     for d in declared
@@ -135,7 +140,15 @@ def _image_version(image: str) -> str | None:
     return tail.split(":", 1)[1] if ":" in tail else None
 
 
-def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -> None:
+def _scan_code(
+    asset_id: str,
+    checkout: str,
+    *,
+    work_volume: str,
+    commit: str,
+    tag: dict[str, str] | None = None,
+) -> None:
+    observed = {"commit": commit, **(tag or {})}
     settings = get_settings()
     scanners = (
         ("secrets", "gitleaks", settings.gitleaks_image),
@@ -143,7 +156,7 @@ def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -
     )
     for scan_kind, tool, image in scanners:
         observations = None
-        stats: dict[str, Any] = {"commit": commit[:12]}
+        stats: dict[str, Any] = dict(observed)
         version = _image_version(image)
         error = None
         try:
@@ -193,11 +206,11 @@ def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -
                 )
         log.info("repository.code_scanned", asset=asset_id, tool=tool, status=status,
                  **counts)
-    _scan_startup_hooks(asset_id, checkout, commit=commit)
+    _scan_startup_hooks(asset_id, checkout, observed=observed)
 
 
-def _scan_startup_hooks(asset_id: str, checkout: str, *, commit: str) -> None:
-    stats: dict[str, Any] = {"commit": commit[:12]}
+def _scan_startup_hooks(asset_id: str, checkout: str, *, observed: dict[str, str]) -> None:
+    stats: dict[str, Any] = dict(observed)
     observations = None
     error = None
     try:

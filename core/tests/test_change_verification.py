@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 import os
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError, ProgrammingError
+from sqlalchemy.orm import Session, sessionmaker
 
 from athena.approvals.attention import (
     escalate_needs_human,
@@ -15,7 +18,7 @@ from athena.approvals.attention import (
 )
 from athena.approvals.verification import complete_verifications, runs_for, start_verifications
 from athena.db.models import Finding
-from athena.db.roles import API, SCHEDULER
+from athena.db.roles import API, SCHEDULER, WORKER
 from tests.signer_support import make_change_record, make_user, wipe_signer_state
 from tests.test_inventory import _STEADY, _absence_scan, _vulnerable_repo
 
@@ -40,7 +43,11 @@ def repo(engine, requester):
     with engine.begin() as connection:
         wipe_signer_state(connection)
         connection.execute(
-            text("DELETE FROM job WHERE payload->>'asset_id' = :a"), {"a": str(asset.id)}
+            text(
+                "DELETE FROM job WHERE payload->>'asset_id' = :a "
+                "OR kind = 'verify.observe_merge'"
+            ),
+            {"a": str(asset.id)},
         )
         connection.execute(text("DELETE FROM finding WHERE asset_id = :a"), {"a": asset.id})
         connection.execute(text("DELETE FROM asset WHERE id = :a"), {"a": asset.id})
@@ -99,12 +106,49 @@ def _audit(engine, subject, action=None):
         ]
 
 
-def _rescan(engine, asset, components, **kwargs):
+def _rescan(engine, asset, components, *, run_id=None, commit=None, **kwargs):
+    stats = {"verification_run_id": run_id} if run_id else {}
+    if commit:
+        stats["commit"] = commit
     with Session(engine, expire_on_commit=False) as session:
         merged = session.merge(asset)
-        run = _absence_scan(session, merged, components, **kwargs)
+        run = _absence_scan(session, merged, components, stats=stats, **kwargs)
         session.commit()
     return run
+
+
+def _make_due(engine):
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE verification_run SET next_due_at = now()"))
+
+
+def _run_row(engine, run_id):
+    with engine.connect() as connection:
+        return connection.execute(
+            text("SELECT * FROM verification_run WHERE id = :id"), {"id": run_id}
+        ).one()
+
+
+def _expire(engine, run_id):
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE verification_run SET deadline_at = now() - interval '1 minute' "
+                "WHERE id = :id"
+            ),
+            {"id": run_id},
+        )
+
+
+def _jobs(engine, kind, run_id):
+    with engine.connect() as connection:
+        return connection.execute(
+            text(
+                "SELECT payload FROM job WHERE kind = :kind "
+                "AND payload->>'verification_run_id' = :run AND finished_at IS NULL ORDER BY id"
+            ),
+            {"kind": kind, "run": str(run_id)},
+        ).scalars().all()
 
 
 def _notified(engine, kind, change):
@@ -131,11 +175,12 @@ def test_a_verified_change_rescans_and_resolves_its_finding_with_evidence(
             text("SELECT kind, payload FROM job WHERE key = :k"), {"k": f"verify:{run_id}"}
         ).one()
     assert queued.kind == "scan.repository"
-    assert queued.payload == {"asset_id": str(asset.id)}
+    assert queued.payload == {"asset_id": str(asset.id), "verification_run_id": run_id}
     assert _as(role_engines, SCHEDULER, start_verifications) == []
     assert _as(role_engines, SCHEDULER, complete_verifications) == []
 
-    scan = _rescan(engine, asset, [_STEADY])
+    scan = _rescan(engine, asset, [_STEADY], run_id=run_id)
+    _make_due(engine)
     finished = _as(role_engines, SCHEDULER, complete_verifications)
 
     assert [(r["state"], r["scan_run_id"]) for r in finished] == [("resolved", str(scan.id))]
@@ -162,9 +207,9 @@ def test_a_rescan_that_still_reports_the_finding_reopens_it_and_alerts(
 ):
     asset, vulnerable, finding = repo
     change = _change_for(engine, requester, finding)
-    _as(role_engines, SCHEDULER, start_verifications)
+    started = _as(role_engines, SCHEDULER, start_verifications)
 
-    _rescan(engine, asset, [vulnerable, _STEADY])
+    _rescan(engine, asset, [vulnerable, _STEADY], run_id=started[0]["id"])
     finished = _as(role_engines, SCHEDULER, complete_verifications)
 
     assert [r["state"] for r in finished] == ["reopened"]
@@ -184,18 +229,11 @@ def test_a_partial_rescan_is_never_clean_and_times_out_inconclusive(
     change = _change_for(engine, requester, finding)
     started = _as(role_engines, SCHEDULER, start_verifications)
 
-    _rescan(engine, asset, [_STEADY], status="partial")
+    _rescan(engine, asset, [_STEADY], status="partial", run_id=started[0]["id"])
     assert _as(role_engines, SCHEDULER, complete_verifications) == []
     assert _finding(engine, finding.id).state == "verifying"
 
-    with engine.begin() as connection:
-        connection.execute(
-            text(
-                "UPDATE verification_run SET deadline_at = now() - interval '1 minute' "
-                "WHERE id = :id"
-            ),
-            {"id": started[0]["id"]},
-        )
+    _expire(engine, started[0]["id"])
     finished = _as(role_engines, SCHEDULER, complete_verifications)
 
     assert [r["state"] for r in finished] == ["inconclusive"]
@@ -358,39 +396,335 @@ def test_the_scheduler_reconciles_once_and_sweeps_changes_on_an_interval(monkeyp
     assert calls == ["reconcile", "escalate", "verify", "escalate", "verify"]
 
 
-def test_a_pull_request_change_waits_for_the_merge_instead_of_reopening(
+def test_only_the_scan_the_run_asked_for_can_settle_it(engine, role_engines, requester, repo):
+    asset, _, finding = repo
+    _change_for(engine, requester, finding)
+    run_id = _as(role_engines, SCHEDULER, start_verifications)[0]["id"]
+
+    _rescan(engine, asset, [_STEADY])
+    _rescan(engine, asset, [_STEADY], run_id=str(uuid.uuid4()))
+    _rescan(engine, asset, [_STEADY], run_id=run_id, tool="trivy")
+    _rescan(engine, asset, [_STEADY], run_id=run_id, kind="secret")
+    assert _as(role_engines, SCHEDULER, complete_verifications) == []
+    assert _finding(engine, finding.id).state == "verifying"
+
+    scan = _rescan(engine, asset, [_STEADY], run_id=run_id)
+    _make_due(engine)
+    finished = _as(role_engines, SCHEDULER, complete_verifications)
+    assert [(r["state"], r["scan_run_id"]) for r in finished] == [("resolved", str(scan.id))]
+
+
+def test_a_host_collection_issued_before_the_change_cannot_settle_it(
     engine, role_engines, requester, repo
 ):
-    asset, vulnerable, finding = repo
+    asset, _, finding = repo
+    _change_for(engine, requester, finding)
+    run_id = _as(role_engines, SCHEDULER, start_verifications)[0]["id"]
     with engine.begin() as connection:
-        change = make_change_record(
-            connection,
-            requester,
-            finding_id=finding.id,
-            advisory_revision=finding.advisory_revision,
+        connection.execute(text("UPDATE verification_run SET scan_kind = 'host'"))
+        connection.execute(
+            text("UPDATE asset SET kind = 'host' WHERE id = :a"), {"a": asset.id}
         )
+        node = connection.execute(
+            text(
+                "INSERT INTO node (id, display_name, asset_id, public_key, capabilities) "
+                "VALUES (gen_random_uuid(), :n, :a, :k, '[]') RETURNING id"
+            ),
+            {"n": f"n-{run_id}", "a": asset.id, "k": run_id.encode()},
+        ).scalar_one()
+
+    asset.kind = "host"
+
+    def collected(issued):
+        scan = _rescan(engine, asset, [_STEADY], kind="host", tool="athena-node/list_packages")
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO node_task (id, node_id, capability, args, issued_at, expires_at, "
+                    "nonce, completed_at, succeeded, scan_run_id) VALUES (gen_random_uuid(), :n, "
+                    "'list_packages', '{}', now() + CAST(:issued AS interval), now(), "
+                    "gen_random_uuid()::text, now(), true, :s)"
+                ),
+                {"n": node, "issued": issued, "s": scan.id},
+            )
+        return scan
+
+    try:
+        collected("-1 hour")
+        assert _as(role_engines, SCHEDULER, complete_verifications) == []
+        with engine.connect() as connection:
+            asked = connection.execute(
+                text(
+                    "SELECT count(*) FROM node_task WHERE node_id = :n AND completed_at IS NULL "
+                    "AND capability = 'list_packages'"
+                ),
+                {"n": node},
+            ).scalar_one()
+        assert asked == 1
+
+        scan = collected("1 second")
+        _make_due(engine)
+        finished = _as(role_engines, SCHEDULER, complete_verifications)
+        assert [(r["state"], r["scan_run_id"]) for r in finished] == [("resolved", str(scan.id))]
+    finally:
+        with engine.begin() as connection:
+            connection.execute(text("DELETE FROM node WHERE id = :n"), {"n": node})
+
+
+BRANCH = "athena/pypi/fix"
+MERGE = "a" * 40
+LATER = "b" * 40
+UNRELATED = "c" * 40
+
+
+class Forge:
+    def __init__(self) -> None:
+        self.state = "open"
+        self.base = "main"
+        self.branch = BRANCH
+        self.descendants = {MERGE, LATER}
+        self.down = False
+        self.asked: list[tuple] = []
+
+    def pull_request(self, repository, number):
+        from athena.remediation.dedupe import ForgeUnavailable
+        from athena.remediation.forge import PullRequestStatus
+
+        self.asked.append((repository, number))
+        if self.down:
+            raise ForgeUnavailable("api.github.com answered 503")
+        merged = self.state == "merged"
+        return PullRequestStatus(
+            number, "", self.state, self.branch, self.base,
+            MERGE if merged else None, datetime.now(UTC) if merged else None,
+        )
+
+    def contains(self, repository, ancestor, commit):
+        self.asked.append((ancestor, commit))
+        return commit in self.descendants
+
+
+@pytest.fixture
+def forge(monkeypatch, role_engines):
+    import athena.db.base as base
+    from athena.workers import verify_jobs
+
+    fake = Forge()
+    monkeypatch.setattr(verify_jobs, "forge_client", lambda: fake)
+    monkeypatch.setattr(base, "_engine", role_engines[WORKER])
+    monkeypatch.setattr(
+        base,
+        "_factory",
+        sessionmaker(bind=role_engines[WORKER], expire_on_commit=False, future=True),
+    )
+    return fake
+
+
+def _pull_request_change(engine, requester, finding, *, reference=True):
+    change = _change_for(engine, requester, finding)
+    recorded = {"number": 7, "url": "https://forge/7", "branch": BRANCH, "base": "main"}
+    with engine.begin() as connection:
         connection.execute(text("ALTER TABLE change_record DISABLE TRIGGER USER"))
         connection.execute(
             text(
-                "UPDATE change_record SET action = 'forge.open_pull_request', state = 'verified' "
-                "WHERE id = :id"
+                "UPDATE change_record SET action = 'forge.open_pull_request', "
+                "applied_reference = CAST(:reference AS jsonb) WHERE id = :id"
             ),
-            {"id": change},
+            {"id": change, "reference": json.dumps(recorded) if reference else None},
         )
         connection.execute(text("ALTER TABLE change_record ENABLE TRIGGER USER"))
-    started = _as(role_engines, SCHEDULER, start_verifications)
-    assert started[0]["state"] == "scanning"
+    return change
 
-    _rescan(engine, asset, [vulnerable, _STEADY])
-    assert _as(role_engines, SCHEDULER, complete_verifications) == []
-    assert _finding(engine, finding.id).state == "verifying"
-    with engine.connect() as connection:
-        rounds = connection.execute(
-            text("SELECT count(*) FROM job WHERE key LIKE :k"),
-            {"k": f"verify:{started[0]['id']}:%"},
-        ).scalar_one()
-    assert rounds == 1
+
+def _observe(engine, run_id):
+    """Run every merge job the scheduler queued, as the worker would."""
+    from athena.workers.verify_jobs import observe_merge
+
+    out = [observe_merge(p) for p in _jobs(engine, "verify.observe_merge", run_id)]
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE job SET finished_at = now() WHERE kind = 'verify.observe_merge' "
+                "AND payload->>'verification_run_id' = :r"
+            ),
+            {"r": str(run_id)},
+        )
+    return out
+
+
+def _sweep(engine, role_engines):
+    _make_due(engine)
+    return _as(role_engines, SCHEDULER, complete_verifications)
+
+
+def test_a_clean_scan_cannot_resolve_a_pull_request_that_is_still_open(
+    engine, role_engines, requester, repo, forge
+):
+    asset, _, finding = repo
+    _pull_request_change(engine, requester, finding)
+    started = _as(role_engines, SCHEDULER, start_verifications)
+    run_id = started[0]["id"]
+    assert (started[0]["state"], started[0]["pull_number"]) == ("scanning", 7)
+    assert _jobs(engine, "scan.repository", run_id) == []
 
     _rescan(engine, asset, [_STEADY])
+    _rescan(engine, asset, [_STEADY], run_id=run_id, commit=LATER)
+    assert [o["status"] for o in _observe(engine, run_id)] == ["waiting"]
+    assert _sweep(engine, role_engines) == []
+    assert _finding(engine, finding.id).state == "verifying"
+    assert _run_row(engine, run_id).merge_note == "pull request 7 is still open"
+
+    _expire(engine, run_id)
+    finished = _sweep(engine, role_engines)
+    assert [r["state"] for r in finished] == ["inconclusive"]
+    assert "still open" in finished[0]["reason"]
+    assert _finding(engine, finding.id).state == "discovered"
+
+
+@pytest.mark.parametrize("commit", [MERGE, LATER])
+def test_a_merged_pull_request_resolves_on_a_rescan_that_contains_the_merge(
+    engine, role_engines, requester, repo, forge, commit
+):
+    asset, _, finding = repo
+    change = _pull_request_change(engine, requester, finding)
+    run_id = _as(role_engines, SCHEDULER, start_verifications)[0]["id"]
+    before = _rescan(engine, asset, [_STEADY], run_id=run_id, commit=commit)
+
+    forge.state = "merged"
+    assert _observe(engine, run_id) == [{"status": "merged", "merge_commit": MERGE}]
+    observed = _run_row(engine, run_id)
+    assert (observed.merge_commit, observed.scan_requested_at) == (MERGE, None)
+    assert _sweep(engine, role_engines) == []
+    assert _jobs(engine, "scan.repository", run_id) == [
+        {"asset_id": str(asset.id), "verification_run_id": run_id}
+    ]
+    assert _sweep(engine, role_engines) == [], f"scan {before.id} predates the merge"
+
+    scan = _rescan(engine, asset, [_STEADY], run_id=run_id, commit=commit)
+    finished = _sweep(engine, role_engines)
+    if commit != MERGE:
+        assert finished == []
+        assert _observe(engine, run_id) == [{"status": "covered", "commit": LATER}]
+        finished = _sweep(engine, role_engines)
+
+    assert [(r["state"], r["scan_run_id"]) for r in finished] == [("resolved", str(scan.id))]
+    assert "CHANGE_MERGE_OBSERVED" in [a for a, _, _ in _audit(engine, f"change_record:{change}")]
+    [(_, _, detail)] = _audit(engine, f"finding:{finding.id}", "FINDING_RESOLVED")
+    assert detail["merge"]["commit"] == MERGE
+    assert detail["scan_run"]["commit"] == commit
+
+
+def test_a_rescan_without_the_merged_commit_does_not_count_either_way(
+    engine, role_engines, requester, repo, forge
+):
+    asset, vulnerable, finding = repo
+    _pull_request_change(engine, requester, finding)
+    run_id = _as(role_engines, SCHEDULER, start_verifications)[0]["id"]
+    forge.state = "merged"
+    _observe(engine, run_id)
+    _sweep(engine, role_engines)
+
+    for components in ([_STEADY], [vulnerable, _STEADY]):
+        _rescan(engine, asset, components, run_id=run_id, commit=UNRELATED)
+        assert _sweep(engine, role_engines) == []
+        _observe(engine, run_id)
+        assert _sweep(engine, role_engines) == []
+    assert "lacks the merge" in _run_row(engine, run_id).merge_note
+    assert _finding(engine, finding.id).state == "verifying"
+
+    _rescan(engine, asset, [vulnerable, _STEADY], run_id=run_id, commit=MERGE)
+    assert [r["state"] for r in _sweep(engine, role_engines)] == ["reopened"]
+
+
+@pytest.mark.parametrize(
+    ("broken", "note"),
+    [
+        ({"state": "closed"}, "closed without being merged"),
+        ({"state": "merged", "base": "develop"}, "merged into another branch"),
+        ({"state": "merged", "branch": "someone/else"}, "not from the branch"),
+        ({"down": True}, "answered 503"),
+    ],
+)
+def test_only_the_changes_own_merge_counts(
+    engine, role_engines, requester, repo, forge, broken, note
+):
+    _, _, finding = repo
+    _pull_request_change(engine, requester, finding)
+    run_id = _as(role_engines, SCHEDULER, start_verifications)[0]["id"]
+    for name, value in broken.items():
+        setattr(forge, name, value)
+
+    assert [o["status"] for o in _observe(engine, run_id)] == ["waiting"]
+    row = _run_row(engine, run_id)
+    assert row.merge_observed_at is None
+    assert note in row.merge_note
+
+
+def test_a_change_with_no_recorded_pull_request_or_reader_is_never_credited(
+    engine, role_engines, requester, repo, forge, monkeypatch
+):
+    from athena.workers import verify_jobs
+
+    _, _, finding = repo
+    _pull_request_change(engine, requester, finding, reference=False)
+    run_id = _as(role_engines, SCHEDULER, start_verifications)[0]["id"]
+    forge.state = "merged"
+    assert _observe(engine, run_id) == [{"status": "waiting", "reason": verify_jobs.NO_REFERENCE}]
+    assert forge.asked == []
+
+    monkeypatch.setattr(verify_jobs, "forge_client", lambda: None)
+    _sweep(engine, role_engines)
+    assert _observe(engine, run_id) == [{"status": "waiting", "reason": verify_jobs.NO_READER}]
+
+
+def test_the_database_refuses_to_resolve_an_unmerged_pull_request(
+    engine, role_engines, requester, repo, forge
+):
+    _, _, finding = repo
+    _pull_request_change(engine, requester, finding)
+    _as(role_engines, SCHEDULER, start_verifications)
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE verification_run SET state = 'resolved', reason = 'x', "
+                "completed_at = now()"
+            )
+        )
+
+
+def test_a_clean_run_behind_a_full_batch_of_waiting_runs_still_finishes(
+    engine, role_engines, requester, repo
+):
+    from athena.approvals.verification import BATCH
+
+    asset, _, finding = repo
+    for _ in range(BATCH):
+        _pull_request_change(engine, requester, finding)
+    assert len(_as(role_engines, SCHEDULER, start_verifications)) == BATCH
+    change = _change_for(engine, requester, finding)
+    [clean] = _as(role_engines, SCHEDULER, start_verifications)
+    _rescan(engine, asset, [_STEADY], run_id=clean["id"])
+
+    assert _as(role_engines, SCHEDULER, complete_verifications) == []
     finished = _as(role_engines, SCHEDULER, complete_verifications)
-    assert [r["state"] for r in finished] == ["resolved"]
+
+    assert [(r["state"], r["change_record_id"]) for r in finished] == [("resolved", str(change))]
+    with engine.connect() as connection:
+        waiting = connection.execute(
+            text(
+                "SELECT count(*) FROM verification_run "
+                "WHERE state = 'scanning' AND next_due_at > now()"
+            )
+        ).scalar_one()
+    assert waiting == BATCH
+
+
+def test_the_worker_writes_only_the_merge_observation(role_engines):
+    for statement in (
+        "UPDATE verification_run SET state = 'resolved'",
+        "UPDATE verification_run SET scan_requested_at = now()",
+        "UPDATE change_record SET applied_reference = '{}'",
+        "SELECT parameters FROM change_record LIMIT 1",
+    ):
+        with pytest.raises(ProgrammingError), role_engines[WORKER].begin() as connection:
+            connection.execute(text(statement))

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -24,7 +25,9 @@ from tests.signer_support import (
     RELYING_PARTY,
     FakeAuthenticator,
     MovableClock,
+    drop_finding,
     make_change_record,
+    make_finding,
     make_user,
     wipe_signer_state,
 )
@@ -397,3 +400,134 @@ def test_two_grants_for_one_record_let_exactly_one_apply(
             {"id": change, "g": lost},
         ).rowcount
     assert moved == 0
+
+
+@pytest.fixture
+def finding_change(engine, people):
+    made = make_finding(engine)
+    with engine.begin() as connection:
+        change = make_change_record(
+            connection, people["requester"], finding_id=made[0], advisory_revision=1
+        )
+        connection.execute(
+            text(
+                "INSERT INTO approval_proposal (change_record_id, source, summary, requested_by) "
+                "VALUES (:c, 'planner', 'noop', 'test')"
+            ),
+            {"c": change},
+        )
+    yield change, made[0]
+    with engine.begin() as connection:
+        wipe_signer_state(connection)
+        connection.execute(text("UPDATE action_autonomy SET level = 1 WHERE action_class = 'noop'"))
+    drop_finding(engine, made)
+
+
+INVALIDATIONS = {
+    "withdrawn": (
+        "UPDATE approval_proposal SET state = 'withdrawn' WHERE change_record_id = :change",
+        "the proposal is withdrawn",
+    ),
+    "stale": (
+        "UPDATE approval_proposal SET state = 'stale', stale_reason = 'revised' "
+        "WHERE change_record_id = :change",
+        "the proposal is stale",
+    ),
+    "advisory revised": (
+        "UPDATE vulnerability SET revision = 2 WHERE id = "
+        "(SELECT vulnerability_id FROM finding WHERE id = :finding)",
+        "the finding or advisory was revised since the dry run",
+    ),
+    "finding revised": (
+        "UPDATE finding SET advisory_revision = 2 WHERE id = :finding",
+        "the finding or advisory was revised since the dry run",
+    ),
+    "finding deleted": (
+        "DELETE FROM finding WHERE id = :finding",
+        "the finding no longer exists",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", INVALIDATIONS)
+def test_a_grant_overtaken_after_it_was_issued_is_never_claimed(
+    engine, role_engines, grant_key, signer, people, approver, finding_change, name
+):
+    change, finding = finding_change
+    grant = _approve(signer, people, approver, change)
+    statement, reason = INVALIDATIONS[name]
+    with engine.begin() as connection:
+        connection.execute(
+            text(statement),
+            {k: v for k, v in (("change", change), ("finding", finding)) if f":{k}" in statement},
+        )
+    target = Target()
+    executor = _executor(role_engines, grant_key, ActionRegistry([FaultyNoop(target)]))
+
+    outcome = executor.run_once()
+
+    assert (outcome.result, outcome.reason) == ("consumed", reason)
+    assert target.calls == []
+    assert _states(engine, grant, change) == (
+        "consumed", f"rejected: {reason}", "approved", None
+    )
+    assert "GRANT_CLAIMED" not in [action for action, *_ in _audit(engine, change)]
+    assert executor.run_once() is None
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_autonomy_level_zero_holds_an_issued_grant_until_it_is_raised(
+    engine, role_engines, grant_key, signer, people, approver, finding_change, missing
+):
+    change, _ = finding_change
+    grant = _approve(signer, people, approver, change)
+    lowered = (
+        "DELETE FROM action_autonomy WHERE action_class = 'noop'"
+        if missing
+        else "UPDATE action_autonomy SET level = 0 WHERE action_class = 'noop'"
+    )
+    with engine.begin() as connection:
+        connection.execute(text(lowered))
+    target = Target()
+    executor = _executor(role_engines, grant_key, ActionRegistry([FaultyNoop(target)]))
+
+    outcome = executor.run_once()
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO action_autonomy (action_class, level, updated_by) "
+                "VALUES ('noop', 1, 'test') ON CONFLICT (action_class) DO UPDATE SET level = 1"
+            )
+        )
+    assert outcome.result == "deferred"
+    assert target.calls == []
+    assert _states(engine, grant, change) == ("issued", None, "approved", None)
+
+    assert executor.run_once() is None, "a deferred grant is passed over once"
+    assert executor.run_once().record_state == "verified"
+
+
+def test_a_claim_waits_for_a_halt_that_is_being_set(
+    engine, role_engines, grant_key, grant, change
+):
+    from athena.control import CONTROL_LOCK_KEY
+
+    target = Target()
+    executor = _executor(role_engines, grant_key, ActionRegistry([FaultyNoop(target)]))
+    with ThreadPoolExecutor(1) as pool:
+        with engine.begin() as connection:
+            connection.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"), {"key": CONTROL_LOCK_KEY}
+            )
+            claiming = pool.submit(executor.run_once)
+            with pytest.raises(TimeoutError):
+                claiming.result(timeout=0.5)
+            connection.execute(
+                text(
+                    "INSERT INTO control_state (id, halted) VALUES (1, true) "
+                    "ON CONFLICT (id) DO UPDATE SET halted = true"
+                )
+            )
+        assert claiming.result(timeout=10).result == "halted"
+    assert target.calls == []
