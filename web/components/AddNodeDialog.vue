@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Me } from '~/composables/useApi'
+import type { EnrolTokenStatus } from '~/utils/fleet'
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -12,8 +13,8 @@ const stage = ref<Stage>('tier')
 const tier = ref<string>('unknown')
 const token = ref<string | null>(null)
 const expiresAt = ref<string | null>(null)
-const mintedAt = ref(0)
-const known = ref<Set<string>>(new Set())
+/** Identifies the minted token to core; unlike the token itself it is not a secret. */
+const tokenId = ref<string | null>(null)
 const enrolled = ref<{ id: string; display_name: string } | null>(null)
 const now = ref(Date.now())
 const copied = ref(false)
@@ -28,7 +29,10 @@ let timer: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
   timer = setInterval(() => {
     now.value = Date.now()
-    if (stage.value === 'token' && left.value.expired) dropToken('expired')
+    if (stage.value === 'token' && left.value.expired) {
+      dropToken('expired')
+      checkEnrolled()
+    }
   }, 1000)
 })
 onBeforeUnmount(() => {
@@ -42,20 +46,14 @@ function dropToken(next: Stage) {
   stage.value = next
 }
 
-async function nodeIds(): Promise<Set<string>> {
-  const res = await api<{ nodes: { id: string }[] }>('nodes')
-  return new Set((res?.nodes ?? []).map(n => n.id))
-}
-
 async function mint() {
   await action.perform('Minting a token', async () => {
-    known.value = await nodeIds()
-    const res = await api<{ token: string; expires_at: string }>('nodes/enrol-token', {
+    const res = await api<{ id: string; token: string; expires_at: string }>('nodes/enrol-token', {
       method: 'POST',
       body: { tier: tier.value },
     })
-    mintedAt.value = Date.now()
-    now.value = mintedAt.value
+    now.value = Date.now()
+    tokenId.value = res.id
     token.value = res.token
     expiresAt.value = res.expires_at
     enrolled.value = null
@@ -64,15 +62,14 @@ async function mint() {
 }
 
 async function checkEnrolled() {
-  if (stage.value !== 'token' && stage.value !== 'expired') return
-  if (!mintedAt.value) return
+  const id = tokenId.value
+  if (!id || (stage.value !== 'token' && stage.value !== 'expired')) return
   try {
-    const res = await api<{ nodes: { id: string; display_name: string; enrolled_at: string | null }[] }>('nodes')
-    const fresh = newlyEnrolled(known.value, res?.nodes ?? [], mintedAt.value)
-    if (fresh) {
-      enrolled.value = { id: fresh.id, display_name: fresh.display_name }
-      dropToken('enrolled')
-    }
+    const node = enrolledNode(id, await api<EnrolTokenStatus>(`nodes/enrol-token/${id}`))
+    // The dialog may have moved on to another token while this was in flight.
+    if (!node || tokenId.value !== id) return
+    enrolled.value = node
+    dropToken('enrolled')
   } catch {
     // The next nodes event tries again.
   }

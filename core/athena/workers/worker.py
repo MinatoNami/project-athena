@@ -12,6 +12,7 @@ from athena.audit import record
 from athena.config import get_settings
 from athena.control import Halted
 from athena.db.base import session_scope
+from athena.nodes.fleet import INGEST_KIND
 from athena.queue import (
     claim,
     finish,
@@ -27,7 +28,7 @@ from athena.workers import (
     image,  # noqa: F401
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
-    node_ingest,  # noqa: F401
+    node_ingest,
     node_status_jobs,  # noqa: F401
     notify_jobs,  # noqa: F401
     patch_jobs,
@@ -92,6 +93,8 @@ def _run_one() -> bool:
                     detail={"kind": kind, "error": str(exc), "attempt": j.attempts},
                 )
                 publish(session, topic="jobs", subject_id=str(job_id))
+                if kind == INGEST_KIND and j.finished_at is not None:
+                    node_ingest.announce_abandoned(session, payload)
         log.warning("job.failed", job_id=job_id, kind=kind, error=str(exc))
         return True
 

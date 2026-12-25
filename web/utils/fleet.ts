@@ -148,7 +148,7 @@ export function collectorProblems(collection: NodeCollection | null | undefined)
     ...collection.failing.map(c => `${c} failed`),
     ...collection.partial.map(c => `${c} partial`),
     ...collection.stale.map(c => `${c} stale`),
-    ...collection.not_observed.map(c => `${c} never ran`),
+    ...collection.not_observed.map(c => `${c} not observed yet`),
   ]
 }
 
@@ -157,7 +157,7 @@ const COLLECTOR_STATE_LABELS: Record<string, string> = {
   stale: 'stale',
   failed: 'failed',
   partial: 'partial',
-  not_observed: 'never ran',
+  not_observed: 'not observed yet',
   not_requested: 'not requested',
 }
 
@@ -297,18 +297,20 @@ export function installCommand(coreUrl: string, token: string): string {
   return `sudo ./install-node.sh --core ${shellQuote(coreUrl || '<core-url>')} --token ${shellQuote(token)}`
 }
 
-/** A node in `after` whose id was not in `before`: the one a freshly minted token enrolled. */
-export function newlyEnrolled<T extends { id: string; enrolled_at?: string | null }>(
-  before: ReadonlySet<string>,
-  after: readonly T[],
-  mintedAt: number,
-): T | null {
-  for (const n of after) {
-    if (before.has(n.id)) continue
-    const at = n.enrolled_at ? new Date(n.enrolled_at).getTime() : NaN
-    if (Number.isNaN(at) || at >= mintedAt - 60_000) return n
-  }
-  return null
+export interface EnrolTokenStatus {
+  id: string
+  expires_at: string
+  consumed_at: string | null
+  consumed_by_node: { id: string; display_name: string } | null
+}
+
+/** The node that the token on screen enrolled. A status for any other token says nothing. */
+export function enrolledNode(
+  tokenId: string | null,
+  status: EnrolTokenStatus | null | undefined,
+): { id: string; display_name: string } | null {
+  if (!tokenId || status?.id !== tokenId) return null
+  return status.consumed_by_node
 }
 
 export function relativeAge(at: string | null | undefined, now: number): string {

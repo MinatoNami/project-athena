@@ -14,7 +14,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
-from athena.api.deps import Principal, administer_with_step_up, can_operate, can_read, db
+from athena.api.deps import (
+    Principal,
+    administer_with_step_up,
+    can_administer,
+    can_operate,
+    can_read,
+    db,
+)
 from athena.api.idempotency import withhold_from_replay
 from athena.api.ratelimit import client_ip, node_enrol_rate_limit
 from athena.audit import record, record_isolated
@@ -97,14 +104,14 @@ def mint_enrol_token(
     withhold_from_replay(response)
     token = secrets.token_urlsafe(32)
     expires = datetime.now(UTC) + ENROLMENT_TTL
-    session.add(
-        NodeEnrolmentToken(
-            token_hash=_hash(token),
-            tier=body.tier,
-            created_by=principal.actor,
-            expires_at=expires,
-        )
+    row = NodeEnrolmentToken(
+        token_hash=_hash(token),
+        tier=body.tier,
+        created_by=principal.actor,
+        expires_at=expires,
     )
+    session.add(row)
+    session.flush()
     record(
         session,
         actor=principal.actor,
@@ -112,7 +119,29 @@ def mint_enrol_token(
         subject="nodes",
         detail={"tier": body.tier, "ttl_minutes": int(ENROLMENT_TTL.total_seconds() // 60)},
     )
-    return {"token": token, "expires_at": expires}
+    return {"id": str(row.id), "token": token, "expires_at": expires}
+
+
+@router.get("/enrol-token/{token_id}")
+def enrol_token_status(
+    token_id: uuid.UUID,
+    _: Principal = Depends(can_administer),
+    session: Session = Depends(db),
+) -> dict[str, Any]:
+    """Which node, if any, one minted token enrolled. Looked up by row id, never by the
+    token, and carries neither the token nor its hash."""
+    row = session.get(NodeEnrolmentToken, token_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such enrolment token")
+    node = session.get(Node, row.consumed_by_node) if row.consumed_by_node else None
+    return {
+        "id": str(row.id),
+        "expires_at": row.expires_at,
+        "consumed_at": row.consumed_at,
+        "consumed_by_node": {"id": str(node.id), "display_name": node.display_name}
+        if node is not None
+        else None,
+    }
 
 
 @router.post(
@@ -495,7 +524,7 @@ def submit_result(
 
         enqueue(
             session,
-            kind="ingest.node_observation",
+            kind=fleet.INGEST_KIND,
             key=str(task.id),
             payload={"task_id": str(task.id)},
             priority=4,

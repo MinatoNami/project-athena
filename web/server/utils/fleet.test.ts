@@ -14,7 +14,7 @@ import {
   fleetApiPath,
   fleetRouteQuery,
   installCommand,
-  newlyEnrolled,
+  enrolledNode,
   nodeCoreUrl,
   parseFleetQuery,
   parseSummary,
@@ -117,7 +117,7 @@ test('collector rows put problems first and not-requested last', () => {
   assert.deepEqual(collectorRows(collection).map(r => r.capability), [
     'list_auth_events', 'list_binaries', 'list_processes', 'check_file_integrity',
   ])
-  assert.equal(collectorStateLabel('not_observed'), 'never ran')
+  assert.equal(collectorStateLabel('not_observed'), 'not observed yet')
   assert.equal(collectorStateLabel('x'), 'unknown')
   assert.deepEqual(collectorRows(null), [])
 })
@@ -177,10 +177,19 @@ test('the install command quotes anything a shell would interpret', () => {
   assert.equal(installCommand('', "a'b c"), `sudo ./install-node.sh --core '<core-url>' --token 'a'\\''b c'`)
 })
 
-test('a new node after minting is recognised and older ones are not', () => {
-  const minted = Date.parse('2026-12-21T10:00:00Z')
-  const before = new Set(['a'])
-  assert.equal(newlyEnrolled(before, [{ id: 'a', enrolled_at: '2026-12-21T10:01:00Z' }], minted), null)
-  assert.equal(newlyEnrolled(before, [{ id: 'b', enrolled_at: '2026-12-01T10:00:00Z' }], minted), null)
-  assert.equal(newlyEnrolled(before, [{ id: 'c', enrolled_at: '2026-12-21T10:02:00Z' }], minted)?.id, 'c')
+test('interleaved enrolments complete only the dialog whose own token was consumed', () => {
+  const status = (id: string, node: string | null) => ({
+    id,
+    expires_at: '2026-12-21T10:15:00Z',
+    consumed_at: node ? '2026-12-21T10:01:00Z' : null,
+    consumed_by_node: node ? { id: node, display_name: `host-${node}` } : null,
+  })
+  // Two dialogs are open; the second one's token enrols first.
+  assert.equal(enrolledNode('token-a', status('token-a', null)), null)
+  assert.equal(enrolledNode('token-b', status('token-b', 'b'))?.id, 'b')
+  // A late answer about another token never completes this dialog.
+  assert.equal(enrolledNode('token-a', status('token-b', 'b')), null)
+  assert.equal(enrolledNode('token-a', status('token-a', 'a'))?.id, 'a')
+  assert.equal(enrolledNode(null, status('token-a', 'a')), null)
+  assert.equal(enrolledNode('token-a', null), null)
 })

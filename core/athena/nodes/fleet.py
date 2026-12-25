@@ -21,12 +21,31 @@ from athena.queue import publish
 NODES_TOPIC = "nodes"
 STATUS_CHANGED = "NODE_STATUS_CHANGED"
 
+INGEST_KIND = "ingest.node_observation"
+NEVER_INGESTED = "the result was uploaded but never ingested"
+
+# An upload completes the task; the inventory only changes once the queued ingestion has run
+# and linked its scan run. Until then the task has no outcome, and earlier ones still stand.
+# When no scan run is linked and no job is left to make one, the collection failed.
+# Both fragments expect ``node_task t LEFT JOIN scan_run s ON s.id = t.scan_run_id``.
+INGEST_PENDING = (
+    "(t.succeeded IS NOT FALSE AND t.scan_run_id IS NULL AND EXISTS ("  # noqa: S608
+    f"SELECT 1 FROM job j WHERE j.kind = '{INGEST_KIND}' AND j.key = CAST(t.id AS text) "
+    "AND j.finished_at IS NULL))"
+)
+OUTCOME_FAILED = (
+    "(t.succeeded IS FALSE OR t.scan_run_id IS NULL OR s.status IS NOT DISTINCT FROM 'failed')"
+)
+
 LATEST_OUTCOMES = text(
-    "SELECT DISTINCT ON (t.node_id, t.capability) t.node_id, t.capability, t.completed_at, "
-    "t.succeeded, t.error, s.status AS scan_status, s.error AS scan_error "
+    "SELECT DISTINCT ON (t.node_id, t.capability) "  # noqa: S608
+    "t.node_id, t.capability, t.completed_at, "
+    "t.succeeded, t.error, s.status AS scan_status, s.error AS scan_error, "
+    "(t.succeeded IS NOT FALSE AND t.scan_run_id IS NULL) AS never_ingested "
     "FROM node_task t LEFT JOIN scan_run s ON s.id = t.scan_run_id "
     "WHERE t.completed_at IS NOT NULL AND t.capability <> :evidence "
     "AND t.node_id = ANY(:ids) "
+    f"AND NOT {INGEST_PENDING} "
     "ORDER BY t.node_id, t.capability, t.completed_at DESC"
 )
 
@@ -62,8 +81,12 @@ def latest_outcomes(
         out[row["node_id"]][row["capability"]] = health.TaskOutcome(
             completed_at=row["completed_at"],
             succeeded=row["succeeded"],
-            scan_status=row["scan_status"],
-            error=(row["error"] or row["scan_error"]),
+            scan_status="failed" if row["never_ingested"] else row["scan_status"],
+            error=(
+                row["error"]
+                or row["scan_error"]
+                or (NEVER_INGESTED if row["never_ingested"] else None)
+            ),
         )
     return out
 

@@ -22,6 +22,7 @@ from athena.inventory.service import (
     start_scan,
 )
 from athena.nodes import host_state
+from athena.nodes.fleet import INGEST_KIND, NODES_TOPIC
 from athena.nodes.protocol import EVIDENCE_CAPABILITY
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
@@ -33,7 +34,7 @@ log = structlog.get_logger(__name__)
 PACKAGE_ECOSYSTEM = {"deb": "deb", "rpm": "rpm", "apk": "apk"}
 
 
-@handler("ingest.node_observation")
+@handler(INGEST_KIND)
 def ingest(payload: dict[str, Any]) -> dict[str, Any]:
     task_id = payload["task_id"]
 
@@ -72,6 +73,8 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             finish_scan(
                 session, run, status="failed", error=f"{type(exc).__name__}: {exc}"[:500]
             )
+            task.scan_run_id = run.id
+            publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
             log.warning("node.ingest_failed", capability=capability, error=str(exc))
             return {"status": "failed", "capability": capability}
 
@@ -90,6 +93,7 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             detail={"capability": capability, **stats},
         )
         publish(session, topic="assets", subject_id=str(asset.id))
+        publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
         if capability == "list_packages":
             enqueue(
                 session,
@@ -101,6 +105,13 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
 
     log.info("node.ingested", capability=capability, asset=str(node.asset_id), **stats)
     return {"status": "succeeded", "capability": capability, **stats}
+
+
+def announce_abandoned(session, payload: dict[str, Any]) -> None:
+    """The job ran out of attempts, so the collector now counts as failed."""
+    task = session.get(NodeTask, payload["task_id"])
+    if task is not None:
+        publish(session, topic=NODES_TOPIC, subject_id=str(task.node_id))
 
 
 def _evidence_result(session, task: NodeTask) -> dict[str, Any]:

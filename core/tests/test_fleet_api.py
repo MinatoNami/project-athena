@@ -10,13 +10,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from athena.api import auth as A
 from athena.db.models import (
     Asset,
     AuditEvent,
     Finding,
+    Job,
     Node,
     NodeEnrolmentToken,
     NodeTask,
@@ -45,6 +46,17 @@ def signing_key(tmp_path, monkeypatch):
         )
     )
     monkeypatch.setattr(get_settings(), "node_signing_key_file", str(path))
+
+
+@pytest.fixture(autouse=True)
+def leave_no_queued_jobs(session):
+    """Uploads queue ingestion, and ingestion queues correlation; other modules claim from
+    the same queue."""
+    before = session.execute(select(func.max(Job.id))).scalar() or 0
+    yield
+    session.rollback()
+    session.execute(delete(Job).where(Job.id > before))
+    session.commit()
 
 
 @pytest.fixture
@@ -76,17 +88,18 @@ def _signed_in(app, session, role, *, step_up=False):
     return client
 
 
-def _enrol(app, session, *, tier="production"):
-    token = secrets.token_urlsafe(32)
-    session.add(
-        NodeEnrolmentToken(
-            token_hash=hashlib.sha256(token.encode()).digest(),
-            tier=tier,
-            created_by="user:test",
-            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+def _enrol(app, session, *, tier="production", token=None):
+    if token is None:
+        token = secrets.token_urlsafe(32)
+        session.add(
+            NodeEnrolmentToken(
+                token_hash=hashlib.sha256(token.encode()).digest(),
+                tier=tier,
+                created_by="user:test",
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            )
         )
-    )
-    session.commit()
+        session.commit()
     key = Ed25519PrivateKey.generate()
     public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     hostname = f"fleet-{uuid.uuid4().hex[:10]}"
@@ -106,16 +119,18 @@ def _enrol(app, session, *, tier="production"):
     return uuid.UUID(response.json()["node_id"]), key, hostname
 
 
-def _poll(app, node_id, key):
-    path = "/api/v1/nodes/tasks"
+def _signed(app, node_id, key, method, path, body=b""):
     timestamp = datetime.now(UTC).isoformat()
     nonce = secrets.token_hex(16)
     message = canonical_request(
-        method="GET", path=path, timestamp=timestamp, nonce=nonce, body=b""
+        method=method, path=path, timestamp=timestamp, nonce=nonce, body=body
     )
-    response = _client(app).get(
+    response = _client(app).request(
+        method,
         path,
+        content=body,
         headers={
+            "Content-Type": "application/json",
             "X-Athena-Node": str(node_id),
             "X-Athena-Timestamp": timestamp,
             "X-Athena-Nonce": nonce,
@@ -123,6 +138,11 @@ def _poll(app, node_id, key):
         },
     )
     assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _poll(app, node_id, key):
+    _signed(app, node_id, key, "GET", "/api/v1/nodes/tasks")
 
 
 def _events(session, node_id) -> int:
@@ -254,7 +274,7 @@ def _task(session, node_id, capability, *, succeeded=True, age=timedelta(minutes
 def test_collection_health_names_failing_and_partial_collectors(app, session):
     node_id, key, hostname = _enrol(app, session)
     _poll(app, node_id, key)
-    _task(session, node_id, "list_packages", age=timedelta(days=2))
+    _task(session, node_id, "list_packages", scan_status="succeeded", age=timedelta(days=2))
     _task(session, node_id, "list_packages", scan_status="succeeded")
     _task(session, node_id, "list_ports", scan_status="partial")
     _task(session, node_id, "list_auth_events", succeeded=False, error="journal unreadable")
@@ -267,6 +287,144 @@ def test_collection_health_names_failing_and_partial_collectors(app, session):
     assert collection["partial"] == ["list_ports"]
     assert collection["collectors"]["list_auth_events"]["error"] == "journal unreadable"
     assert collection["collectors"]["list_packages"]["state"] == health.FRESH
+
+
+def _upload(app, session, node_id, key, capability, data):
+    """Submit a result the way the agent does, and return its queued ingestion job."""
+    now = datetime.now(UTC)
+    task = NodeTask(
+        node_id=node_id, capability=capability, args={}, issued_at=now,
+        expires_at=now + timedelta(minutes=10), nonce=secrets.token_hex(16), dispatched_at=now,
+    )
+    session.add(task)
+    session.commit()
+    body = json.dumps(
+        {
+            "task_id": str(task.id),
+            "succeeded": True,
+            "result": {"capability": capability, "data": data},
+        }
+    ).encode()
+    assert _signed(app, node_id, key, "POST", "/api/v1/nodes/results", body) == {"accepted": True}
+    return session.execute(select(Job).where(Job.key == str(task.id))).scalar_one()
+
+
+def _run_ingest(session, monkeypatch, job):
+    """Run exactly this job through the worker, whatever else is queued."""
+    from athena.workers import worker
+
+    def claim_this(s):
+        claimed = s.get(Job, job.id)
+        claimed.attempts += 1
+        s.flush()
+        return claimed
+
+    monkeypatch.setattr(worker, "claim", claim_this)
+    assert worker._run_one()
+    session.expire_all()
+
+
+def _collector(client, hostname, capability):
+    (listed,) = _listed(client, hostname)["nodes"]
+    return listed["collection"]["collectors"][capability]
+
+
+PACKAGES = [{"name": "bash", "version": "5.2", "source": "deb"}]
+
+
+def test_a_queued_upload_is_not_observed_until_it_is_ingested(app, session, monkeypatch):
+    node_id, key, hostname = _enrol(app, session)
+    viewer = _signed_in(app, session, "viewer")
+    job = _upload(app, session, node_id, key, "list_packages", PACKAGES)
+    assert _collector(viewer, hostname, "list_packages")["state"] == health.NOT_OBSERVED
+    before = _events(session, node_id)
+
+    _run_ingest(session, monkeypatch, job)
+    assert _collector(viewer, hostname, "list_packages")["state"] == health.FRESH
+    assert _events(session, node_id) == before + 1
+
+
+def test_a_queued_upload_leaves_the_last_ingested_outcome_standing(app, session):
+    node_id, key, hostname = _enrol(app, session)
+    viewer = _signed_in(app, session, "viewer")
+    _task(session, node_id, "list_packages", scan_status="succeeded", age=timedelta(days=2))
+    _upload(app, session, node_id, key, "list_packages", PACKAGES)
+    assert _collector(viewer, hostname, "list_packages")["state"] == health.STALE
+
+
+def test_a_failed_ingestion_is_a_failed_collector(app, session, monkeypatch):
+    node_id, key, hostname = _enrol(app, session)
+    viewer = _signed_in(app, session, "viewer")
+    _task(session, node_id, "list_packages", scan_status="succeeded")
+    job = _upload(app, session, node_id, key, "list_packages", {"not": "a list"})
+    before = _events(session, node_id)
+
+    _run_ingest(session, monkeypatch, job)
+    collector = _collector(viewer, hostname, "list_packages")
+    assert collector["state"] == health.FAILED
+    assert "carries no package list" in collector["error"]
+    assert _events(session, node_id) == before + 1
+
+
+def test_an_ingestion_job_that_runs_out_of_attempts_is_a_failed_collector(
+    app, session, monkeypatch
+):
+    from athena.workers import node_ingest
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no scan can start")
+
+    monkeypatch.setattr(node_ingest, "start_scan", broken)
+    node_id, key, hostname = _enrol(app, session)
+    viewer = _signed_in(app, session, "viewer")
+    job = _upload(app, session, node_id, key, "list_packages", PACKAGES)
+    before = _events(session, node_id)
+
+    for _ in range(job.max_attempts - 1):
+        _run_ingest(session, monkeypatch, job)
+    assert _collector(viewer, hostname, "list_packages")["state"] == health.NOT_OBSERVED
+    assert _events(session, node_id) == before
+
+    _run_ingest(session, monkeypatch, job)
+    collector = _collector(viewer, hostname, "list_packages")
+    assert collector["state"] == health.FAILED
+    assert collector["error"] == fleet.NEVER_INGESTED
+    assert _events(session, node_id) == before + 1
+
+
+def test_interleaved_enrolments_are_reported_against_their_own_token(app, session):
+    admin = _signed_in(app, session, "admin", step_up=True)
+    minted = [
+        admin.post("/api/v1/nodes/enrol-token", json={"tier": "production"}).json()
+        for _ in range(2)
+    ]
+    first, second = minted
+    assert first["id"] != second["id"]
+
+    def lookup(entry):
+        response = admin.get(f"/api/v1/nodes/enrol-token/{entry['id']}")
+        assert response.status_code == 200, response.text
+        assert entry["token"] not in response.text
+        assert set(response.json()) == {"id", "expires_at", "consumed_at", "consumed_by_node"}
+        return response.json()
+
+    second_node, _key, second_host = _enrol(app, session, token=second["token"])
+    assert lookup(first)["consumed_by_node"] is None
+    assert lookup(first)["consumed_at"] is None
+    assert lookup(second)["consumed_by_node"] == {
+        "id": str(second_node), "display_name": second_host,
+    }
+
+    first_node, _key, first_host = _enrol(app, session, token=first["token"])
+    assert lookup(first)["consumed_by_node"] == {"id": str(first_node), "display_name": first_host}
+    assert lookup(second)["consumed_by_node"]["id"] == str(second_node)
+
+
+def test_enrol_token_status_is_for_admins_and_unknown_ids_are_404(app, session):
+    path = f"/api/v1/nodes/enrol-token/{uuid.uuid4()}"
+    assert _client(app).get(path).status_code == 401
+    assert _signed_in(app, session, "operator").get(path).status_code == 403
+    assert _signed_in(app, session, "admin").get(path).status_code == 404
 
 
 def test_filters_and_an_unknown_status_is_refused(app, session):

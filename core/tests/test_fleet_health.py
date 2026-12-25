@@ -61,7 +61,7 @@ def test_thresholds_must_be_ordered(kwargs):
         health.Thresholds(collector_stale_after=timedelta(hours=1), **kwargs)
 
 
-def outcome(age=timedelta(hours=1), succeeded=True, scan=None, error=None):
+def outcome(age=timedelta(hours=1), succeeded=True, scan="succeeded", error=None):
     return health.TaskOutcome(
         completed_at=NOW - age, succeeded=succeeded, scan_status=scan, error=error
     )
@@ -74,12 +74,17 @@ def collector(o, requested=True):
 def test_collector_states():
     assert collector(None) == health.NOT_OBSERVED
     assert collector(outcome()) == health.FRESH
-    assert collector(outcome(scan="succeeded")) == health.FRESH
+    assert collector(outcome(succeeded=False, scan=None)) == health.FAILED
     assert collector(outcome(succeeded=False, error="x")) == health.FAILED
     assert collector(outcome(scan="failed")) == health.FAILED
     assert collector(outcome(age=timedelta(hours=13))) == health.STALE
     assert collector(outcome(), requested=False) == health.NOT_REQUESTED
     assert collector(None, requested=False) == health.NOT_REQUESTED
+
+
+@pytest.mark.parametrize("scan", [None, "running"])
+def test_an_upload_without_a_finished_scan_is_not_observed(scan):
+    assert collector(outcome(age=timedelta(seconds=1), scan=scan)) == health.NOT_OBSERVED
 
 
 def test_a_partial_run_is_never_fresh_however_recent():

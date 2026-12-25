@@ -78,6 +78,9 @@ def collector_state(
         return NOT_OBSERVED
     if outcome.succeeded is False or outcome.scan_status == "failed":
         return FAILED
+    if outcome.scan_status in (None, "running"):
+        # Uploaded but not ingested: the inventory does not hold this result.
+        return NOT_OBSERVED
     if outcome.scan_status == "partial":
         return PARTIAL
     if now - outcome.completed_at > thresholds.collector_stale_after:

@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from athena.config import get_settings
 from athena.db.models import Node
-from athena.nodes import alerts
+from athena.nodes import alerts, fleet
 from athena.nodes.protocol import EVIDENCE_CAPABILITY
 from athena.notify.message import (
     KIND_HEADLINES,
@@ -46,12 +46,13 @@ UNANSWERED_OFFLINE = text(
 )
 
 STREAK_OUTCOMES = text(
-    "WITH outcome AS ("
+    "WITH outcome AS ("  # noqa: S608
     " SELECT t.node_id, t.capability, t.completed_at,"
-    " (t.succeeded IS FALSE OR s.status IS NOT DISTINCT FROM 'failed') AS failed"
+    f" {fleet.OUTCOME_FAILED} AS failed"
     " FROM node_task t LEFT JOIN scan_run s ON s.id = t.scan_run_id"
     " WHERE t.completed_at IS NOT NULL AND t.capability <> :evidence"
     " AND t.node_id = ANY(:ids)"
+    f" AND NOT {fleet.INGEST_PENDING}"
     "), last_ok AS ("
     " SELECT node_id, capability, max(completed_at) AS ok_at FROM outcome"
     " WHERE NOT failed GROUP BY node_id, capability"

@@ -20,10 +20,10 @@ from athena.nodes.protocol import EVIDENCE_CAPABILITY
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 COLLECTOR_FAILURES = text(
-    "SELECT t.capability, count(*) AS failures "
+    "SELECT t.capability, count(*) AS failures "  # noqa: S608
     "FROM node_task t LEFT JOIN scan_run s ON s.id = t.scan_run_id "
     "WHERE t.completed_at IS NOT NULL AND t.capability <> :evidence "
-    "AND (t.succeeded IS FALSE OR s.status IS NOT DISTINCT FROM 'failed') "
+    f"AND {fleet.OUTCOME_FAILED} AND NOT {fleet.INGEST_PENDING} "
     "GROUP BY t.capability ORDER BY t.capability"
 )
 

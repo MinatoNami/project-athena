@@ -49,7 +49,9 @@ Each slice is reviewable on its own. F1 and F2 come first because everything els
   capability is `fresh`, `stale`, `failed`, `partial` or `not_observed`, reusing `scan_run`
   status for partial runs. The node gets the ratio "n of m collectors fresh" plus the names of
   failing collectors. A collector the core never asks for, such as `check_file_integrity` with
-  no paths configured, is `not_requested` and excluded from the denominator.
+  no paths configured, is `not_requested` and excluded from the denominator. An uploaded
+  result counts only once it is ingested: while its job is queued the previous outcome stands
+  (`not_observed` if there is none), and a result whose ingestion failed or gave up is `failed`.
 - **Extend `GET /nodes`**:
   - per node: `status`, `collection` (as above), `tier`, open findings by severity on the
     node's asset, and `agent_version_behind` (compared with the newest version any enrolled
@@ -113,8 +115,9 @@ Rework `web/pages/nodes/index.vue`:
 - A 15-minute countdown matches `ENROLMENT_TTL`.
 - The token is never stored in client state after the dialog closes. The API already withholds
   it from idempotent replay.
-- The dialog waits on the `nodes` event and turns into "enrolled: <name>" when the node
-  arrives. If the token expires first, it says so and offers a new one.
+- The dialog waits on the `nodes` event, asks `GET /nodes/enrol-token/{id}` about its own
+  token (by the non-secret id returned at minting) and turns into "enrolled: <name>" once that
+  token is consumed, so concurrent enrolments do not complete each other's dialogs. If the token expires first, it says so and offers a new one.
 
 ### F5. Node detail additions
 

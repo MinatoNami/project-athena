@@ -7,11 +7,13 @@ from sqlalchemy import delete, or_, select, update
 
 from athena.db.models import Node, Notification
 from athena.nodes import alerts, health
+from athena.nodes.fleet import INGEST_KIND
 from athena.notify.message import (
     NODE_BACK_ONLINE_KIND,
     NODE_COLLECTION_FAILING_KIND,
     NODE_OFFLINE_KIND,
 )
+from athena.queue import enqueue, finish
 from tests.test_fleet_api import (
     _client,
     _poll,
@@ -203,7 +205,7 @@ def test_collection_failing_once_per_streak_and_again_after_a_success(app, sessi
     _sweep()
     assert len(_alerts(session, node_id, NODE_COLLECTION_FAILING_KIND)) == 1
 
-    _task(session, node_id, cap, succeeded=True, age=timedelta(hours=5))
+    _task(session, node_id, cap, scan_status="succeeded", age=timedelta(hours=5))
     _sweep()
     for hours in (4, 3, 2):
         _task(session, node_id, cap, succeeded=False, age=timedelta(hours=hours))
@@ -211,6 +213,24 @@ def test_collection_failing_once_per_streak_and_again_after_a_success(app, sessi
     failing = _alerts(session, node_id, NODE_COLLECTION_FAILING_KIND)
     assert len(failing) == 2
     assert failing[0].group_key != failing[1].group_key
+
+
+def test_uploads_that_are_never_ingested_make_a_streak_and_queued_ones_do_not(app, session):
+    node_id, key, _ = _enrol(app, session)
+    _poll(app, node_id, key)
+    cap = "list_packages"
+    for hours in (5, 4):
+        _task(session, node_id, cap, age=timedelta(hours=hours))
+    queued = _task(session, node_id, cap, age=timedelta(hours=3))
+    job = enqueue(session, kind=INGEST_KIND, key=str(queued.id), payload={})
+    session.commit()
+    _sweep()
+    assert _alerts(session, node_id, NODE_COLLECTION_FAILING_KIND) == []
+
+    finish(session, job, succeeded=True)
+    session.commit()
+    _sweep()
+    assert len(_alerts(session, node_id, NODE_COLLECTION_FAILING_KIND)) == 1
 
 
 def test_failures_of_different_collectors_do_not_make_a_streak(app, session):
