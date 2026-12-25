@@ -150,10 +150,44 @@ func (o *firewallOp) Preflight() error {
 	return nil
 }
 
+func (o *firewallOp) listing(args ...string) (nftListing, error) {
+	var listing nftListing
+	out, err := o.fw.Run.Run("nft", args...)
+	if err != nil {
+		return listing, err
+	}
+	if err := json.Unmarshal([]byte(out), &listing); err != nil {
+		return listing, fmt.Errorf("nft listing is not JSON: %w", err)
+	}
+	return listing, nil
+}
+
+// nft exits with the same status for a missing table and for any other listing
+// failure, so absence is read from a list of tables that nft did return.
+func (o *firewallOp) tablePresent() (bool, error) {
+	listing, err := o.listing("-j", "list", "tables")
+	if err != nil {
+		return false, fmt.Errorf("cannot list the nftables tables: %w", err)
+	}
+	for _, item := range listing.Nftables {
+		if item.Table != nil && item.Table.Family == "inet" && item.Table.Name == nftTable {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (o *firewallOp) Snapshot() (json.RawMessage, error) {
+	present, err := o.tablePresent()
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return mustJSON(map[string]any{"table_present": false}), nil
+	}
 	out, err := o.fw.Run.Run("nft", "-j", "list", "table", "inet", nftTable)
 	if err != nil {
-		return mustJSON(map[string]any{"table_present": false}), nil
+		return nil, err
 	}
 	if !json.Valid([]byte(out)) {
 		return nil, fmt.Errorf("nft returned a ruleset that is not JSON")
@@ -180,6 +214,13 @@ func (o *firewallOp) Apply() error {
 
 type nftListing struct {
 	Nftables []struct {
+		Table *struct {
+			Family string `json:"family"`
+			Name   string `json:"name"`
+		} `json:"table"`
+		Chain *struct {
+			Name string `json:"name"`
+		} `json:"chain"`
 		Rule *struct {
 			Chain   string `json:"chain"`
 			Handle  int64  `json:"handle"`
@@ -188,14 +229,19 @@ type nftListing struct {
 	} `json:"nftables"`
 }
 
+func (l nftListing) hasChain(name string) bool {
+	for _, item := range l.Nftables {
+		if item.Chain != nil && item.Chain.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (o *firewallOp) handles(chain string) ([]int64, error) {
-	out, err := o.fw.Run.Run("nft", "-j", "-a", "list", "chain", "inet", nftTable, chain)
+	listing, err := o.listing("-j", "-a", "list", "chain", "inet", nftTable, chain)
 	if err != nil {
 		return nil, err
-	}
-	var listing nftListing
-	if err := json.Unmarshal([]byte(out), &listing); err != nil {
-		return nil, fmt.Errorf("nft listing is not JSON: %w", err)
 	}
 	var found []int64
 	for _, item := range listing.Nftables {
@@ -206,7 +252,7 @@ func (o *firewallOp) handles(chain string) ([]int64, error) {
 	return found, nil
 }
 
-func (o *firewallOp) Verify() (bool, error) {
+func (o *firewallOp) Verify(json.RawMessage) (bool, error) {
 	for _, h := range o.hooks {
 		found, err := o.handles(h.chain)
 		if err != nil {
@@ -220,15 +266,23 @@ func (o *firewallOp) Verify() (bool, error) {
 }
 
 func (o *firewallOp) Rollback(json.RawMessage) error {
-	if _, err := o.fw.Run.Run("nft", "list", "table", "inet", nftTable); err != nil {
+	present, err := o.tablePresent()
+	if err != nil {
+		return err
+	}
+	if !present {
 		return nil
 	}
+	table, err := o.listing("-j", "list", "table", "inet", nftTable)
+	if err != nil {
+		return fmt.Errorf("cannot list the %s table: %w", nftTable, err)
+	}
 	for _, h := range o.hooks {
+		if !table.hasChain(h.chain) {
+			continue
+		}
 		found, err := o.handles(h.chain)
 		if err != nil {
-			if _, chainErr := o.fw.Run.Run("nft", "list", "chain", "inet", nftTable, h.chain); chainErr != nil {
-				continue
-			}
 			return err
 		}
 		for _, handle := range found {

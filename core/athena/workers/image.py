@@ -8,7 +8,7 @@ from athena.audit import record
 from athena.config import get_settings
 from athena.db.base import session_scope
 from athena.db.models import Asset
-from athena.inventory.service import finish_scan, record_components, start_scan
+from athena.inventory.service import finish_scan, record_components, scan_tag, start_scan
 from athena.queue import publish
 from athena.queue.registry import handler
 from athena.scanners import layers, syft
@@ -88,6 +88,7 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
                 "components": count,
                 "reference": reference,
                 "by_digest": by_digest,
+                **scan_tag(payload),
                 "sandbox_run": str(result.egress_run) if result.egress_run else None,
                 "warnings": len(warnings),
                 "notes": sorted(set(notes))[:10],

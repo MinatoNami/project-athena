@@ -53,7 +53,12 @@ type containerParams struct {
 type containerOp struct {
 	c    *Containers
 	name string
-	info *ContainerInfo
+	id   string
+}
+
+type containerSnapshot struct {
+	ID       string              `json:"id"`
+	Networks map[string]Endpoint `json:"networks"`
 }
 
 func (c *Containers) Prepare(_ string, raw json.RawMessage) (Operation, error) {
@@ -88,21 +93,40 @@ func (c *Containers) athenas(info ContainerInfo) bool {
 	return false
 }
 
-func (o *containerOp) inspect() (ContainerInfo, error) {
+func (o *containerOp) inspect(ref string) (ContainerInfo, error) {
 	if o.c.Docker == nil {
 		return ContainerInfo{}, refuse("the helper has no Docker API socket configured")
 	}
-	return o.c.Docker.Inspect(o.name)
+	return o.c.Docker.Inspect(ref)
+}
+
+// A name can move to a replacement container, so everything after preflight
+// addresses the container by the ID that preflight checked.
+func (o *containerOp) inspectID(id string) (ContainerInfo, error) {
+	if id == "" {
+		return ContainerInfo{}, fmt.Errorf("no container id is recorded for %s", o.name)
+	}
+	info, err := o.inspect(id)
+	if err != nil {
+		return ContainerInfo{}, fmt.Errorf("container %s (%s): %w", o.name, id, err)
+	}
+	if info.ID != id {
+		return ContainerInfo{}, fmt.Errorf("docker answered with container %s, not %s", info.ID, id)
+	}
+	return info, nil
 }
 
 func (o *containerOp) Preflight() error {
-	info, err := o.inspect()
+	info, err := o.inspect(o.name)
 	if err != nil {
 		var refusal *Refusal
 		if ok := asRefusal(err, &refusal); ok {
 			return refusal
 		}
 		return refuse("cannot inspect container %s: %v", o.name, err)
+	}
+	if info.ID == "" {
+		return refuse("docker returned no id for container %s", o.name)
 	}
 	if o.c.athenas(info) {
 		return refuse("%s is part of Athena and cannot be isolated", o.name)
@@ -112,16 +136,16 @@ func (o *containerOp) Preflight() error {
 			return refuse("%s uses the host network and cannot be isolated by detaching it", o.name)
 		}
 	}
-	o.info = &info
+	o.id = info.ID
 	return nil
 }
 
 func (o *containerOp) Snapshot() (json.RawMessage, error) {
-	info, err := o.inspect()
+	info, err := o.inspectID(o.id)
 	if err != nil {
 		return nil, err
 	}
-	return mustJSON(map[string]any{"id": info.ID, "networks": info.Networks}), nil
+	return mustJSON(containerSnapshot{ID: info.ID, Networks: info.Networks}), nil
 }
 
 func attached(info ContainerInfo) []string {
@@ -136,7 +160,7 @@ func attached(info ContainerInfo) []string {
 }
 
 func (o *containerOp) Apply() error {
-	info, err := o.inspect()
+	info, err := o.inspectID(o.id)
 	if err != nil {
 		return err
 	}
@@ -148,8 +172,20 @@ func (o *containerOp) Apply() error {
 	return nil
 }
 
-func (o *containerOp) Verify() (bool, error) {
-	info, err := o.inspect()
+func readContainerSnapshot(snapshot json.RawMessage) (containerSnapshot, error) {
+	var before containerSnapshot
+	if err := json.Unmarshal(snapshot, &before); err != nil {
+		return before, fmt.Errorf("the network snapshot is unreadable: %w", err)
+	}
+	return before, nil
+}
+
+func (o *containerOp) Verify(snapshot json.RawMessage) (bool, error) {
+	before, err := readContainerSnapshot(snapshot)
+	if err != nil {
+		return false, err
+	}
+	info, err := o.inspectID(before.ID)
 	if err != nil {
 		return false, err
 	}
@@ -157,14 +193,11 @@ func (o *containerOp) Verify() (bool, error) {
 }
 
 func (o *containerOp) Rollback(snapshot json.RawMessage) error {
-	var before struct {
-		ID       string              `json:"id"`
-		Networks map[string]Endpoint `json:"networks"`
+	before, err := readContainerSnapshot(snapshot)
+	if err != nil {
+		return err
 	}
-	if err := json.Unmarshal(snapshot, &before); err != nil {
-		return fmt.Errorf("the network snapshot is unreadable: %w", err)
-	}
-	info, err := o.inspect()
+	info, err := o.inspectID(before.ID)
 	if err != nil {
 		return err
 	}
@@ -184,7 +217,7 @@ func (o *containerOp) Rollback(snapshot json.RawMessage) error {
 			return err
 		}
 	}
-	after, err := o.inspect()
+	after, err := o.inspectID(before.ID)
 	if err != nil {
 		return err
 	}

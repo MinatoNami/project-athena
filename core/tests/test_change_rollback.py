@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -564,6 +566,103 @@ def test_an_approver_requests_a_rollback_that_the_executor_carries_out(
     assert again.status_code == 409
 
 
+class SlowWatchedNoop(WatchedNoop):
+    """Holds its health check and its rollback open until the test lets each one go."""
+
+    def __init__(self, target: Watched, **kwargs: Any) -> None:
+        super().__init__(target, **kwargs)
+        self.checking, self.checked = threading.Event(), threading.Event()
+        self.undoing, self.undone = threading.Event(), threading.Event()
+
+    def health(self, request: ActionRequest, plan: Any) -> bool:
+        answer = super().health(request, plan)
+        self.checking.set()
+        assert self.checked.wait(20)
+        return answer
+
+    def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None:
+        self.undoing.set()
+        assert self.undone.wait(20)
+        super().rollback(request, plan, applied)
+
+
+def _unlocked(engine, change):
+    """Fails at once if any transaction still holds the change record."""
+    with engine.begin() as connection:
+        connection.execute(
+            text("SELECT id FROM change_record WHERE id = :id FOR UPDATE NOWAIT"), {"id": change}
+        ).one()
+
+
+@pytest.mark.parametrize("healthy", [True, False])
+def test_a_rollback_requested_during_a_health_check_wins_and_runs_once(
+    engine, role_engines, grant_key, issue, users, monkeypatch, healthy
+):
+    change, grant = issue()
+    target = Watched(healthy=healthy)
+    action = SlowWatchedNoop(target)
+    executor = _executor(role_engines, grant_key, action)
+    other = _executor(role_engines, grant_key, action)
+    executor.run_once()
+    client = _client(_api(role_engines, monkeypatch), users, "approver")
+
+    with ThreadPoolExecutor(1) as pool:
+        watching = pool.submit(executor.watch)
+        try:
+            assert action.checking.wait(20)
+            _unlocked(engine, change)
+            asked = client.post(f"/api/v1/change-records/{change}/rollback", json={"reason": "no"})
+            assert asked.status_code == 202, asked.text
+            action.checked.set()
+
+            assert action.undoing.wait(20)
+            _unlocked(engine, change)
+            with engine.connect() as connection:
+                started = connection.execute(
+                    text("SELECT rollback_started_at FROM approval_grant WHERE id = :id"),
+                    {"id": grant},
+                ).scalar_one()
+            assert started is not None, "the mark is committed before the rollback runs"
+            assert other.watch() == [], "the grant lock keeps a second executor off it"
+        finally:
+            action.checked.set()
+            action.undone.set()
+        outcomes = watching.result(20)
+
+    assert [o.record_state for o in outcomes] == ["rolled_back"]
+    assert target.calls.count("rollback") == 1
+    assert target.health_calls == 1, "a requested rollback needs no further health check"
+    assert _audit(engine, change)[-1][1]["trigger"] == "human"
+    assert _record(engine, change).health_state == "cancelled"
+
+
+def test_a_health_answer_that_arrives_after_another_executor_rolled_back_changes_nothing(
+    engine, role_engines, grant_key, issue
+):
+    change, _ = issue()
+    target = Watched(healthy=True)
+    slow = SlowWatchedNoop(target, window=timedelta(milliseconds=50))
+    first = _executor(role_engines, grant_key, slow)
+    second = _executor(role_engines, grant_key, WatchedNoop(target))
+    first.run_once()
+    time.sleep(0.1)
+
+    with ThreadPoolExecutor(1) as pool:
+        watching = pool.submit(first.watch)
+        try:
+            assert slow.checking.wait(20)
+            target.healthy = False
+            assert [o.record_state for o in second.watch()] == ["rolled_back"]
+        finally:
+            slow.checked.set()
+            slow.undone.set()
+        assert watching.result(20) == []
+
+    assert _record(engine, change).state == "rolled_back"
+    assert target.calls.count("rollback") == 1
+    assert "CHANGE_HEALTH_PASSED" not in _actions(engine, change)
+
+
 def _audit_any(engine, change):
     with engine.connect() as connection:
         return [
@@ -728,7 +827,7 @@ def test_the_guard_sets_a_window_once_and_a_rollback_request_once(
         (EXECUTOR, "UPDATE change_record SET attention_notified_at = now()"),
         (EXECUTOR, "UPDATE change_record SET rollback_reason = 'x'"),
         (EXECUTOR, "SELECT requested_by FROM approval_proposal LIMIT 1"),
-        (EXECUTOR, "SELECT level FROM action_autonomy LIMIT 1"),
+        (EXECUTOR, "SELECT updated_by FROM action_autonomy LIMIT 1"),
         (EXECUTOR, "SELECT 1 FROM verification_run LIMIT 1"),
         (API, "UPDATE change_record SET health_state = 'passed'"),
         (API, "UPDATE change_record SET attention_notified_at = now()"),

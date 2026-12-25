@@ -6,7 +6,7 @@ from datetime import timedelta
 from enum import StrEnum
 from typing import Any
 
-from athena_executor.actions.base import Action, ActionRequest
+from athena_executor.actions.base import Action, ActionRequest, HealthUnknown
 from athena_executor.canonical import sha256_hex
 from athena_executor.credentials import (
     ApplyContext,
@@ -37,6 +37,7 @@ class RunResult:
     credentials: tuple[str, ...] = ()
     observation: Any = None
     health_window: timedelta | None = None
+    reference: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -110,10 +111,9 @@ class Runner:
 
             steps.append("verify")
             if _verified(action, applying, plan, applied):
-                verified = result(
-                    RunStatus.VERIFIED, None, _observed(action, applying, plan, applied)
-                )
-                return _watched(verified, action)
+                observed = _observed(action, applying, plan, applied)
+                verified = _watched(result(RunStatus.VERIFIED, None, observed), action)
+                return _referenced(verified, action, applying, plan, applied)
             if not action.reversible:
                 return result(RunStatus.NEEDS_HUMAN, "verify failed")
             return self._compensate(
@@ -151,7 +151,9 @@ class Runner:
             steps.append("verify")
             if _verified(action, request, approved_plan, None):
                 completed = result(RunStatus.VERIFIED, "the interrupted apply had completed")
-                return _watched(completed, action)
+                return _referenced(
+                    _watched(completed, action), action, request, approved_plan, None
+                )
             return self._compensate(
                 action, request, approved_plan, None, steps, result, "an apply was interrupted"
             )
@@ -159,7 +161,14 @@ class Runner:
             context.close()
             deactivate(token)
 
-    def check_health(self, grant: VerifiedGrant, approved_plan: Any) -> bool:
+    def health_interval(self, action_name: str) -> timedelta:
+        try:
+            return self._registry.get(action_name).health_interval
+        except UnknownAction:
+            return timedelta(0)
+
+    def check_health(self, grant: VerifiedGrant, approved_plan: Any) -> bool | None:
+        """True or False for a judged change, None when the check got no answer."""
         if not isinstance(grant, VerifiedGrant):
             raise TypeError("the runner only accepts a grant the verifier authenticated")
         if not _plan_matches(approved_plan, grant):
@@ -170,14 +179,20 @@ class Runner:
             return False
         context = self._context(grant)
         request = ActionRequest(target=grant.target, parameters=grant.parameters, context=context)
+        token = activate(context)
         try:
             return action.health(request, approved_plan) is True
+        except HealthUnknown:
+            return None
         except Exception:
             return False
         finally:
             context.close()
+            deactivate(token)
 
-    def roll_back(self, grant: VerifiedGrant, approved_plan: Any, reason: str) -> RunResult:
+    def roll_back(
+        self, grant: VerifiedGrant, approved_plan: Any, reason: str, *, applied: Any = None
+    ) -> RunResult:
         if not isinstance(grant, VerifiedGrant):
             raise TypeError("the runner only accepts a grant the verifier authenticated")
 
@@ -199,10 +214,14 @@ class Runner:
             return result(RunStatus.NEEDS_HUMAN, f"{reason}; the action is irreversible")
         context = self._context(grant)
         request = ActionRequest(target=grant.target, parameters=grant.parameters, context=context)
+        token = activate(context)
         try:
-            return self._compensate(action, request, approved_plan, None, steps, result, reason)
+            return self._compensate(
+                action, request, approved_plan, applied, steps, result, reason
+            )
         finally:
             context.close()
+            deactivate(token)
 
     @staticmethod
     def _compensate(
@@ -236,6 +255,16 @@ def _verified(action: Action, request: ActionRequest, plan: Any, applied: Any) -
         return action.verify(request, plan, applied) is True
     except Exception:
         return False
+
+
+def _referenced(
+    verified: RunResult, action: Action, request: ActionRequest, plan: Any, applied: Any
+) -> RunResult:
+    try:
+        found = action.reference(request, plan, applied)
+    except Exception:
+        return verified
+    return replace(verified, reference=dict(found)) if found else verified
 
 
 def _plan_matches(plan: Any, grant: VerifiedGrant) -> bool:

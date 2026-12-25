@@ -11,13 +11,14 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, text
+from sqlalchemy import column, delete, exists, select, table, text
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, administer_with_step_up, can_operate, can_read, db
 from athena.api.idempotency import withhold_from_replay
 from athena.audit import record, record_isolated
-from athena.db.models import Node, NodeEnrolmentToken, NodeNonce, NodeTask
+from athena.db.models import EvidenceRequestRecord, Node, NodeEnrolmentToken, NodeNonce, NodeTask
 from athena.nodes.keys import task_signing_key, task_signing_public_key
 from athena.nodes.paths import MAX_USER_PATHS, validate_user_paths
 from athena.nodes.protocol import (
@@ -35,15 +36,22 @@ from athena.nodes.protocol import (
 
 router = APIRouter(prefix="/nodes", tags=["nodes"])
 
+investigation_hold = table("investigation_hold", column("finding_id", PG_UUID(as_uuid=True)))
+
 ENROLMENT_TTL = timedelta(minutes=15)
 MAX_NODE_REQUEST_BYTES = 32 * 1024 * 1024
 OBSERVE_CAPABILITIES = sorted(CAPABILITIES)
 MAX_GRANT_RESULT_BYTES = 1024 * 1024
 REVOCATION_LOOKBACK = timedelta(hours=1)
 
+# A poll response can be lost after core commits the dispatch, so an unfinished
+# delivery is leased, not final. The node answers a repeat without applying twice.
+GRANT_DELIVERY_LEASE = timedelta(seconds=60)
+
 PENDING_GRANT_TASKS = text(
-    "SELECT id, grant_id, op, grant_payload, grant_signature, nonce, created_at "
-    "FROM node_grant_task WHERE node_id = :node AND dispatched_at IS NULL "
+    "SELECT id, grant_id, op, grant_payload, grant_signature, nonce, dispatched_at "
+    "FROM node_grant_task WHERE node_id = :node "
+    "AND (dispatched_at IS NULL OR dispatched_at <= :lease_cutoff) "
     "AND completed_at IS NULL AND expires_at > :now AND NOT (op = 'apply' AND :halted) "
     "ORDER BY created_at, id LIMIT 10 FOR UPDATE SKIP LOCKED"
 )
@@ -305,22 +313,29 @@ async def authenticated_node(
 @router.get("/tasks")
 def poll_tasks(node: Node = Depends(authenticated_node), session: Session = Depends(db)) -> dict:
     now = datetime.now(UTC)
-    pending = session.execute(
-        select(NodeTask)
-        .where(
-            NodeTask.node_id == node.id,
-            NodeTask.completed_at.is_(None),
-            NodeTask.expires_at > now,
+    from athena.control import is_halted, lock_controls
+
+    lock_controls(session, exclusive=False)
+    query = select(NodeTask).where(
+        NodeTask.node_id == node.id,
+        NodeTask.completed_at.is_(None),
+        NodeTask.expires_at > now,
+    )
+    if is_halted(session):
+        query = query.where(NodeTask.capability != EVIDENCE_CAPABILITY)
+    else:
+        query = query.where(
+            ~exists(
+                select(1)
+                .select_from(EvidenceRequestRecord)
+                .join(
+                    investigation_hold,
+                    investigation_hold.c.finding_id == EvidenceRequestRecord.finding_id,
+                )
+                .where(EvidenceRequestRecord.node_task_id == NodeTask.id)
+            )
         )
-        .order_by(NodeTask.issued_at)
-        .limit(10)
-    ).scalars().all()
-
-    if any(task.capability == EVIDENCE_CAPABILITY for task in pending):
-        from athena.control import is_halted
-
-        if is_halted(session):
-            pending = [task for task in pending if task.capability != EVIDENCE_CAPABILITY]
+    pending = session.execute(query.order_by(NodeTask.issued_at).limit(10)).scalars().all()
 
     key = task_signing_key()
     envelopes = _grant_envelopes(session, node, now, key)
@@ -345,7 +360,13 @@ def _grant_envelopes(session: Session, node: Node, now: datetime, key) -> list[d
     from athena.control import is_halted
 
     rows = session.execute(
-        PENDING_GRANT_TASKS, {"node": node.id, "now": now, "halted": is_halted(session)}
+        PENDING_GRANT_TASKS,
+        {
+            "node": node.id,
+            "now": now,
+            "lease_cutoff": now - GRANT_DELIVERY_LEASE,
+            "halted": is_halted(session),
+        },
     ).all()
     if not rows:
         return []
@@ -364,7 +385,7 @@ def _grant_envelopes(session: Session, node: Node, now: datetime, key) -> list[d
                         "grant_signature": row.grant_signature,
                     },
                     nonce=row.nonce.strip(),
-                    issued_at=row.created_at,
+                    issued_at=now,
                 ),
                 key,
             )
@@ -374,7 +395,12 @@ def _grant_envelopes(session: Session, node: Node, now: datetime, key) -> list[d
             actor=f"node:{node.id}",
             action="NODE_GRANT_DELIVERED",
             subject=f"node:{node.id}",
-            detail={"task_id": str(row.id), "grant_id": str(row.grant_id), "op": row.op},
+            detail={
+                "task_id": str(row.id),
+                "grant_id": str(row.grant_id),
+                "op": row.op,
+                "redelivery": row.dispatched_at is not None,
+            },
         )
     return envelopes
 

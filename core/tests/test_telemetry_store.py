@@ -148,6 +148,69 @@ def test_over_budget_events_are_counted_and_show_as_a_gap(session, budget):
     assert tuple(day) == (3, 3)
 
 
+def _day(session, source):
+    return tuple(
+        session.execute(
+            text("SELECT accepted, over_budget FROM telemetry_source_day WHERE source_id = :s"),
+            {"s": source},
+        ).one()
+    )
+
+
+def test_a_replayed_event_does_not_use_the_last_budget_slot(session, budget):
+    budget(2)
+    when = watermark.bucket_start(datetime.now(UTC) - timedelta(hours=1)) + timedelta(seconds=30)
+    source = _source()
+    replayed, new = _exec(when, 210), _exec(when + timedelta(seconds=1), 211)
+    _ingest(session, source, [replayed])
+
+    result = _ingest(session, source, [replayed, new])
+    assert (result.accepted, result.duplicates, result.over_budget) == (1, 1, 0)
+    assert _day(session, source) == (2, 0)
+    start = watermark.bucket_start(when)
+    assert watermark.gaps(session, source, start, start + timedelta(minutes=5)) == []
+
+    full = _ingest(session, source, [new, _exec(when + timedelta(seconds=2), 212), replayed])
+    assert (full.accepted, full.duplicates, full.over_budget) == (0, 2, 1)
+    assert _day(session, source) == (2, 1)
+    fresh = watermark.freshness(session, source)
+    assert (fresh.accepted, fresh.duplicates, fresh.over_budget) == (2, 3, 1)
+
+
+def test_duplicates_within_a_batch_do_not_use_budget(session, budget):
+    budget(2)
+    when = watermark.bucket_start(datetime.now(UTC) - timedelta(hours=1)) + timedelta(seconds=30)
+    source = _source()
+    first, second, third = (_exec(when + timedelta(seconds=i), 220 + i) for i in range(3))
+    result = _ingest(session, source, [first, second, first, third, third])
+    assert (result.accepted, result.duplicates, result.over_budget) == (2, 2, 1)
+    assert _day(session, source) == (2, 1)
+    stored = session.execute(
+        text("SELECT event_time FROM telemetry_event WHERE source_id = :s ORDER BY event_time"),
+        {"s": source},
+    ).scalars()
+    assert list(stored) == [when, when + timedelta(seconds=1)]
+
+
+def test_gaps_from_a_very_old_start_only_walk_retained_buckets(session):
+    now = datetime.now(UTC)
+    source = _source()
+    _ingest(session, source, [_exec(now - timedelta(hours=1), 230)], now=now)
+    kept_from = watermark.retention_start(now)
+    since = datetime(1, 1, 1, tzinfo=UTC)
+
+    # Walking every bucket since year 1 would take hundreds of millions of steps.
+    found = watermark.gaps(session, source, since, now, now=now)
+    expired = [g for g in found if g.reason == watermark.EXPIRED]
+    assert expired == [watermark.Gap(since, kept_from, watermark.EXPIRED)]
+    assert found[1:] == watermark.gaps(session, source, kept_from, now, now=now)
+
+    ended = kept_from - timedelta(days=1)
+    assert watermark.gaps(session, source, since, ended, now=now) == [
+        watermark.Gap(since, ended, watermark.EXPIRED)
+    ]
+
+
 def test_silence_and_unobserved_intervals_are_gaps(session):
     now = datetime.now(UTC)
     size = watermark.bucket_seconds()

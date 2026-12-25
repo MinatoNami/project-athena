@@ -214,7 +214,7 @@ def test_the_api_can_only_read_signer_owned_state(role_engines, statement):
         "UPDATE approval_grant SET payload = payload",
         "UPDATE approver_credential SET sign_count = sign_count",
         "SELECT 1 FROM signer_challenge LIMIT 1",
-        "SELECT 1 FROM finding LIMIT 1",
+        "SELECT risk_band FROM finding LIMIT 1",
     ],
 )
 def test_the_executor_touches_only_claim_columns(role_engines, statement):
@@ -253,7 +253,7 @@ def test_the_signer_reads_only_the_columns_it_checks(role_engines):
 @pytest.mark.parametrize(
     "statement",
     [
-        "SELECT 1 FROM change_record LIMIT 1",
+        "SELECT dry_run_output FROM change_record LIMIT 1",
         "SELECT 1 FROM approval_grant LIMIT 1",
         "SELECT 1 FROM approver_credential LIMIT 1",
     ],

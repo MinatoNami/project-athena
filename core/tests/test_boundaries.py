@@ -572,7 +572,7 @@ def test_only_the_executor_mounts_its_private_key() -> None:
     assert "master_key" not in executor["secrets"]
     egress = compose["services"]["executor-egress"]
     assert egress["environment"]["ATHENA_DB_USER"] == "athena_executor_egress"
-    assert set(egress["networks"]) == {"executoregress", "egress"}
+    assert set(egress["networks"]) == {"executoregress", "executoruplink"}
     assert compose["networks"]["executoregress"]["internal"] is True
     sharing = {
         name

@@ -25,6 +25,7 @@ class ExecutorSettings(BaseSettings):
 
     noop_health_window_seconds: float = Field(default=0.0, ge=0)
     noop_healthy: bool = True
+    host_health_window_seconds: float = Field(default=3600.0, gt=0)
 
     grant_public_key_file: str | None = None
     grant_max_lifetime_seconds: int = Field(default=900, gt=0)
@@ -33,8 +34,10 @@ class ExecutorSettings(BaseSettings):
     egress_proxy: str | None = None
 
     forge_hosts: str = "github.com=github,gitlab.com=gitlab"
+    forge_rollback_window_seconds: float = Field(default=3600.0, gt=0, le=604800)
     forge_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     node_result_timeout_seconds: int = Field(default=900, gt=0)
+    node_health_timeout_seconds: float = Field(default=60.0, gt=0)
     node_poll_interval_seconds: float = Field(default=2.0, gt=0)
 
     def database_url(self) -> URL:
@@ -70,8 +73,20 @@ class ExecutorSettings(BaseSettings):
         return timedelta(seconds=self.node_result_timeout_seconds)
 
     @property
+    def node_health_timeout(self) -> timedelta:
+        return timedelta(seconds=self.node_health_timeout_seconds)
+
+    @property
+    def host_health_window(self) -> timedelta:
+        return timedelta(seconds=self.host_health_window_seconds)
+
+    @property
     def grant_max_lifetime(self) -> timedelta:
         return timedelta(seconds=self.grant_max_lifetime_seconds)
+
+    @property
+    def forge_rollback_window(self) -> timedelta:
+        return timedelta(seconds=self.forge_rollback_window_seconds)
 
     @property
     def noop_health_window(self) -> timedelta:

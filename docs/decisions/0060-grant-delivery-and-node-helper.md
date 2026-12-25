@@ -17,6 +17,7 @@ Mitigating actions on a host (firewall block, stopping a service, isolating a co
 
 ## Consequences
 
+- A poll response can be lost after core records the delivery, so a delivery is a 60-second lease: an unfinished, unexpired task is offered again with the same task id. The agent keeps signed results until core accepts them and resends them for a repeated task, and the helper answers a repeated `apply` from its journal, so a change never runs twice.
 - Core relays and can withhold work, but cannot change what runs. A compromised core could re-deliver a signed, unexpired grant it read from `approval_grant`; the helper's nonce cache, journal and the 15-minute expiry bound that to the action an approver already signed. The revocation list is relayed by core, so it protects against stale delivery, not against a compromised core.
 - Result authenticity rests on the node's enrolment key, which core recorded at enrolment; re-enrolment is audited.
 - The helper's unit allows `AF_INET` because package pins download packages, and keeps `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_SETUID`, `CAP_SETGID` for package maintainer scripts. Operators who do not need pins can drop the action with `--helper-actions`.

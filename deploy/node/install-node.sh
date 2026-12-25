@@ -55,7 +55,7 @@ ALREADY_ENROLLED=0
 if (( ! ALREADY_ENROLLED )) && [[ -z "$CORE" || -z "$TOKEN" ]]; then
     echo "usage: install-node.sh --core URL --token TOKEN [--binary PATH] [--bundle PATH]" >&2
     echo "                       [--release-tag vX.Y.Z] [--skip-verify REASON]" >&2
-    echo "                       [--with-helper --grant-public-key FILE [--helper-binary PATH]" >&2
+    echo "                       [--with-helper --grant-public-key FILE [--helper-binary PATH] [--helper-bundle PATH]" >&2
     echo "                        [--helper-actions host.firewall_block,host.service_stop,...]]" >&2
     echo "                       [--auth-journal | --no-auth-journal]" >&2
     echo "                       [--user-path /home/USER/FILE.json ... | --no-user-paths]" >&2
@@ -63,12 +63,22 @@ if (( ! ALREADY_ENROLLED )) && [[ -z "$CORE" || -z "$TOKEN" ]]; then
     exit 2
 fi
 [[ -f "$BIN_SRC" ]] || { echo "agent binary not found at $BIN_SRC" >&2; exit 1; }
+[[ -f "$UNIT_SRC" ]] || { echo "agent unit not found at $UNIT_SRC" >&2; exit 1; }
 if (( WITH_HELPER )); then
     [[ -f "$HELPER_SRC" ]] || { echo "helper binary not found at $HELPER_SRC" >&2; exit 1; }
+    [[ -f "$HELPER_UNIT_SRC" ]] || { echo "helper unit not found at $HELPER_UNIT_SRC" >&2; exit 1; }
     [[ -s "$GRANT_KEY" ]] || {
         echo "--with-helper needs --grant-public-key FILE: the signer's grant public key, never the node-task key" >&2
         exit 2
     }
+    ACTIONS_JSON=""
+    if [[ -n "$HELPER_ACTIONS" ]]; then
+        IFS=',' read -r -a CHOSEN <<< "$HELPER_ACTIONS"
+        for action in "${CHOSEN[@]}"; do
+            [[ "$action" =~ ^[a-z][a-z0-9_.]{0,63}$ ]] || { echo "bad helper action: $action" >&2; exit 2; }
+            ACTIONS_JSON="${ACTIONS_JSON:+$ACTIONS_JSON,}\"$action\""
+        done
+    fi
 fi
 if [[ "$AUTH_JOURNAL" == on ]]; then
     [[ -f "$AUTH_JOURNAL_SRC" ]] || { echo "journal drop-in not found at $AUTH_JOURNAL_SRC" >&2; exit 1; }
@@ -112,8 +122,14 @@ BUNDLE="${BUNDLE:-$BIN_SRC.sigstore.json}"
 # shellcheck source=/dev/null
 . "$VERIFY_LIB"
 
-STAGED_BIN="$(mktemp)"
-trap 'rm -f "$STAGED_BIN"' EXIT
+# Everything is staged and checked here first; nothing on the host changes until
+# every input has passed.
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+STAGED_BIN="$STAGE/athena-node"
+STAGED_HELPER="$STAGE/athena-helper"
+STAGED_GRANT_KEY="$STAGE/grant.pub"
+STAGED_CONFIG="$STAGE/helper.json"
 cp "$BIN_SRC" "$STAGED_BIN"
 BIN_SHA256="$( (sha256sum "$STAGED_BIN" 2>/dev/null || shasum -a 256 "$STAGED_BIN") | cut -d' ' -f1)"
 if [[ -n "$SKIP_VERIFY_REASON" ]]; then
@@ -131,6 +147,32 @@ else
     fi
     echo "  verified $BIN_SRC: signed by $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW (sha256 $BIN_SHA256)"
     PROVENANCE="VERIFIED sha256 $BIN_SHA256 signer $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW${RELEASE_TAG:+@refs/tags/$RELEASE_TAG} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+fi
+
+helper_validate() {
+    "$STAGED_HELPER" validate --config "$STAGED_CONFIG" --grant-public-key "$STAGED_GRANT_KEY" \
+        --node-state /var/lib/athena-node/node.json
+}
+
+if (( WITH_HELPER )); then
+    cp "$HELPER_SRC" "$STAGED_HELPER"
+    HELPER_SHA256="$( (sha256sum "$STAGED_HELPER" 2>/dev/null || shasum -a 256 "$STAGED_HELPER") | cut -d' ' -f1)"
+    if [[ -n "$SKIP_VERIFY_REASON" ]]; then
+        release_log_skip "athena-helper binary $HELPER_SRC (sha256 $HELPER_SHA256)" "$SKIP_VERIFY_REASON"
+    elif ! release_verify_blob "$STAGED_HELPER" "${HELPER_BUNDLE:-$HELPER_SRC.sigstore.json}" "$RELEASE_TAG"; then
+        echo "refusing to install $HELPER_SRC: it is not a signed Athena release binary; nothing was changed." >&2
+        exit 1
+    else
+        echo "  verified $HELPER_SRC: signed by $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW (sha256 $HELPER_SHA256)"
+    fi
+    chmod 0700 "$STAGED_HELPER"
+    cp "$GRANT_KEY" "$STAGED_GRANT_KEY"
+    printf '{%s}\n' "${ACTIONS_JSON:+\"actions\":[$ACTIONS_JSON]}" > "$STAGED_CONFIG"
+    helper_validate || {
+        echo "the helper refused its grant key or configuration; nothing was changed" >&2
+        echo "  (if it could not be executed, point TMPDIR at a directory that is not mounted noexec)" >&2
+        exit 1
+    }
 fi
 
 [[ $EUID -eq 0 ]] || { echo "run as root: the agent needs a service account and a unit file" >&2; exit 1; }
@@ -178,32 +220,14 @@ else
 fi
 
 if (( WITH_HELPER )); then
-    STAGED_HELPER="$(mktemp)"
-    trap 'rm -f "$STAGED_BIN" "$STAGED_HELPER"' EXIT
-    cp "$HELPER_SRC" "$STAGED_HELPER"
-    HELPER_SHA256="$( (sha256sum "$STAGED_HELPER" 2>/dev/null || shasum -a 256 "$STAGED_HELPER") | cut -d' ' -f1)"
-    if [[ -n "$SKIP_VERIFY_REASON" ]]; then
-        release_log_skip "athena-helper binary $HELPER_SRC (sha256 $HELPER_SHA256)" "$SKIP_VERIFY_REASON"
-    elif ! release_verify_blob "$STAGED_HELPER" "${HELPER_BUNDLE:-$HELPER_SRC.sigstore.json}" "$RELEASE_TAG"; then
-        echo "refusing to install $HELPER_SRC: it is not a signed Athena release binary." >&2
-        exit 1
-    fi
+    # A first enrolment only now has the node-task key that the grant key must differ from.
+    helper_validate \
+        || { echo "the helper refused this node's identity; the helper was not installed" >&2; exit 1; }
     install -m 0755 "$STAGED_HELPER" /usr/local/bin/athena-helper
     install -m 0644 "$HELPER_UNIT_SRC" /etc/systemd/system/athena-helper.service
     install -d -m 0755 /etc/athena-helper
-    install -m 0644 "$GRANT_KEY" /etc/athena-helper/grant.pub
-    ACTIONS_JSON=""
-    if [[ -n "$HELPER_ACTIONS" ]]; then
-        IFS=',' read -r -a CHOSEN <<< "$HELPER_ACTIONS"
-        for action in "${CHOSEN[@]}"; do
-            [[ "$action" =~ ^[a-z][a-z0-9_.]{0,63}$ ]] || { echo "bad helper action: $action" >&2; exit 2; }
-            ACTIONS_JSON="${ACTIONS_JSON:+$ACTIONS_JSON,}\"$action\""
-        done
-        printf '{"actions":[%s]}\n' "$ACTIONS_JSON" > /etc/athena-helper/helper.json
-    else
-        printf '{}\n' > /etc/athena-helper/helper.json
-    fi
-    chmod 0644 /etc/athena-helper/helper.json
+    install -m 0644 "$STAGED_GRANT_KEY" /etc/athena-helper/grant.pub
+    install -m 0644 "$STAGED_CONFIG" /etc/athena-helper/helper.json
     /usr/local/bin/athena-helper check --config /etc/athena-helper/helper.json \
         || { echo "the helper refused its configuration; not enabling it" >&2; exit 1; }
     printf '[Service]\nEnvironment=ATHENA_HELPER_SOCKET=/run/athena-helper/helper.sock\nReadWritePaths=-/run/athena-helper\n' \

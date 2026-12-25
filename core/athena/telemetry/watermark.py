@@ -345,11 +345,16 @@ def gaps(
     first_bucket = bucket_start(first_seen, size) if first_seen else None
     found: list[Gap] = []
     cursor = bucket_start(since, size)
+    # One gap covers everything before retention, so the walk below stays within the
+    # retained buckets however old `since` is.
+    expired_until = min(bucket_start(kept_from, size), bucket_start(until, size))
+    if cursor < expired_until:
+        lost = sum(over for bucket, (_, over) in counts.items() if bucket < expired_until)
+        found.append(Gap(since, expired_until, EXPIRED, lost))
+        cursor = expired_until
     while cursor + step <= until:
         accepted, over = counts.get(cursor, (0, 0))
-        if cursor + step <= kept_from:
-            reason = EXPIRED
-        elif first_bucket is None or cursor < first_bucket:
+        if first_bucket is None or cursor < first_bucket:
             reason = UNOBSERVED
         elif over:
             reason = OVER_BUDGET

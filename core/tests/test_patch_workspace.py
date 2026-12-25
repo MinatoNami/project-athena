@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import dataclasses
 import json
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +19,14 @@ from athena.remediation import workspace as ws
 from athena.remediation.dedupe import OpenPullRequest
 from athena.remediation.upgrade import ManifestEdit, Upgrade
 from athena.scanners import git as git_scanner
-from athena.scanners.sandbox import NO_NETWORK, SandboxResult, SandboxSpec
+from athena.scanners.runner_wire import spec_from_wire, spec_to_wire
+from athena.scanners.sandbox import (
+    NO_NETWORK,
+    Mount,
+    SandboxResult,
+    SandboxSpec,
+    run_locally,
+)
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "fixture",
@@ -92,6 +104,9 @@ class FakeSandbox:
         return str(self.work) + value[len("/work") :] if value.startswith("/work") else value
 
     def __call__(self, spec: SandboxSpec) -> SandboxResult:
+        settings = get_settings()
+        wire = json.loads(json.dumps(spec_to_wire(spec, settings)))
+        assert spec_from_wire(wire, settings) == spec, "the deployed sandbox runner takes it as is"
         self.specs.append(spec)
         command = [self._local(c) for c in spec.command]
         workdir = pathlib.Path(self._local(spec.workdir)) if spec.workdir else None
@@ -196,7 +211,7 @@ def test_npm_upgrade_is_proposed_with_a_scoped_diff_and_passing_tests(monkeypatc
     assert '-    "lodash": "^4.17.20",\n+    "lodash": "^4.17.21",' in outcome.diff
     assert '"left-pad": "1.3.0"' in outcome.diff
     assert outcome.tests.outcome == ws.PASSED
-    assert outcome.branch == "athena/npm/lodash-4.17.21"
+    assert outcome.branch.startswith("athena/npm/lodash-4.17.21-")
     assert outcome.digest == ws.dry_run_digest(
         repository="github.com/acme/app", branch=outcome.branch, diff_sha256=outcome.diff_sha256
     )
@@ -459,29 +474,55 @@ def test_digest_matches_the_executor_plan_digest():
     assert set(plan) == {"action", "target", "branch", "diff_sha256"}
 
 
+HEAD, OTHER_HEAD = "a" * 40, "b" * 40
+FIXED_FILES = {
+    "package.json": json.dumps({"dependencies": {"lodash": "^4.17.21"}}),
+    "package-lock.json": json.dumps(_lock("4.17.21")),
+}
+
+
 class Forge:
-    def __init__(self, prs):
+    def __init__(self, prs, files: dict[str, dict[str, str]] | None = None, default="main"):
         self.prs = prs
+        self.files = files or {}
+        self.default = default
         self.asked: list[str] = []
 
     def open_pull_requests(self, repository):
         self.asked.append(repository)
         return self.prs
 
+    def default_branch(self, repository):
+        return self.default
 
-def test_an_equivalent_open_pr_is_linked_without_opening_a_workspace(monkeypatch, work, npm_repo):
-    sandbox = npm_sandbox(monkeypatch, work, npm_repo)
-    forge = Forge(
-        [
-            OpenPullRequest(
-                12,
-                "Update dependency lodash to v4.17.21",
-                "renovate/lodash-4.x",
-                url="https://github.com/acme/app/pull/12",
-                author="renovate[bot]",
-            ),
-        ]
+    def read_file(self, repository, commit, path):
+        return self.files.get(commit, {}).get(path)
+
+
+def _pr(number, title, branch, *, base="main", head=HEAD, **kwargs) -> OpenPullRequest:
+    return OpenPullRequest(
+        number, title, branch, base_branch=base, head_commit=head, **kwargs
     )
+
+
+RENOVATE = _pr(
+    12,
+    "Update dependency lodash to v4.17.21",
+    "renovate/lodash-4.x",
+    url="https://github.com/acme/app/pull/12",
+    author="renovate[bot]",
+)
+
+
+def _toolchain_steps(sandbox: FakeSandbox) -> list[str]:
+    return [s.command[0] for s in sandbox.specs if s.image == get_settings().node_image]
+
+
+def test_an_equivalent_open_pr_is_linked_before_any_repository_code_runs(
+    monkeypatch, work, npm_repo
+):
+    sandbox = npm_sandbox(monkeypatch, work, npm_repo)
+    forge = Forge([RENOVATE], {HEAD: FIXED_FILES})
     outcome = ws.prepare_workspace(target(LODASH), forge=forge)
 
     assert outcome.status == ws.LINKED
@@ -489,15 +530,127 @@ def test_an_equivalent_open_pr_is_linked_without_opening_a_workspace(monkeypatch
     assert outcome.linked["matched_by"] == "title"
     assert outcome.dedupe_checked
     assert forge.asked == ["github.com/acme/app"]
-    assert sandbox.specs == []
+    assert _toolchain_steps(sandbox) == ["rm"]
+    assert outcome.evidence[-1] == {
+        "step": "dedupe",
+        "outcome": "equivalent",
+        "pull_request": 12,
+        "commit": HEAD,
+        "matched_by": "title",
+        "files": ["package.json", "package-lock.json"],
+        "reason": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("files", "reason"),
+    [
+        ({}, "package.json is missing"),
+        (
+            {**FIXED_FILES, "package.json": json.dumps(NPM_PACKAGE)},
+            "package.json does not hold lodash to 4.17.21 or later",
+        ),
+        (
+            {**FIXED_FILES, "package-lock.json": json.dumps(_lock("4.17.20"))},
+            "package-lock.json does not hold lodash to 4.17.21 or later",
+        ),
+        ({**FIXED_FILES, "package.json": "{}"}, "package.json does not pin lodash"),
+        (
+            {**FIXED_FILES, "package.json": json.dumps({"dependencies": {"lodash": "*"}})},
+            "package.json does not hold lodash to 4.17.21 or later",
+        ),
+    ],
+)
+def test_a_pr_that_only_claims_the_fix_is_not_linked(monkeypatch, work, npm_repo, files, reason):
+    npm_sandbox(monkeypatch, work, npm_repo)
+    outcome = ws.prepare_workspace(target(LODASH), forge=Forge([RENOVATE], {HEAD: files}))
+
+    assert outcome.status == ws.PROPOSED
+    [checked] = [e for e in outcome.evidence if e.get("pull_request") == 12]
+    assert (checked["outcome"], checked["reason"]) == ("different", reason)
+
+
+def test_a_fix_for_another_base_branch_is_not_linked(monkeypatch, work, npm_repo):
+    npm_sandbox(monkeypatch, work, npm_repo)
+    backport = _pr(12, RENOVATE.title, RENOVATE.head_branch, base="release-1")
+    forge = Forge([backport], {HEAD: FIXED_FILES})
+    assert ws.prepare_workspace(target(LODASH), forge=forge).status == ws.PROPOSED
+
+    unset = dataclasses.replace(target(LODASH), base_branch=None)
+    assert ws.prepare_workspace(unset, forge=forge).status == ws.PROPOSED
+    forge.default = "release-1"
+    assert ws.prepare_workspace(unset, forge=forge).status == ws.LINKED
+
+
+def test_two_projects_in_one_repository_each_get_their_own_pull_request(
+    monkeypatch, work, tmp_path
+):
+    files = {
+        f"apps/{app}/{name}": content
+        for app in ("one", "two")
+        for name, content in (
+            ("package.json", json.dumps(NPM_PACKAGE, indent=2) + "\n"),
+            ("package-lock.json", json.dumps(_lock("4.17.20"), indent=2) + "\n"),
+        )
+    }
+    npm_sandbox(monkeypatch, work, make_repo(tmp_path / "monorepo", files))
+    one = target(LODASH, hint="apps/one/package-lock.json")
+    two = target(LODASH, hint="apps/two/package-lock.json")
+
+    first = ws.prepare_workspace(one, forge=Forge([]))
+    assert first.status == ws.PROPOSED, first.reason
+    fixed_one = files | {f"apps/one/{name}": text for name, text in FIXED_FILES.items()}
+    pull = _pr(1, ws.pull_request_title(LODASH), first.branch)
+    forge = Forge([pull], {HEAD: fixed_one})
+
+    second = ws.prepare_workspace(two, forge=forge)
+    assert second.status == ws.PROPOSED, second.reason
+    assert second.branch != first.branch
+    assert second.scope.changed == ("apps/two/package-lock.json", "apps/two/package.json")
+
+    again = ws.prepare_workspace(one, forge=forge)
+    assert again.status == ws.LINKED
+    assert (again.linked["number"], again.linked["matched_by"]) == (1, "branch")
+
+    misnamed = Forge([_pr(1, "x", second.branch)], {HEAD: fixed_one})
+    assert ws.prepare_workspace(two, forge=misnamed).status == ws.PROPOSED
+
+    both = Forge(
+        [pull, _pr(2, RENOVATE.title, "renovate/all", head=OTHER_HEAD)],
+        {
+            HEAD: fixed_one,
+            OTHER_HEAD: fixed_one
+            | {f"apps/two/{name}": text for name, text in FIXED_FILES.items()},
+        },
+    )
+    linked = ws.prepare_workspace(two, forge=both)
+    assert (linked.status, linked.linked["number"]) == (ws.LINKED, 2)
+
+
+def test_an_unreadable_pull_request_is_not_linked_and_leaves_dedupe_unchecked(
+    monkeypatch, work, npm_repo
+):
+    from athena.remediation.dedupe import ForgeUnavailable
+
+    npm_sandbox(monkeypatch, work, npm_repo)
+    forge = Forge([RENOVATE])
+
+    def refuse(*_args):
+        raise ForgeUnavailable("api.github.com answered 403")
+
+    forge.read_file = refuse
+    outcome = ws.prepare_workspace(target(LODASH), forge=forge)
+    assert outcome.status == ws.PROPOSED
+    assert outcome.dedupe_checked is False
+    assert {
+        "step": "dedupe", "outcome": "unchecked", "reason": "api.github.com answered 403"
+    } in outcome.evidence
 
 
 def test_an_open_pr_with_the_same_diff_is_linked_after_the_checks(monkeypatch, work, npm_repo):
     npm_sandbox(monkeypatch, work, npm_repo)
     reference = ws.prepare_workspace(target(LODASH))
-    forge = Forge(
-        [OpenPullRequest(4, "Group: weekly", "renovate/all", diff_sha256=reference.diff_sha256)]
-    )
+    forge = Forge([_pr(4, "Group: weekly", "renovate/all", diff_sha256=reference.diff_sha256)])
     outcome = ws.prepare_workspace(target(LODASH), forge=forge)
 
     assert outcome.status == ws.LINKED
@@ -507,7 +660,7 @@ def test_an_open_pr_with_the_same_diff_is_linked_after_the_checks(monkeypatch, w
 
 def test_an_unrelated_open_pr_does_not_stop_the_proposal(monkeypatch, work, npm_repo):
     npm_sandbox(monkeypatch, work, npm_repo)
-    forge = Forge([OpenPullRequest(5, "Update dependency lodash to v4.17.20", "renovate/x")])
+    forge = Forge([_pr(5, "Update dependency lodash to v4.17.20", "renovate/x")])
     outcome = ws.prepare_workspace(target(LODASH), forge=forge)
     assert outcome.status == ws.PROPOSED
     assert outcome.dedupe_checked
@@ -559,11 +712,17 @@ def test_a_failed_clone_is_reported_as_failed(monkeypatch, work, tmp_path):
     assert sandbox.ran("clone")
 
 
-def test_branch_names_are_safe_git_refs():
-    assert ws.branch_name(XNET) == "athena/golang/golang.org-x-net-0.33.0"
-    assert ws.branch_name(Upgrade("npm", "@scope/pkg", "1", "2.0.0")) == (
-        "athena/npm/scope-pkg-2.0.0"
-    )
+def test_branch_names_are_safe_git_refs_scoped_to_one_project_and_base():
+    assert ws.branch_stem(XNET) == "athena/golang/golang.org-x-net-0.33.0"
+    scoped = Upgrade("npm", "@scope/pkg", "1", "2.0.0")
+    assert ws.branch_stem(scoped) == "athena/npm/scope-pkg-2.0.0"
+
+    def named(base, *manifests):
+        return ws.branch_name(scoped, base=base, manifests=manifests)
+
+    assert re.fullmatch(r"athena/npm/scope-pkg-2\.0\.0-[0-9a-f]{10}", named("main", "a", "b"))
+    assert named("main", "a", "b") == named("main", "b", "a")
+    assert len({named("main", "a"), named("main", "b"), named("dev", "a"), named(None, "a")}) == 4
 
 
 def test_an_unreachable_forge_leaves_dedupe_unchecked_and_says_why(monkeypatch, work, npm_repo):
@@ -597,3 +756,131 @@ def test_pull_request_text_names_the_upgrade_in_a_dedupe_readable_title():
     assert title_target(title) == LODASH.to_version
     assert LODASH.package in title
     assert "finding `f-1`" in ws.pull_request_body(LODASH, "f-1")
+
+
+def _job_only(spec: SandboxSpec) -> str:
+    """The one job directory a sandbox sees; fails if it sees anything else on the volume."""
+    directories = {m.subpath for m in spec.mounts}
+    assert None not in directories, f"{spec.command} mounts the whole work volume"
+    for mount in spec.mounts:
+        assert mount.target == f"/work/{mount.subpath}"
+    [checkout] = {d.removesuffix("-deps") for d in directories}
+    return checkout
+
+
+def test_steps_that_run_after_repository_code_see_only_their_own_job(monkeypatch, work, npm_repo):
+    sandbox = npm_sandbox(monkeypatch, work, npm_repo)
+    outcomes = [ws.prepare_workspace(target(LODASH)) for _ in range(2)]
+    assert [o.status for o in outcomes] == [ws.PROPOSED] * 2
+
+    steps = [
+        s
+        for s in sandbox.specs
+        if s.command[0] not in ("clone", "rm") and s.command[-2:] != ["rev-parse", "HEAD"]
+    ]
+    assert {s.command[0] for s in steps} == {"npm", "--no-optional-locks"}
+    assert len({_job_only(s) for s in steps}) == 2
+
+
+def _docker(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(  # noqa: S603
+        ["docker", *args],  # noqa: S607
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+
+
+@pytest.fixture
+def sandbox_image():
+    """The pinned toolchain image, or a local Python image: the mounts are what is under test."""
+    if shutil.which("docker") is None:
+        pytest.skip("needs Docker")
+    pinned = get_settings().python_image
+    if os.environ.get("CI"):
+        _docker("pull", "--quiet", pinned)
+    for image in (pinned, "python:3.12-slim", "python:3.12-alpine"):
+        if _docker("image", "inspect", image).returncode == 0:
+            return image
+    pytest.skip("needs a local Python image")
+
+
+@pytest.fixture
+def job_volume(sandbox_image):
+    version = _docker("version", "--format", "{{.Server.Version}}").stdout.split(".")[0]
+    if not version.isdigit() or int(version) < 26:
+        pytest.skip("volume-subpath needs Docker Engine 26")
+    name = f"athena-test-{uuid.uuid4().hex[:12]}"
+    assert _docker("volume", "create", name).returncode == 0
+    yield name
+    _docker("volume", "rm", "-f", name)
+
+
+def test_concurrent_jobs_cannot_read_or_write_a_sibling_workspace(
+    job_volume, sandbox_image, monkeypatch
+):
+    settings = get_settings().model_copy(
+        update={"work_volume": job_volume, "python_image": sandbox_image}
+    )
+    monkeypatch.setattr(ws, "run_sandboxed", run_locally)
+    jobs = [f"checkout-{uuid.uuid4().hex[:12]}" for _ in range(2)]
+    seed = "; ".join(
+        f"mkdir -p /work/{j} /work/{j}-deps && echo {j} > /work/{j}/secret" for j in jobs
+    )
+    seeded = _docker(
+        "run", "--rm", "-v", f"{job_volume}:/work", settings.python_image,
+        "sh", "-c", f"{seed}; chown -R 10001:10001 /work",
+    )
+    assert seeded.returncode == 0, seeded.stderr
+
+    attack = """
+import os, pathlib, time
+own, sibling = os.environ["OWN"], os.environ["SIBLING"]
+(pathlib.Path("/work") / own / "ready").write_text("up")
+(pathlib.Path("/work") / f"{own}-deps" / "cache").write_text("mine")
+time.sleep(1.5)
+print("sees", sorted(os.listdir("/work")) == sorted([own, f"{own}-deps"]))
+for path in (f"/work/{sibling}", f"/work/{sibling}-deps", f"/work/{own}/../{sibling}"):
+    try:
+        os.makedirs(path, exist_ok=True)
+        (pathlib.Path(path) / "secret").write_text("poisoned")
+        print("wrote", path)
+    except OSError as exc:
+        print("refused", type(exc).__name__)
+print("own", (pathlib.Path("/work") / own / "secret").read_text().strip() == own)
+"""
+
+    def run(own: str, sibling: str) -> SandboxResult:
+        outcome = ws.WorkspaceOutcome(status=ws.FAILED, branch="b")
+        workspace = ws._Workspace(target(REQUESTS), outcome, settings)
+        workspace.checkout = own
+        plan = SimpleNamespace(project_dir=".")
+        return workspace.toolchain(
+            "test", plan, ["python", "-c", attack], fetch=False,
+            extra_env={"OWN": own, "SIBLING": sibling},
+        )
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(run, jobs, reversed(jobs)))
+    for result in results:
+        assert result.ok, result.stderr
+        assert result.stdout.splitlines() == [
+            "sees True", *["refused OSError"] * 3, "own True"
+        ]
+    check = _docker(
+        "run", "--rm", "-v", f"{job_volume}:/work:ro", settings.python_image,
+        "sh", "-c", "ls /work; cat /work/*/secret",
+    )
+    assert "poisoned" not in check.stdout
+    assert sorted(check.stdout.split()) == sorted([*jobs, *(f"{j}-deps" for j in jobs), *jobs])
+
+
+def test_a_missing_job_directory_stops_the_sandbox_from_starting(job_volume, sandbox_image):
+    absent = "checkout-0123456789ab"
+    result = run_locally(
+        SandboxSpec(
+            image=sandbox_image,
+            command=["python", "-c", "print('ran')"],
+            mounts=[Mount(job_volume, f"/work/{absent}", read_only=False, subpath=absent)],
+        )
+    )
+    assert not result.ok
+    assert "ran" not in result.stdout

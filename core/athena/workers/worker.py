@@ -38,6 +38,7 @@ from athena.workers import (
     selfwatch_jobs,  # noqa: F401
     suppression_jobs,  # noqa: F401
     telemetry_jobs,  # noqa: F401
+    verify_jobs,  # noqa: F401
 )
 
 log = structlog.get_logger(__name__)

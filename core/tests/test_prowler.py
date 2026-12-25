@@ -64,7 +64,7 @@ def test_the_command_scans_one_account_and_writes_ocsf(provider, account, region
 
 def test_the_container_sees_only_its_output_directory_and_a_private_home():
     spec = _spec()
-    args = sandbox.docker_arguments(spec, network="none")
+    args = sandbox.docker_arguments(spec, name="athena-sandbox-x", network="none")
     assert "-v" not in args
     mount = args[args.index("--mount") + 1]
     assert mount == (

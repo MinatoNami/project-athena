@@ -819,6 +819,8 @@ class NotificationDelivery(Base):
     ticket_key: Mapped[str | None] = mapped_column(Text)
     ticket_url: Mapped[str | None] = mapped_column(Text)
     digest_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    undelivered_recipients: Mapped[list | None] = mapped_column(JSONB)
+    refused_recipients: Mapped[list | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

@@ -49,12 +49,14 @@ type policyParams struct {
 	ContentHash   string          `json:"content_hash"`
 	Mode          string          `json:"mode"`
 	Document      json.RawMessage `json:"document"`
+	Replaces      *string         `json:"replaces"`
 }
 
 type policyOp struct {
 	t         *TetragonPolicies
 	name      string
 	digest    string
+	replaces  string
 	canonical []byte
 	path      string
 }
@@ -75,7 +77,7 @@ func (t *TetragonPolicies) dir() string {
 func (t *TetragonPolicies) Prepare(_ string, raw json.RawMessage) (Operation, error) {
 	var p policyParams
 	if err := decodeParams(raw, &p, "policy_id", "policy_name", "policy_version",
-		"content_hash", "mode", "document"); err != nil {
+		"content_hash", "mode", "document", "replaces"); err != nil {
 		return nil, err
 	}
 	if !uuidPattern.MatchString(p.PolicyID) {
@@ -89,6 +91,16 @@ func (t *TetragonPolicies) Prepare(_ string, raw json.RawMessage) (Operation, er
 	}
 	if !digestPattern.MatchString(p.ContentHash) {
 		return nil, refuse("content_hash must be a lowercase sha256 hex digest")
+	}
+	replaces := ""
+	if p.Replaces != nil {
+		if t.Remove {
+			return nil, refuse("only an apply replaces a deployed policy")
+		}
+		if !digestPattern.MatchString(*p.Replaces) {
+			return nil, refuse("replaces must be a lowercase sha256 hex digest or null")
+		}
+		replaces = *p.Replaces
 	}
 	if p.Mode != "observe" && p.Mode != "enforce" {
 		return nil, refuse("mode is observe or enforce")
@@ -111,7 +123,7 @@ func (t *TetragonPolicies) Prepare(_ string, raw json.RawMessage) (Operation, er
 		return nil, err
 	}
 	return &policyOp{
-		t: t, name: p.PolicyName, digest: p.ContentHash, canonical: canonical.Bytes(),
+		t: t, name: p.PolicyName, digest: p.ContentHash, replaces: replaces, canonical: canonical.Bytes(),
 		path: filepath.Join(t.dir(), policyFilePrefix+p.PolicyName+policyFileSuffix),
 	}, nil
 }
@@ -333,6 +345,15 @@ func (o *policyOp) Snapshot() (json.RawMessage, error) {
 	if !o.t.Remove && !snap.Present && snap.Loaded {
 		return nil, refuse("%s is loaded but not from Athena's policy file", o.name)
 	}
+	if !o.t.Remove {
+		current := ""
+		if snap.Present {
+			current = digestOf([]byte(snap.Content))
+		}
+		if current != o.replaces {
+			return nil, refuse("the policy on this node is not the one the grant replaces")
+		}
+	}
 	return mustJSON(snap), nil
 }
 
@@ -372,7 +393,7 @@ func (o *policyOp) unload(removeFile bool) error {
 	return nil
 }
 
-func (o *policyOp) Verify() (bool, error) {
+func (o *policyOp) Verify(json.RawMessage) (bool, error) {
 	snap, err := o.read()
 	if err != nil {
 		return false, err

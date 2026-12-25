@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from athena import __version__
+from athena.api.bodylimit import BodyLimit
 from athena.api.deps import REQUEST_SESSION_ATTR
 from athena.api.events import broker
 from athena.api.idempotency import idempotent
@@ -96,6 +97,8 @@ def create_app() -> FastAPI:
         return response
 
     app.middleware("http")(idempotent)
+    # Added last so it runs first: no other middleware reads a body before it is limited.
+    app.add_middleware(BodyLimit, limits=telemetry.BODY_LIMITS)
 
     app.include_router(health.router)
     for r in (

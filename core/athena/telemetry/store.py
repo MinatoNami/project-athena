@@ -32,6 +32,9 @@ INSERT_CHUNK = 500
 PARTITION_PREFIX = "telemetry_event_"
 REPLACEMENT = "\ufffd"
 
+# Identifies an event within its source: (fingerprint, event time).
+type EventKey = tuple[str, datetime]
+
 _metadata = MetaData()
 telemetry_event = Table(
     "telemetry_event",
@@ -171,6 +174,10 @@ class StoredEvent:
 class EventStore(Protocol):
     def ensure_partitions(self, session: Session, days: Iterable[date]) -> list[str]: ...
 
+    def existing(
+        self, session: Session, *, source_id: str, keys: Sequence[EventKey]
+    ) -> set[EventKey]: ...
+
     def write(
         self,
         session: Session,
@@ -198,6 +205,24 @@ class PostgresEventStore:
                 ).scalar_one()
             )
         return made
+
+    def existing(
+        self, session: Session, *, source_id: str, keys: Sequence[EventKey]
+    ) -> set[EventKey]:
+        t = telemetry_event
+        found: set[EventKey] = set()
+        for start in range(0, len(keys), INSERT_CHUNK):
+            chunk = keys[start : start + INSERT_CHUNK]
+            times = [when for _, when in chunk]
+            rows = session.execute(
+                select(t.c.fingerprint, t.c.event_time).where(
+                    t.c.source_id == source_id,
+                    t.c.fingerprint.in_([fingerprint for fingerprint, _ in chunk]),
+                    t.c.event_time.between(min(times), max(times)),
+                )
+            )
+            found.update((row.fingerprint, row.event_time) for row in rows)
+        return found
 
     def write(
         self,

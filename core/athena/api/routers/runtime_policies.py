@@ -18,6 +18,7 @@ from athena.runtime import yamltext
 from athena.runtime.deployments import (
     DEPLOYMENT_REQUESTED,
     DeploymentRefused,
+    deployed_on,
     deployment_parameters,
     node_states,
     observed_on,
@@ -65,6 +66,7 @@ class DeploymentBody(BaseModel):
     node_id: uuid.UUID
     operation: Literal["apply", "remove"] = "apply"
     enforce_actions: list[dict[str, Any]] = Field(default_factory=list, max_length=3)
+    replaces: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 def _spec(raw: dict[str, Any]) -> Any:
@@ -222,10 +224,12 @@ def request_deployment(
             node_id=body.node_id,
             operation=body.operation,
             enforce_actions=body.enforce_actions,
+            replaces=body.replaces,
         )
     except DeploymentRefused as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     target = f"node:{body.node_id}"
+    current = deployed_on(session, policy, body.node_id)
     evidence = {
         "kind": "runtime_policy",
         "policy_id": str(policy.id),
@@ -235,6 +239,14 @@ def request_deployment(
         "observed_hash": policy.content_hash,
         "mode": parameters["mode"],
         "observed_on_node": observed_on(session, policy, body.node_id),
+        "on_node_now": {
+            "policy_id": str(current[0].id),
+            "policy_version": current[0].version,
+            "mode": current[1].get("mode"),
+            "content_hash": current[1].get("content_hash"),
+        }
+        if current
+        else None,
     }
     try:
         proposal_id = propose_from_runtime_policy(

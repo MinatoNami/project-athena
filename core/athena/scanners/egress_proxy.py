@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import socket
 import uuid
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 import structlog
@@ -27,6 +28,7 @@ REQUEST_HEAD_LIMIT = 16 * 1024
 HEAD_TIMEOUT = 10.0
 CONNECT_TIMEOUT = 15.0
 IDLE_TIMEOUT = 300.0
+GRANT_POLL_INTERVAL = 2.0
 CHUNK = 64 * 1024
 HTTP_PORT = 80
 HOP_BY_HOP = {"proxy-authorization", "proxy-connection", "connection", "keep-alive"}
@@ -163,6 +165,15 @@ async def system_resolver(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(info[4][0] for info in infos))
 
 
+@dataclass
+class _RunWatch:
+    """The live connections of one sandbox run, and the signal that its grant is gone."""
+
+    revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    connections: int = 0
+    task: asyncio.Task[None] | None = None
+
+
 class EgressProxy:
     def __init__(
         self,
@@ -171,11 +182,14 @@ class EgressProxy:
         resolver: Resolver = system_resolver,
         address_check: Callable[..., bool] = address_permitted,
         idle_timeout: float = IDLE_TIMEOUT,
+        grant_poll_interval: float = GRANT_POLL_INTERVAL,
     ) -> None:
         self.ledger = ledger or DatabaseLedger()
         self.resolver = resolver
         self.address_check = address_check
         self.idle_timeout = idle_timeout
+        self.grant_poll_interval = grant_poll_interval
+        self._watches: dict[uuid.UUID, _RunWatch] = {}
 
     async def start(self, host: str, port: int) -> asyncio.Server:
         return await asyncio.start_server(self.handle, host, port, limit=REQUEST_HEAD_LIMIT)
@@ -186,7 +200,7 @@ class EgressProxy:
         except Exception as exc:  # noqa: BLE001
             log.warning("egress_proxy.error", error=str(exc))
         finally:
-            await _close(writer)
+            await _close(writer, self.idle_timeout)
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -200,6 +214,7 @@ class EgressProxy:
             return
 
         grant = None
+        checked_at = asyncio.get_running_loop().time()
         if request.token is not None:
             grant = await asyncio.to_thread(self.ledger.active_grant, request.token)
         decision = decide(request, grant)
@@ -207,7 +222,8 @@ class EgressProxy:
             await self._refuse(writer, request, decision)
             return
 
-        assert decision.destination is not None
+        assert grant is not None and decision.destination is not None
+        deadline = checked_at + grant.seconds_left
         try:
             addresses = await asyncio.wait_for(
                 self.resolver(request.host, request.port), CONNECT_TIMEOUT
@@ -250,13 +266,14 @@ class EgressProxy:
                 request, decision, address=address, allowed=True, reason=decision.reason
             )
         except Exception:
-            await _close(upstream_writer)
+            await _close(upstream_writer, self.idle_timeout)
             await _respond(writer, 503, "egress could not be recorded")
             raise
 
         up = _Counter()
         down = _Counter()
-        try:
+
+        async def relay() -> None:
             if request.tunnel:
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 await writer.drain()
@@ -268,8 +285,24 @@ class EgressProxy:
                 self._pipe(reader, upstream_writer, up),
                 self._pipe(upstream_reader, writer, down),
             )
+            # Flushing what is still buffered counts as egress, so it stays inside the grant.
+            await asyncio.gather(
+                _close(upstream_writer, self.idle_timeout), _close(writer, self.idle_timeout)
+            )
+
+        try:
+            cut = await self._while_granted(grant.run_id, deadline, relay())
+            if cut:
+                log.info(
+                    "egress_proxy.cut",
+                    host=request.host,
+                    port=request.port,
+                    run=str(grant.run_id),
+                    reason=cut,
+                )
         finally:
-            await _close(upstream_writer)
+            upstream_writer.transport.abort()
+            writer.transport.abort()
             if connection_id is not None:
                 await asyncio.to_thread(
                     self.ledger.connection_closed,
@@ -277,6 +310,55 @@ class EgressProxy:
                     bytes_up=up.count,
                     bytes_down=down.count,
                 )
+
+    async def _while_granted(
+        self, run_id: uuid.UUID, deadline: float, relay: Coroutine[None, None, None]
+    ) -> str | None:
+        """Run `relay` until it ends or the grant does; return why it was cut short."""
+        with self._watch(run_id) as revoked:
+            relaying = asyncio.create_task(relay)
+            revocation = asyncio.create_task(revoked.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {relaying, revocation},
+                    timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if relaying in done:
+                    relaying.result()
+                    return None
+                return "sandbox run closed" if revocation in done else "sandbox grant expired"
+            finally:
+                relaying.cancel()
+                revocation.cancel()
+                await asyncio.gather(relaying, revocation, return_exceptions=True)
+
+    @contextlib.contextmanager
+    def _watch(self, run_id: uuid.UUID) -> Iterator[asyncio.Event]:
+        watch = self._watches.get(run_id)
+        if watch is None:
+            watch = self._watches[run_id] = _RunWatch()
+            watch.task = asyncio.create_task(self._poll_grant(run_id, watch.revoked))
+        watch.connections += 1
+        try:
+            yield watch.revoked
+        finally:
+            watch.connections -= 1
+            if watch.connections == 0:
+                del self._watches[run_id]
+                assert watch.task is not None
+                watch.task.cancel()
+
+    async def _poll_grant(self, run_id: uuid.UUID, revoked: asyncio.Event) -> None:
+        while True:
+            try:
+                if await asyncio.to_thread(self.ledger.active_grant, run_id) is None:
+                    revoked.set()
+                    return
+            except Exception as exc:  # noqa: BLE001
+                # Each connection still ends at its own deadline, which needs no database.
+                log.warning("egress_proxy.grant_check_failed", run=str(run_id), error=str(exc))
+            await asyncio.sleep(self.grant_poll_interval)
 
     async def _refuse(
         self, writer: asyncio.StreamWriter, request: ProxyRequest, decision: Decision
@@ -333,7 +415,12 @@ class EgressProxy:
                     break
                 counter.count += len(chunk)
                 sink.write(chunk)
-                await sink.drain()
+                try:
+                    await asyncio.wait_for(sink.drain(), self.idle_timeout)
+                except TimeoutError:
+                    # Dropping the stalled peer also ends the opposite pipe, which reads from it.
+                    sink.transport.abort()
+                    break
         except (OSError, TimeoutError, asyncio.IncompleteReadError):
             pass
         finally:
@@ -373,12 +460,14 @@ async def _respond(writer: asyncio.StreamWriter, status: int, message: str) -> N
         pass
 
 
-async def _close(writer: asyncio.StreamWriter) -> None:
+async def _close(writer: asyncio.StreamWriter, timeout: float) -> None:
     if writer.is_closing():
         return
     writer.close()
     try:
-        await writer.wait_closed()
+        await asyncio.wait_for(writer.wait_closed(), timeout)
+    except TimeoutError:
+        writer.transport.abort()
     except OSError:
         pass
 

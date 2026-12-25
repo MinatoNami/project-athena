@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 import uuid
 
 import pytest
@@ -41,6 +43,7 @@ def _wipe(engine, finding_id=None):
             )
         )
         connection.execute(text("DELETE FROM change_window"))
+        connection.execute(text("DELETE FROM executor_credential WHERE name = 'slack-bot'"))
         wipe_signer_state(connection)
 
 
@@ -296,6 +299,17 @@ def _parameters(client, run, step_id, parameters):
     )
 
 
+def _seal_slack_bot(engine) -> str:
+    with engine.begin() as connection:
+        return connection.execute(
+            text(
+                "INSERT INTO executor_credential (name, key_id, sealed, submitted_by) VALUES "
+                "('slack-bot', '0000000000000000', decode(repeat('ab', 80), 'hex'), "
+                "gen_random_uuid()) RETURNING revision"
+            )
+        ).scalar_one()
+
+
 def test_rotation_is_proposed_once_the_operator_supplies_its_parameters(engine, operator, finding):
     run = _start(operator, finding, playbook_id=MALICIOUS)
     assess = next(s for s in run["steps"] if s["name"] == "Assess")
@@ -305,6 +319,9 @@ def test_rotation_is_proposed_once_the_operator_supplies_its_parameters(engine, 
     assert "the proposal was refused" in rotate["reason"]
     incomplete = _parameters(operator, run, rotate["step_id"], {"provider": "slack"}).json()
     assert _step(incomplete, rotate["step_id"])["state"] == "blocked"
+    unsealed = _parameters(operator, run, rotate["step_id"], SLACK_ROTATION).json()
+    assert "no credential named slack-bot" in _step(unsealed, rotate["step_id"])["reason"]
+    revision = _seal_slack_bot(engine)
     run = _parameters(operator, run, rotate["step_id"], SLACK_ROTATION).json()
     rotate = _step(run, rotate["step_id"])
     assert rotate["state"] == "proposed"
@@ -313,6 +330,9 @@ def test_rotation_is_proposed_once_the_operator_supplies_its_parameters(engine, 
     assert proposal["change_record"]["target"] == f"finding:{finding}"
     assert proposal["change_record"]["state"] == "proposed"
     assert proposal["change_record"]["dry_run_output"]["reversible"] is False
+    assert proposal["change_record"]["parameters"]["credential_revisions"] == {
+        "slack-bot": revision
+    }
     assert _count(engine, "SELECT count(*) FROM approval_grant") == 0
     again = _parameters(operator, run, rotate["step_id"], SLACK_ROTATION)
     assert again.status_code == 409
@@ -606,12 +626,7 @@ def test_the_scheduler_readies_the_next_change_but_never_proposes_it(
     assert _count(engine, "SELECT count(*) FROM change_record") == records + 1
 
 
-def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
-    engine, role_engines, operator, finding
-):
-    from athena.remediation import workspace as ws
-    from athena.remediation.upgrade import Upgrade
-
+def _run_blocked_on_its_pin(operator, finding):
     run = _start(operator, finding, playbook_id=MALICIOUS)
     assess = next(s for s in run["steps"] if s["name"] == "Assess")
     run = _complete(operator, run, assess["step_id"], exposed_secrets=False).json()
@@ -619,6 +634,12 @@ def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
     run = _complete(operator, run, hunt["step_id"], found_pth_hooks=False).json()
     pin = next(s for s in run["steps"] if s["action"] == "package.pin")
     assert pin["state"] == "blocked"
+    return run, pin
+
+
+def _propose_pin(engine, operator, finding):
+    from athena.remediation import workspace as ws
+    from athena.remediation.upgrade import Upgrade
 
     with engine.connect() as connection:
         found = connection.execute(
@@ -631,7 +652,7 @@ def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
     repository = "github.com/example/service"
     diff = f"--- a/r.txt\n+++ b/r.txt\n-{found.name}==1.0\n+{found.name}==1.0.1\n"
     upgrade = Upgrade("pypi", found.name, "1.0", "1.0.1", exact=True)
-    branch = ws.branch_name(upgrade)
+    branch = ws.branch_stem(upgrade)
     plan = ws.pin_dry_run_plan(
         repository=repository, branch=branch, diff_sha256=ws.diff_digest(diff), upgrade=upgrade
     )
@@ -664,12 +685,68 @@ def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
     made = operator.post(f"/api/v1/approvals/proposals/from-workspace/{workspace_id}")
     assert made.status_code == 201, made.text
     assert made.json()["change_record"]["action"] == "package.pin"
+    return made.json()["id"]
+
+
+def test_the_scheduler_links_a_pin_proposed_from_a_patch_workspace(
+    engine, role_engines, operator, finding
+):
+    run, pin = _run_blocked_on_its_pin(operator, finding)
+    proposal_id = _propose_pin(engine, operator, finding)
     assert _sweep(role_engines)["advanced"] == 1
     pin = _step(_run(operator, run["id"]), pin["step_id"])
     assert pin["state"] == "proposed"
-    assert pin["proposal_id"] == made.json()["id"]
+    assert pin["proposal_id"] == proposal_id
     assert _audits(engine, "PLAYBOOK_STEP_LINKED", run["id"]) == 1
     assert _sweep(role_engines)["advanced"] == 0
+
+
+def test_two_runs_advanced_at_once_never_share_a_workspace_proposal(engine, operator, finding):
+    from sqlalchemy.orm import Session
+
+    from athena.playbooks.engine import auto_advance
+
+    runs = [_run_blocked_on_its_pin(operator, finding) for _ in range(2)]
+    proposal_id = _propose_pin(engine, operator, finding)
+
+    second_result = []
+
+    def advance_second():
+        with Session(engine) as session:
+            auto_advance(session, uuid.UUID(runs[1][0]["id"]))
+            session.commit()
+            second_result.append("committed")
+
+    with Session(engine) as first:
+        auto_advance(first, uuid.UUID(runs[0][0]["id"]))
+        worker = threading.Thread(target=advance_second)
+        worker.start()
+        _until_blocked(engine)
+        first.commit()
+    worker.join(timeout=30)
+
+    assert second_result == ["committed"]
+    steps = [_step(_run(operator, run["id"]), pin["step_id"]) for run, pin in runs]
+    assert [(s["state"], s["proposal_id"]) for s in steps] == [
+        ("proposed", proposal_id),
+        ("blocked", None),
+    ]
+    assert "another run took" in steps[1]["reason"]
+    linked = [_audits(engine, "PLAYBOOK_STEP_LINKED", run["id"]) for run, _ in runs]
+    assert linked == [1, 0]
+
+
+def _until_blocked(engine):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if _count(
+            engine,
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND datname = current_database() AND query LIKE 'UPDATE playbook_step_state%'",
+        ):
+            return
+        time.sleep(0.05)
+    raise AssertionError("the second run never waited for the first run's link")
 
 
 def test_the_scheduler_runs_the_playbook_sweep():

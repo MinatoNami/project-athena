@@ -197,3 +197,98 @@ def test_the_established_facts_cannot_themselves_justify_dismissal():
         established={"component_present": True, "version_in_range": True},
     )
     assert verdict.verdict == "uncertain"
+
+
+LIBRARIES = "evidence:process_loaded_libraries"
+
+
+def _evidence_reply(signal: str, value, *, cites=(LIBRARIES,), confidence=0.9):
+    return _reply(
+        verdict="not_applicable",
+        signals={signal: {"value": value, "confidence": confidence, "evidence": list(cites)}},
+    )
+
+
+def test_a_truncated_evidence_result_cannot_support_an_absence_dismissal():
+    verdict = parse_verdict(
+        _evidence_reply("vulnerable_feature_enabled", False),
+        tools_called={LIBRARIES},
+        incomplete_evidence=frozenset({LIBRARIES}),
+    )
+    assert verdict.verdict == "uncertain"
+
+
+def test_an_incomplete_result_mixed_with_an_unrelated_citation_cannot_dismiss():
+    verdict = parse_verdict(
+        _reply(
+            verdict="not_applicable",
+            signals={
+                "vulnerable_feature_enabled": {
+                    "value": False,
+                    "confidence": 0.9,
+                    "evidence": [LIBRARIES, "get_asset"],
+                }
+            },
+        ),
+        tools_called={LIBRARIES, "get_asset"},
+        incomplete_evidence=frozenset({LIBRARIES}),
+    )
+    assert verdict.verdict == "uncertain"
+
+
+def test_a_complete_evidence_result_still_supports_an_absence_dismissal():
+    verdict = parse_verdict(
+        _evidence_reply("vulnerable_feature_enabled", False),
+        tools_called={LIBRARIES},
+    )
+    assert verdict.verdict == "not_applicable"
+
+
+def test_a_positive_observation_from_a_partial_result_stays_usable():
+    verdict = parse_verdict(
+        _evidence_reply("compensating_controls", True),
+        tools_called={LIBRARIES},
+        incomplete_evidence=frozenset({LIBRARIES}),
+    )
+    assert verdict.verdict == "not_applicable"
+
+
+@pytest.mark.parametrize(
+    "cite",
+    [
+        "get_asset",
+        "get_advisory",
+        "query_events",
+        "lookup_indicator",
+        "list_listening_ports",
+        "get_reachability",
+        "evidence:ssh_authorized_keys",
+    ],
+)
+def test_a_source_that_cannot_show_the_absence_cannot_dismiss_even_when_complete(cite):
+    verdict = parse_verdict(
+        _evidence_reply("vulnerable_feature_enabled", False, cites=[cite]),
+        tools_called={cite, LIBRARIES},
+        incomplete_evidence=frozenset({LIBRARIES}),
+    )
+    assert verdict.verdict == "uncertain"
+
+
+def test_a_falsy_number_does_not_slip_past_the_absence_check():
+    verdict = parse_verdict(
+        _evidence_reply("vulnerable_feature_enabled", 0),
+        tools_called={LIBRARIES},
+        incomplete_evidence=frozenset({LIBRARIES}),
+    )
+    assert verdict.verdict == "uncertain"
+
+
+@pytest.mark.parametrize("signal,value", [
+    ("vulnerable_feature_enabled", False),
+    ("compensating_controls", True),
+])
+def test_a_low_confidence_claim_citing_nothing_cannot_dismiss(signal, value):
+    verdict = parse_verdict(
+        _evidence_reply(signal, value, cites=[], confidence=0.4), tools_called=set()
+    )
+    assert verdict.verdict == "uncertain"

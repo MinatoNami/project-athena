@@ -18,7 +18,7 @@ from athena.remediation.workspace import (
     FAILED,
     NotPatchable,
     WorkspaceOutcome,
-    branch_name,
+    branch_stem,
     patch_target,
     pin_target,
     prepare_workspace,
@@ -73,7 +73,7 @@ def prepare_patch(payload: dict[str, Any]) -> dict[str, Any]:
             status="running",
             repository=target.repository,
             base_branch=target.base_branch,
-            branch=branch_name(target.upgrade),
+            branch=branch_stem(target.upgrade),
             ecosystem=target.upgrade.ecosystem,
             package=target.upgrade.package,
             from_version=target.upgrade.from_version,
@@ -102,7 +102,7 @@ def prepare_patch(payload: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         outcome = WorkspaceOutcome(
             status=FAILED,
-            branch=branch_name(target.upgrade),
+            branch=branch_stem(target.upgrade),
             reason=f"{type(exc).__name__}: {exc}"[:500],
         )
 

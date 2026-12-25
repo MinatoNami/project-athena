@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from athena.approvals.locks import executor_lock_parts
 from athena.audit import record
 from athena.notify.approvals import notify_change
 from athena.notify.message import NEEDS_HUMAN_KIND, STUCK_KIND
@@ -17,11 +18,6 @@ _LOCK_HELD = text(
     "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
     "AND classid::bigint = :high AND objid::bigint = :low AND objsubid = 1 AND granted)"
 )
-
-
-def executor_lock_parts(grant_id: uuid.UUID) -> tuple[int, int]:
-    raw = grant_id.bytes
-    return int.from_bytes(raw[:4], "big"), int.from_bytes(raw[4:8], "big")
 
 
 def executor_holds(session: Session, grant_id: uuid.UUID) -> bool:

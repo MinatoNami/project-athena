@@ -16,6 +16,7 @@ from athena.executor_credentials import (
     SealingError,
     key_id,
     read_public_key,
+    revision_of,
     store_sealed,
 )
 
@@ -82,6 +83,10 @@ def submit_credential(
         actor=principal.actor,
         action="EXECUTOR_CREDENTIAL_SUBMITTED",
         subject=f"executor_credential:{body.name}",
-        detail={"key_id": fingerprint, "sealed_bytes": len(sealed)},
+        detail={
+            "key_id": fingerprint,
+            "sealed_bytes": len(sealed),
+            "revision": revision_of(sealed),
+        },
     )
-    return {"name": body.name, "key_id": fingerprint}
+    return {"name": body.name, "key_id": fingerprint, "revision": revision_of(sealed)}

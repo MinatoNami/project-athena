@@ -236,6 +236,8 @@ class _Attempt:
     facts: MessageFacts
     number: int
     final: bool
+    pending: tuple[str, ...] | None = None
+    refused: tuple[str, ...] = ()
 
 
 def _finish(delivery: NotificationDelivery, state: str, error: str | None = None) -> None:
@@ -295,6 +297,21 @@ def _prepare(session: Session, delivery_id: uuid.UUID) -> _Attempt | dict[str, A
         facts=facts,
         number=delivery.attempts,
         final=delivery.attempts >= delivery.max_attempts,
+        pending=(
+            tuple(delivery.undelivered_recipients)
+            if delivery.undelivered_recipients is not None
+            else None
+        ),
+        refused=tuple(delivery.refused_recipients or ()),
+    )
+
+
+def _mail_note(result: Any) -> str | None:
+    if not (result.deferred or result.refused):
+        return None
+    return (
+        f"smtp accepted {len(result.accepted)} recipient(s), "
+        f"deferred {len(result.deferred)}, refused {len(result.refused)}"
     )
 
 
@@ -310,6 +327,9 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
     ticket: channels.TicketRef | None = None
     error: str | None = None
     refused = False
+    note: str | None = None
+    pending = prepared.pending
+    refused_all = prepared.refused
     try:
         result = channels.send(
             kind=prepared.kind,
@@ -318,10 +338,16 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
             secret=prepared.secret,
             facts=prepared.facts,
             transport=transport or get_transport(),
+            only_recipients=prepared.pending,
         )
         status, digest, ticket = result.status, result.payload_sha256, result.ticket
+        note = _mail_note(result)
+        if prepared.kind == "email":
+            pending = result.deferred or None
+            refused_all = tuple(dict.fromkeys((*prepared.refused, *result.refused)))
         if not result.ok:
-            error = f"http status {status}"
+            error = note or f"http status {status}"
+            refused = not result.deferred and bool(result.refused)
     except EgressRefused as exc:
         refused = True
         error = f"egress refused: {exc}"[:MAX_ERROR_LENGTH]
@@ -337,23 +363,37 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
         if ticket is not None:
             delivery.ticket_key = ticket.key
             delivery.ticket_url = ticket.url
-        if error is None:
-            delivery.last_error = None
+        delivery.undelivered_recipients = list(pending) if pending else None
+        delivery.refused_recipients = list(refused_all) if refused_all else None
+        if error is None and refused_all:
+            state = "partial"
+            _finish(
+                delivery,
+                "partial",
+                f"permanently refused: {len(refused_all)} recipient(s)",
+            )
+        elif error is None:
+            state = "delivered"
+            delivery.last_error = note
             _finish(delivery, "delivered")
         elif refused or prepared.final:
+            state = "failed"
             _finish(delivery, "failed", error)
         else:
+            state = delivery.state
             delivery.last_error = error
 
     outcome = {
         "delivery_id": str(delivery_uuid),
         "attempt": prepared.number,
-        "delivered": error is None,
+        "state": state,
+        "delivered": state == "delivered",
     }
     if ticket is not None:
         outcome["ticket_key"] = ticket.key
     if error is None:
-        log.info("notify.delivered", **outcome)
+        event = "notify.delivered" if state == "delivered" else "notify.partial"
+        log.info(event, **outcome)
         return outcome
     log.warning("notify.delivery_failed", error=error, **outcome)
     if refused:

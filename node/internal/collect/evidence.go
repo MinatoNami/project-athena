@@ -15,6 +15,7 @@ const (
 	maxEvidenceOutputBytes = 4 << 20
 	MaxEvidenceRows        = 500
 	maxEvidenceCellBytes   = 1024
+	maxEvidenceKeyBytes    = 64
 )
 
 var evidenceQueries = map[string]string{
@@ -43,7 +44,7 @@ var runOsquery = func(sql string) (string, bool, error) {
 type EvidenceResult struct {
 	Status    string              `json:"status"`
 	QueryID   string              `json:"query_id"`
-	Rows      []map[string]string `json:"rows,omitempty"`
+	Rows      []map[string]string `json:"rows"`
 	Truncated bool                `json:"truncated,omitempty"`
 	Reason    string              `json:"reason,omitempty"`
 }
@@ -90,11 +91,11 @@ func EvidenceQuery(args map[string]any) (EvidenceResult, error) {
 	if truncated {
 		return EvidenceResult{Status: "unavailable", QueryID: id, Reason: "osquery output exceeded the size cap"}, nil
 	}
-	rows, err := parseOsqueryRows(out)
+	rows, shortened, err := parseOsqueryRows(out)
 	if err != nil {
 		return EvidenceResult{Status: "unavailable", QueryID: id, Reason: "osquery output was not readable"}, nil
 	}
-	result := EvidenceResult{Status: "ok", QueryID: id, Rows: rows}
+	result := EvidenceResult{Status: "ok", QueryID: id, Rows: rows, Truncated: shortened}
 	if len(rows) > MaxEvidenceRows {
 		result.Rows = rows[:MaxEvidenceRows]
 		result.Truncated = true
@@ -102,12 +103,15 @@ func EvidenceQuery(args map[string]any) (EvidenceResult, error) {
 	return result, nil
 }
 
-func parseOsqueryRows(out string) ([]map[string]string, error) {
+func parseOsqueryRows(out string) (rows []map[string]string, shortened bool, err error) {
 	var raw []map[string]any
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &raw); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	rows := make([]map[string]string, 0, len(raw))
+	if raw == nil {
+		return nil, false, fmt.Errorf("osquery returned null, not a list of rows")
+	}
+	rows = make([]map[string]string, 0, len(raw))
 	for _, r := range raw {
 		row := make(map[string]string, len(r))
 		for k, v := range r {
@@ -116,9 +120,11 @@ func parseOsqueryRows(out string) ([]map[string]string, error) {
 				b, _ := json.Marshal(v)
 				s = string(b)
 			}
-			row[truncateUTF8(k, 64)] = truncateUTF8(s, maxEvidenceCellBytes)
+			key, cell := truncateUTF8(k, maxEvidenceKeyBytes), truncateUTF8(s, maxEvidenceCellBytes)
+			shortened = shortened || len(key) < len(k) || len(cell) < len(s)
+			row[key] = cell
 		}
 		rows = append(rows, row)
 	}
-	return rows, nil
+	return rows, shortened, nil
 }

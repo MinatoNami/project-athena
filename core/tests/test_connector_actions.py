@@ -56,8 +56,12 @@ AWS_REVOKE = {
     "access_key_id": "AKIAIOSFODNN7EXAMPLE",
     "user_name": "deploy",
     "owner_confirmed_by": "alice",
+    "credential_revisions": {"leaked": "a" * 64, "iam-admin": "b" * 64},
 }
-OWNER = {"owner_confirmed_by": "alice (owner)"}
+OWNER = {
+    "owner_confirmed_by": "alice (owner)",
+    "credential_revisions": {"leaked": "a" * 64},
+}
 ROTATED = {**OWNER, "replacement_confirmed": True}
 PIN = {
     "branch": "athena/pin/pypi/agent-framework-1.26.0",
@@ -91,6 +95,7 @@ INVALID: list[tuple[str, str, dict[str, Any]]] = [
     ("secret.validate", FINDING, {**GITLAB, "host": "127.0.0.1"}),
     ("secret.validate", FINDING, {**SLACK, **OWNER}),
     ("credential.revoke", FINDING, GITHUB),
+    ("credential.revoke", FINDING, {**GITHUB, "owner_confirmed_by": "alice"}),
     ("secret.rotate", FINDING, {**GITHUB, **OWNER}),
     ("credential.revoke", FINDING, {**AWS_REVOKE, "credentials": ["leaked"]}),
     ("indicator.block", NODE, {"indicator": "10.0.0.1", "direction": "inbound"}),
@@ -159,7 +164,11 @@ def test_revocations_are_irreversible_and_carry_the_owner_confirmation():
     assert {"credential.revoke", "secret.rotate"} == IRREVERSIBLE_ACTIONS
     plan, _ = dry_run("secret.rotate", FINDING, {**GITHUB, **ROTATED})
     assert plan["reversible"] is False
-    assert plan["preconditions"] == ROTATED
+    assert plan["preconditions"] == {
+        "owner_confirmed_by": "alice (owner)",
+        "replacement_confirmed": True,
+    }
+    assert plan["credential_revisions"] == {"leaked": "a" * 64}
     assert plan["verify"] == "rejected: GET https://api.github.com/user"
     assert "leaked" == plan["credential"]
 
@@ -189,7 +198,7 @@ def test_an_exact_pin_never_leaves_a_range_open_to_the_bad_version():
     npm = Upgrade("npm", "left-pad", "1.3.1", "1.3.0", exact=True)
     text = '{\n  "dependencies": {\n    "left-pad": "^1.3.1"\n  }\n}\n'
     assert '"left-pad": "1.3.0"' in npm_edit(text, npm)
-    assert ws.branch_name(pin) == "athena/pin/pypi/agent-framework-1.26.0"
+    assert ws.branch_stem(pin) == "athena/pin/pypi/agent-framework-1.26.0"
 
 
 def test_a_pin_workspace_plans_package_pin(monkeypatch, tmp_path):
@@ -480,7 +489,7 @@ def test_a_pin_workspace_becomes_a_package_pin_proposal(session):
     session.add(requester)
     diff = "--- a/r.txt\n+++ b/r.txt\n-agent-framework>=1.26\n+agent-framework==1.26.0\n"
     pin = Upgrade("pypi", "agent-framework", "1.26.1", "1.26.0", exact=True)
-    branch = ws.branch_name(pin)
+    branch = ws.branch_stem(pin)
     plan = ws.pin_dry_run_plan(
         repository=FORGE_REPO, branch=branch, diff_sha256=ws.diff_digest(diff), upgrade=pin
     )

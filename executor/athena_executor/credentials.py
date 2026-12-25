@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar, Token
@@ -15,6 +16,10 @@ from athena_executor.sealed import SealedCredentialError, open_sealed
 NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 LATEST = text(
     "SELECT sealed FROM executor_credential WHERE name = :name ORDER BY id DESC LIMIT 1"
+)
+PINNED = text(
+    "SELECT sealed FROM executor_credential WHERE name = :name AND revision = :revision "
+    "ORDER BY id DESC LIMIT 1"
 )
 
 
@@ -50,7 +55,7 @@ class Credential:
 
 
 class CredentialSource(Protocol):
-    def open(self, name: str) -> bytes: ...
+    def open(self, name: str, revision: str | None = None) -> bytes: ...
 
 
 class SealedCredentialStore:
@@ -58,11 +63,21 @@ class SealedCredentialStore:
         self._engine = engine
         self._private_key = private_key
 
-    def open(self, name: str) -> bytes:
+    def open(self, name: str, revision: str | None = None) -> bytes:
         with self._engine.connect() as connection:
-            sealed = connection.execute(LATEST, {"name": name}).scalar_one_or_none()
+            if revision is None:
+                found = connection.execute(LATEST, {"name": name})
+            else:
+                found = connection.execute(PINNED, {"name": name, "revision": revision})
+            sealed = found.scalar_one_or_none()
         if sealed is None:
-            raise CredentialUnavailable(f"no credential named {name} has been submitted")
+            raise CredentialUnavailable(
+                f"no credential named {name} has been submitted"
+                if revision is None
+                else f"the approved revision of credential {name} is gone"
+            )
+        if revision is not None and hashlib.sha256(bytes(sealed)).hexdigest() != revision:
+            raise CredentialUnavailable(f"credential {name} is not the approved revision")
         try:
             return open_sealed(self._private_key, name, bytes(sealed))
         except SealedCredentialError as exc:
@@ -93,6 +108,7 @@ class ApplyContext:
         self._grant = grant
         self._nodes = nodes
         self._allowed = frozenset(declared_names(parameters, "credentials"))
+        self._revisions = parameters.get("credential_revisions")
         self._egress = declared_names(parameters, "egress")
         self._credentials = credentials
         self._egress_proxy = egress_proxy
@@ -119,7 +135,13 @@ class ApplyContext:
             raise CredentialUnavailable(f"the grant does not name credential {name}")
         if self._credentials is None:
             raise CredentialUnavailable("the executor has no sealed credential store")
-        value = self._credentials.open(name)
+        if self._revisions is None:
+            value = self._credentials.open(name)
+        else:
+            revision = self._revisions.get(name) if isinstance(self._revisions, Mapping) else None
+            if not isinstance(revision, str):
+                raise CredentialUnavailable(f"the grant pins no revision of credential {name}")
+            value = self._credentials.open(name, revision)
         if name not in self.opened:
             self.opened.append(name)
         return Credential(name, value)
@@ -138,14 +160,22 @@ class ApplyContext:
     def grant(self) -> VerifiedGrant | None:
         return self._grant
 
-    def node_exchange(self, op: str) -> Mapping[str, Any]:
+    def _node_channel(self) -> tuple[NodeExchange, VerifiedGrant]:
         if not self._open:
             raise NodeUnavailable("a node is only reachable while applying a grant")
         if self._nodes is None:
             raise NodeUnavailable("the executor has no node channel configured")
         if self._grant is None:
             raise NodeUnavailable("no signed grant is bound to this apply")
-        return self._nodes.exchange(self._grant, op)
+        return self._nodes, self._grant
+
+    def node_exchange(self, op: str) -> Mapping[str, Any]:
+        nodes, grant = self._node_channel()
+        return nodes.exchange(grant, op)
+
+    def node_probe(self) -> Mapping[str, Any]:
+        nodes, grant = self._node_channel()
+        return nodes.probe(grant)
 
 
 _ACTIVE: ContextVar[ApplyContext | None] = ContextVar("athena_apply_context", default=None)

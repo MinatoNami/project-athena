@@ -26,7 +26,15 @@ ENFORCING = ("Sigkill", "Signal", "Override", "NotifyEnforcer", "Set")
 ENFORCING_ACTIONS = frozenset(ENFORCING)
 MAX_DOCUMENT_BYTES = 65536
 PARAMETERS = frozenset(
-    {"policy_id", "policy_name", "policy_version", "content_hash", "mode", "document"}
+    {
+        "policy_id",
+        "policy_name",
+        "policy_version",
+        "content_hash",
+        "mode",
+        "document",
+        "replaces",
+    }
 )
 
 NODE_TARGET = re.compile(r"^node:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
@@ -148,6 +156,12 @@ def sensor_plan(action: str, target: str, parameters: Mapping[str, Any]) -> dict
     digest = parameters["content_hash"]
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
         raise SensorPlanError("content_hash must be a lowercase sha256 hex digest")
+    replaces = parameters["replaces"]
+    if replaces is not None:
+        if action != POLICY_APPLY:
+            raise SensorPlanError("only an apply replaces a deployed policy")
+        if not isinstance(replaces, str) or not DIGEST.fullmatch(replaces):
+            raise SensorPlanError("replaces must be a lowercase sha256 hex digest or null")
     mode = parameters["mode"]
     if mode not in MODES:
         raise SensorPlanError(f"mode is one of {', '.join(MODES)}")
@@ -166,6 +180,7 @@ def sensor_plan(action: str, target: str, parameters: Mapping[str, Any]) -> dict
             "policy_name": name,
             "policy_version": version,
             "content_hash": digest,
+            "replaces": replaces,
             "mode": mode,
             "kind": KIND,
             "actions": actions,
