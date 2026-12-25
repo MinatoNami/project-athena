@@ -238,9 +238,10 @@ def test_post_jobs_still_refuses_the_cloud_scan(app, session, cleanup):
     assert refused.status_code == 403
 
 
-def _committed_account(app, session):
+def _committed_account(app, session, ref="123456789012", **overrides):
     admin = _signed_in(app, session, "admin")
-    return admin.post(BASE, json=_body("123456789012", regions=["us-east-1"])).json()["id"]
+    body = _body(ref, **{"regions": ["us-east-1"], **overrides})
+    return admin.post(BASE, json=body).json()["id"]
 
 
 def _fake_scan(monkeypatch, *, records, complete, problem=None, timed_out=False):
@@ -394,3 +395,23 @@ def test_output_that_names_no_account_cannot_mark_the_account_clean(
     assert "could not be confirmed" in result["reason"]
     session.expire_all()
     assert session.get(CloudAccount, uuid.UUID(account_id)).last_scan_status == "failed"
+
+
+def test_an_azure_profile_for_another_subscription_fails_the_scan_and_ingests_nothing(
+    app, session, cleanup, monkeypatch
+):
+    target = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"
+    account_id = _committed_account(app, session, ref=target, provider="azure", regions=[])
+    records = json.loads((FIXTURES / "azure_scan.ocsf.json").read_text())
+    _fake_scan(monkeypatch, records=records, complete=True)
+
+    result = cloud_worker.scan_cloud({"cloud_account_id": account_id})
+
+    assert result["status"] == "failed"
+    assert "8f14e45f-ceea-467f-a8f5-1b3c4d5e6f70" in result["reason"]
+    assert target in result["reason"]
+    session.expire_all()
+    assert session.get(CloudAccount, uuid.UUID(account_id)).last_scan_status == "failed"
+    assert not session.execute(
+        select(Finding.id).where(Finding.detail["cloud_account_id"].astext == account_id)
+    ).all()
