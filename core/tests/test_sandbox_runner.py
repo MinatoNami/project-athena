@@ -52,7 +52,12 @@ class MemoryLedger:
 
     def open_run(self, allowlist, *, image, timeout):
         run_id = uuid.uuid4()
-        self.runs[run_id] = {"allowlist": allowlist, "image": image, "outcome": None}
+        self.runs[run_id] = {
+            "allowlist": allowlist,
+            "image": image,
+            "timeout": timeout,
+            "outcome": None,
+        }
         return run_id
 
     def close_run(self, run_id, *, exit_code, outcome):
@@ -62,7 +67,11 @@ class MemoryLedger:
         run = self.runs.get(run_id)
         if run is None:
             return None
-        return RunGrant(run_id=run_id, destinations=run["allowlist"].destinations)
+        return RunGrant(
+            run_id=run_id,
+            destinations=run["allowlist"].destinations,
+            seconds_left=run["timeout"],
+        )
 
     def connection_opened(self, **_fields):
         return None
