@@ -89,9 +89,15 @@ class Mount:
     volume: str
     target: str
     read_only: bool = True
+    subpath: str | None = None
 
-    def as_arg(self) -> str:
-        return f"{self.volume}:{self.target}:{'ro' if self.read_only else 'rw'}"
+    def as_args(self) -> list[str]:
+        if self.subpath is None:
+            return ["-v", f"{self.volume}:{self.target}:{'ro' if self.read_only else 'rw'}"]
+        options = f"type=volume,source={self.volume},target={self.target}"
+        if self.read_only:
+            options += ",readonly"
+        return ["--mount", f"{options},volume-subpath={self.subpath}"]
 
 
 @dataclass
@@ -196,7 +202,7 @@ def docker_arguments(
         "--user", "10001:10001",
     ]
     for mount in spec.mounts:
-        args += ["-v", mount.as_arg()]
+        args += mount.as_args()
     for key, value in {**spec.env, **(extra_env or {})}.items():
         args += ["-e", f"{key}={value}"]
     for key in spec.secret_env:
@@ -243,16 +249,16 @@ def _pull(image: str, platform: str | None, timeout: int) -> subprocess.Complete
 
 def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> SandboxResult:
     check_network_declaration(spec)
+    if spec.credential_profile is not None:
+        raise SandboxError(
+            f"credential profile {spec.credential_profile} is held only by the sandbox runner, "
+            "which builds the cloud scan itself"
+        )
     settings = get_settings()
     if settings.sandbox_runner_url:
         from athena.scanners.runner_client import RunnerClient
 
         return RunnerClient.from_settings(settings).run(spec)
-    if spec.credential_profile is not None:
-        raise SandboxError(
-            f"credential profile {spec.credential_profile} is held only by the sandbox runner; "
-            "set ATHENA_SANDBOX_RUNNER_URL"
-        )
     return run_locally(spec, ledger=ledger)
 
 
