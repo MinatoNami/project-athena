@@ -9,6 +9,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+import structlog
 
 from athena.config import Settings, get_settings
 from athena.scanners import git, sandbox, syft
@@ -254,6 +255,103 @@ def test_a_timed_out_run_is_closed_as_timeout(monkeypatch):
     result = run_sandboxed(SandboxSpec(image="img", command=["x"], egress=_github()), ledger=ledger)
     assert result.timed_out
     assert ledger.runs[result.egress_run]["outcome"] == "timeout"
+
+
+def _interrupted_docker(monkeypatch, interruption, removal=None):
+    """Docker whose `run` raises or returns `interruption`, and whose `rm` does `removal`."""
+    calls: list[list[str]] = []
+
+    def act(outcome):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def fake_run(args, **_kwargs):
+        calls.append(list(args))
+        if args[:2] == ["docker", "run"]:
+            return act(interruption)
+        if args[:2] == ["docker", "rm"] and removal is not None:
+            return act(removal)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    return calls
+
+
+def _assert_removed_exactly_what_was_started(calls):
+    (started,) = _sandbox_runs(calls)
+    name = started[started.index("--name") + 1]
+    assert [call for call in calls if call[:2] == ["docker", "rm"]] == [
+        ["docker", "rm", "--force", "--volumes", name]
+    ]
+
+
+@pytest.mark.parametrize("egress", [None, _github()], ids=["offline", "networked"])
+def test_a_timed_out_container_is_removed(egress, monkeypatch):
+    calls = _interrupted_docker(monkeypatch, subprocess.TimeoutExpired("docker", 1))
+    spec = SandboxSpec(image="img", command=["x"], egress=egress)
+    assert run_sandboxed(spec, ledger=MemoryLedger()).timed_out
+    _assert_removed_exactly_what_was_started(calls)
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt(), SystemExit(1)])
+def test_a_cancelled_container_is_removed_and_the_cancellation_propagates(
+    interruption, monkeypatch
+):
+    calls = _interrupted_docker(monkeypatch, interruption)
+    ledger = MemoryLedger()
+    with pytest.raises(type(interruption)):
+        run_sandboxed(SandboxSpec(image="img", command=["x"], egress=_github()), ledger=ledger)
+    _assert_removed_exactly_what_was_started(calls)
+    (run,) = ledger.runs.values()
+    assert run["outcome"] == "error"
+
+
+def test_a_container_is_removed_when_its_docker_client_is_killed(monkeypatch):
+    calls = _interrupted_docker(
+        monkeypatch, SimpleNamespace(returncode=-9, stdout=b"", stderr=b"")
+    )
+    assert run_sandboxed(SandboxSpec(image="img", command=["x"])).exit_code == -9
+    _assert_removed_exactly_what_was_started(calls)
+
+
+@pytest.mark.parametrize(
+    "removal",
+    [
+        SimpleNamespace(returncode=1, stdout=b"", stderr=b"permission denied"),
+        subprocess.TimeoutExpired("docker", 30),
+        OSError("docker went away"),
+    ],
+    ids=["refused", "timeout", "oserror"],
+)
+def test_a_failed_cleanup_is_logged_and_does_not_hide_the_timeout(removal, monkeypatch):
+    _interrupted_docker(monkeypatch, subprocess.TimeoutExpired("docker", 1), removal)
+    ledger = MemoryLedger()
+    with structlog.testing.capture_logs() as logs:
+        result = run_sandboxed(
+            SandboxSpec(image="img", command=["x"], egress=_github()), ledger=ledger
+        )
+    assert result.timed_out
+    assert ledger.runs[result.egress_run]["outcome"] == "timeout"
+    assert [e["log_level"] for e in logs if e["event"] == "sandbox.cleanup_failed"] == ["error"]
+
+
+def test_a_container_that_already_went_away_is_not_a_cleanup_failure(monkeypatch):
+    gone = SimpleNamespace(
+        returncode=1, stdout=b"", stderr=b"Error response from daemon: No such container: x"
+    )
+    _interrupted_docker(monkeypatch, subprocess.TimeoutExpired("docker", 1), gone)
+    with structlog.testing.capture_logs() as logs:
+        assert run_sandboxed(SandboxSpec(image="img", command=["x"])).timed_out
+    assert not [e for e in logs if e["event"] == "sandbox.cleanup_failed"]
+
+
+def test_containers_are_uniquely_named(docker):
+    for _ in range(2):
+        run_sandboxed(SandboxSpec(image="img", command=["x"]))
+    names = {args[args.index("--name") + 1] for args in _sandbox_runs(docker)}
+    assert len(names) == 2
+    assert not [call for call in docker if call[:2] == ["docker", "rm"]]
 
 
 def test_operator_settings_shape_the_policy():

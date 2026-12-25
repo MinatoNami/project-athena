@@ -24,6 +24,7 @@ DEFAULT_TIMEOUT = 300
 DEFAULT_MEMORY = "1g"
 DEFAULT_PIDS = 512
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+REMOVE_TIMEOUT = 30
 
 
 NO_NETWORK = "none"
@@ -156,10 +157,11 @@ def proxy_environment(run_id: uuid.UUID, proxy: str) -> dict[str, str]:
 
 
 def docker_arguments(
-    spec: SandboxSpec, *, network: str, extra_env: dict[str, str] | None = None
+    spec: SandboxSpec, *, name: str, network: str, extra_env: dict[str, str] | None = None
 ) -> list[str]:
     args = [
         "docker", "run", "--rm",
+        "--name", name,
         "--network", network,
         "--memory", spec.memory,
         "--pids-limit", str(spec.pids),
@@ -202,9 +204,11 @@ def ensure_image(image: str, *, timeout: int = 600) -> None:
 
 def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> SandboxResult:
     check_network_declaration(spec)
+    name = f"athena-sandbox-{uuid.uuid4().hex}"
     if spec.egress is None:
         ensure_image(spec.image)
-        return _execute(spec, docker_arguments(spec, network=NO_NETWORK), network=NO_NETWORK)
+        args = docker_arguments(spec, name=name, network=NO_NETWORK)
+        return _execute(spec, args, name=name, network=NO_NETWORK)
 
     settings = get_settings()
     allowlist = permit_egress(spec, settings)
@@ -219,6 +223,7 @@ def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> S
         ) from exc
     args = docker_arguments(
         spec,
+        name=name,
         network=settings.sandbox_network,
         extra_env=proxy_environment(run_id, settings.sandbox_egress_proxy),
     )
@@ -226,7 +231,7 @@ def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> S
              destinations=[str(d) for d in allowlist.destinations])
     result: SandboxResult | None = None
     try:
-        result = _execute(spec, args, network=settings.sandbox_network)
+        result = _execute(spec, args, name=name, network=settings.sandbox_network)
     finally:
         ledger.close_run(
             run_id,
@@ -245,8 +250,28 @@ def _outcome(result: SandboxResult | None) -> str:
     return "ok" if result.ok else "failed"
 
 
-def _execute(spec: SandboxSpec, args: list[str], *, network: str) -> SandboxResult:
-    log.info("sandbox.run", image=spec.image, command=shlex.join(spec.command),
+def _remove_container(name: str) -> None:
+    """Stop and remove one sandbox. Failure is logged, never raised over the original outcome."""
+    try:
+        removal = subprocess.run(  # noqa: S603
+            ["docker", "rm", "--force", "--volumes", name],  # noqa: S607
+            capture_output=True, timeout=REMOVE_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.error("sandbox.cleanup_failed", container=name, error=str(exc))
+        return
+    error = removal.stderr.decode("utf-8", "replace").strip()
+    already_gone = any(
+        text in error.lower() for text in ("no such container", "is already in progress")
+    )
+    if removal.returncode != 0 and not already_gone:
+        log.error("sandbox.cleanup_failed", container=name, error=error[-300:])
+
+
+def _execute(
+    spec: SandboxSpec, args: list[str], *, name: str, network: str
+) -> SandboxResult:
+    log.info("sandbox.run", container=name, image=spec.image, command=shlex.join(spec.command),
              network=network, timeout=spec.timeout)
 
     try:
@@ -254,12 +279,19 @@ def _execute(spec: SandboxSpec, args: list[str], *, network: str) -> SandboxResu
             args, capture_output=True, timeout=spec.timeout, check=False
         )
     except subprocess.TimeoutExpired:
-        log.warning("sandbox.timeout", image=spec.image, timeout=spec.timeout)
+        log.warning("sandbox.timeout", container=name, image=spec.image, timeout=spec.timeout)
+        _remove_container(name)
         return SandboxResult(exit_code=-1, stdout="", stderr="timed out", timed_out=True)
     except FileNotFoundError as exc:
         raise SandboxError(
             "docker is not available to the worker; the scanner sandbox cannot start"
         ) from exc
+    except BaseException:
+        # Interrupting the wait kills only the Docker CLI; the daemon keeps the container going.
+        _remove_container(name)
+        raise
+    if proc.returncode < 0:
+        _remove_container(name)
 
     truncated = len(proc.stdout) > MAX_OUTPUT_BYTES
     stdout = proc.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace")
