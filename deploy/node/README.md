@@ -63,11 +63,13 @@ The agent never changes the host. Host actions run in a separate binary, `athena
 
 ```
 sudo ./install-node.sh --core https://athena.example --token <token> \
-    --with-helper --helper-binary ./athena-helper \
+    --with-helper --helper-binary ./athena-helper-linux-amd64 \
     --grant-public-key ./grant.pub \
     --helper-actions host.firewall_block,indicator.block,host.service_stop
 ```
 
+- Each release publishes `athena-helper-linux-amd64` and `athena-helper-linux-arm64` with their `.sigstore.json` bundles, signed by the same release identity as the agent. Keep the bundle next to the binary, or pass `--helper-bundle`.
+- The installer stages and checks both binaries, the grant key and the helper configuration before it changes the host. On a first enrolment, the check that the grant key differs from the node-task key runs once core has returned that key, and still before any helper file is installed.
 - `--grant-public-key` is the **signer's grant public key** (raw 32 bytes or base64). The helper refuses to start if it equals the node-task key core signs tasks with.
 - `--helper-actions` limits which actions the helper accepts; without it every action below is enabled. The list is written to `/etc/athena-helper/helper.json`.
 - The helper has its own unit (`athena-helper.service`), runs as root with a reduced capability bounding set, and listens only on `/run/athena-helper/helper.sock` (mode 0660, group `athena-node`). It has no shell and runs only allowlisted absolute binaries with fixed arguments.
@@ -79,4 +81,4 @@ sudo ./install-node.sh --core https://athena.example --token <token> \
 | `host.container_isolate` | disconnects the container from every network via the Docker API socket | containers named `athena*`, compose project `athena`, `org.athena.*` labels, host-network containers, extra `protected_containers` | reconnects each network with its aliases and IPAM config |
 | `host.package_pin` | `apt-get install pkg=ver` and `apt-mark hold`, or `dnf -y install pkg-ver` | packages that are not installed | unhold, and reinstall the previous version only if the grant says `reinstall_previous` |
 
-Every grant is verified by the helper itself: signature against the pinned key, `key_id`, `target` equal to `node:<this node>`, a 15-minute maximum lifetime, expiry, a nonce cache persisted in `/var/lib/athena-helper/state.json`, and the revocation list the agent fetches from core just before each delivery. The helper snapshots before applying, verifies afterwards, and rolls back with the inverse when verification fails; its journal lets the executor ask for a verify or rollback later, even after the grant has expired. Results travel back signed by the node's enrolment key.
+Every grant is verified by the helper itself: signature against the pinned key, `key_id`, `target` equal to `node:<this node>`, a 15-minute maximum lifetime, expiry, a nonce cache persisted in `/var/lib/athena-helper/state.json`, and the revocation list the agent fetches from core just before each delivery. The helper snapshots before applying, verifies afterwards, and rolls back with the inverse when verification fails; its journal lets the executor ask for a verify or rollback later, even after the grant has expired. A grant that is delivered again is never applied twice: the helper reports its journaled and observed state, and the agent resends a result that core has not accepted yet. Results travel back signed by the node's enrolment key.

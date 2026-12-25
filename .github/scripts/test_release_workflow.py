@@ -48,5 +48,27 @@ class ReleaseImageProvenanceTests(unittest.TestCase):
         self.assertRegex(SELF_SCAN, r"--input \"/scan/\$COMPONENT\.tar\"")
 
 
+class ReleaseNodeBinaryTests(unittest.TestCase):
+    NODE_JOB = RELEASE.split("\n  node:\n", 1)[1].split("\n  publish:\n", 1)[0]
+
+    def test_agent_and_helper_are_built_for_every_supported_architecture(self):
+        self.assertIn("binary: [athena-node, athena-helper]", self.NODE_JOB)
+        self.assertIn("goarch: [amd64, arm64]", self.NODE_JOB)
+        self.assertIn('"./cmd/$BINARY"', self.NODE_JOB)
+        for binary in ("athena-node", "athena-helper"):
+            self.assertTrue((ROOT / "node/cmd" / binary / "main.go").is_file())
+
+    def test_each_binary_is_signed_attested_and_published_with_its_bundle(self):
+        self.assertIn("ARTIFACT: ${{ matrix.binary }}-linux-${{ matrix.goarch }}", self.NODE_JOB)
+        self.assertIn("subject-path: dist/${{ env.ARTIFACT }}", self.NODE_JOB)
+        self.assertIn(
+            'cosign sign-blob --yes --bundle "dist/$ARTIFACT.sigstore.json" "dist/$ARTIFACT"',
+            self.NODE_JOB,
+        )
+        self.assertIn('name: "release-${{ matrix.binary }}-${{ matrix.goarch }}"', self.NODE_JOB)
+        self.assertIn("pattern: release-*", RELEASE)
+        self.assertIn("sha256sum athena-node-linux-* athena-helper-linux-*", RELEASE)
+
+
 if __name__ == "__main__":
     unittest.main()
