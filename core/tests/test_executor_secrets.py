@@ -579,6 +579,59 @@ def test_the_executor_opens_credentials_and_reaches_only_granted_hosts_while_app
     assert SECRET_VALUE.decode() not in everything
 
 
+def test_an_open_tunnel_is_cut_when_its_grant_stops_applying(
+    engine, signer, people, approver, submitted, egress_as_its_role
+):
+    from athena.scanners.executor_egress import executor_egress_proxy
+
+    port = _free_port()
+    change = _vendor_change(engine, people["requester"], {"egress": [f"{VENDOR_HOST}:{port}"]})
+    grant = _approve(signer, people, approver, change)
+
+    def move(state: str) -> None:
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE approval_grant SET state = :state WHERE id = :id"),
+                {"state": state, "id": grant},
+            )
+
+    async def scenario() -> None:
+        async def silent(reader, writer):
+            await reader.read()
+            writer.close()
+
+        async def resolver(_host, _port):
+            return ["127.0.0.1"]
+
+        proxy = executor_egress_proxy(
+            resolver=resolver,
+            address_check=lambda address, internal: True,
+            grant_poll_interval=0.05,
+        )
+        upstream = await asyncio.start_server(silent, "127.0.0.1", port)
+        server = await proxy.start("127.0.0.1", 0)
+        async with upstream, server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            token = base64.b64encode(f"{grant}:".encode()).decode()
+            writer.write(
+                f"CONNECT {VENDOR_HOST}:{port} HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {token}\r\n\r\n".encode()
+            )
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            assert head.startswith(b"HTTP/1.1 200")
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(reader.read(1), 0.3)
+            await asyncio.to_thread(move, "consumed")
+            try:
+                assert await asyncio.wait_for(reader.read(), 5) == b""
+            except ConnectionResetError:
+                pass
+            writer.close()
+
+    move("applying")
+    asyncio.run(scenario())
+
+
 def test_a_grant_that_names_no_allowlist_gets_no_egress_and_the_attempt_is_logged(
     engine,
     role_engines,

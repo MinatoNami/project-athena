@@ -65,7 +65,11 @@ class MemoryLedger:
         run = self.runs.get(run_id)
         if run is None or run["outcome"] is not None:
             return None
-        return RunGrant(run_id=run_id, destinations=run["allowlist"].destinations)
+        return RunGrant(
+            run_id=run_id,
+            destinations=run["allowlist"].destinations,
+            seconds_left=run["timeout"],
+        )
 
     def connection_opened(self, **fields):
         self.connections.append({**fields, "bytes_up": 0, "bytes_down": 0, "closed": False})
@@ -412,7 +416,9 @@ def test_a_bad_token_is_treated_as_no_token():
 
 def test_decide_allows_only_the_runs_own_destinations():
     run_id = uuid.uuid4()
-    grant = RunGrant(run_id=run_id, destinations=(Destination("github.com", 443),))
+    grant = RunGrant(
+        run_id=run_id, destinations=(Destination("github.com", 443),), seconds_left=60
+    )
     allowed = parse_request(f"CONNECT github.com:443 HTTP/1.1\r\n{_auth(run_id)}".encode())
     other_port = parse_request(f"CONNECT github.com:22 HTTP/1.1\r\n{_auth(run_id)}".encode())
     assert decide(allowed, grant).allowed
@@ -617,6 +623,157 @@ def test_proxy_rejects_garbage_without_connecting():
     assert ledger.connections == []
 
 
+async def _open_tunnel(ledger, upstream_handler, client, *, timeout=60, **proxy_options):
+    """Run `client(reader, writer, run_id)` over an established tunnel to `upstream_handler`."""
+
+    async def resolver(_host, _port):
+        return ["127.0.0.1"]
+
+    upstream_server = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
+    port = upstream_server.sockets[0].getsockname()[1]
+    run_id = ledger.open_run(
+        EgressAllowlist(purpose="t", destinations=(Destination("upstream.test", port),)),
+        image="img",
+        timeout=timeout,
+    )
+    proxy = EgressProxy(
+        ledger, resolver=resolver, address_check=lambda address, internal: True, **proxy_options
+    )
+    proxy_server = await proxy.start("127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection(
+        "127.0.0.1", proxy_server.sockets[0].getsockname()[1]
+    )
+    try:
+        writer.write(f"CONNECT upstream.test:{port} HTTP/1.1\r\n{_auth(run_id)}\r\n\r\n".encode())
+        assert b" 200 " in await reader.readuntil(b"\r\n\r\n")
+        await client(reader, writer, run_id)
+        async with asyncio.timeout(5):
+            while not ledger.connections[0]["closed"]:
+                await asyncio.sleep(0.01)
+        assert proxy._watches == {}
+    finally:
+        writer.transport.abort()
+        proxy_server.close()
+        upstream_server.close()
+
+
+async def _chatter(reader, writer):
+    """An upstream that never goes idle."""
+    try:
+        while True:
+            writer.write(b"tick")
+            await writer.drain()
+            await asyncio.sleep(0.01)
+    except OSError:
+        pass
+    finally:
+        writer.close()
+
+
+async def _read_until_cut(reader) -> int:
+    received = 0
+    try:
+        async with asyncio.timeout(5):
+            while chunk := await reader.read(4096):
+                received += len(chunk)
+    except ConnectionError:
+        pass
+    return received
+
+
+def test_proxy_cuts_an_active_tunnel_when_its_run_is_closed():
+    ledger = MemoryLedger()
+
+    async def client(reader, writer, run_id):
+        for _ in range(10):
+            assert await reader.readexactly(4) == b"tick"
+        assert ledger.connections[0]["closed"] is False
+        ledger.close_run(run_id, exit_code=-1, outcome="timeout")
+        await _read_until_cut(reader)
+
+    asyncio.run(_open_tunnel(ledger, _chatter, client, grant_poll_interval=0.02))
+    assert ledger.connections[0]["bytes_down"] >= 40
+
+
+def test_proxy_cuts_an_active_tunnel_at_expiry_even_if_the_ledger_is_down():
+    class FailingLedger(MemoryLedger):
+        checks = 0
+
+        def active_grant(self, run_id):
+            self.checks += 1
+            if self.checks > 1:
+                raise RuntimeError("database down")
+            return super().active_grant(run_id)
+
+    ledger = FailingLedger()
+
+    async def client(reader, writer, run_id):
+        assert await _read_until_cut(reader) > 0
+
+    asyncio.run(_open_tunnel(ledger, _chatter, client, timeout=0.3, grant_poll_interval=0.02))
+    assert ledger.checks > 2
+
+
+def test_proxy_drops_a_peer_that_stops_reading():
+    ledger = MemoryLedger()
+    release = asyncio.Event()
+
+    async def never_reads(reader, writer):
+        reader._transport.pause_reading()
+        await release.wait()
+        writer.transport.abort()
+
+    async def client(reader, writer, run_id):
+        async def flood():
+            while True:
+                writer.write(b"x" * 65536)
+                await writer.drain()
+
+        with pytest.raises(ConnectionError):
+            async with asyncio.timeout(10):
+                await flood()
+        release.set()
+
+    asyncio.run(_open_tunnel(ledger, never_reads, client, idle_timeout=0.3))
+    assert ledger.connections[0]["bytes_up"] > 0
+
+
+def test_pipe_aborts_a_writer_that_never_drains():
+    class Transport:
+        aborted = False
+
+        def abort(self):
+            self.aborted = True
+
+    class StalledWriter:
+        transport = Transport()
+
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            if self.transport.aborted:
+                raise ConnectionResetError
+            await asyncio.Event().wait()
+
+        def can_write_eof(self):
+            return True
+
+        def is_closing(self):
+            return self.transport.aborted
+
+    async def scenario():
+        source = asyncio.StreamReader()
+        source.feed_data(b"payload")
+        sink = StalledWriter()
+        proxy = EgressProxy(MemoryLedger(), idle_timeout=0.05)
+        async with asyncio.timeout(2):
+            await proxy._pipe(source, sink, SimpleNamespace(count=0))
+        assert sink.transport.aborted
+
+    asyncio.run(scenario())
+
+
 def test_database_ledger_records_runs_grants_and_connections(engine):
     from sqlalchemy import delete, select
     from sqlalchemy.orm import Session
@@ -635,6 +792,7 @@ def test_database_ledger_records_runs_grants_and_connections(engine):
         grant = ledger.active_grant(run_id)
         assert grant is not None
         assert grant.permits("github.com", 443) == Destination("github.com", 443)
+        assert 60 < grant.seconds_left <= 120
         assert ledger.active_grant(uuid.uuid4()) is None
 
         allowed = ledger.connection_opened(
