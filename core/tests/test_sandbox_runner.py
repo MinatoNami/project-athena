@@ -9,9 +9,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from athena.cloud.accounts import MAX_REGIONS, CloudSecret
 from athena.config import Settings, get_settings
-from athena.scanners import git, misconfig, osv, prowler, sandbox, secrets, syft
+from athena.scanners import git, misconfig, osv, sandbox, secrets, syft
 from athena.scanners.egress import Destination, EgressAllowlist
 from athena.scanners.egress_ledger import RunGrant
 from athena.scanners.runner_auth import (
@@ -256,7 +255,7 @@ def test_the_runner_refuses_unpinned_or_unlisted_images(image):
 
 def test_every_configured_scanner_image_is_accepted():
     for image in (SETTINGS.gitleaks_image, SETTINGS.trivy_image, SYFT, GIT,
-                  SETTINGS.osv_scanner_image, SETTINGS.prowler_image):
+                  SETTINGS.osv_scanner_image):
         assert spec_from_wire(_wire(image=image), SETTINGS).image == image
 
 
@@ -288,14 +287,6 @@ def test_the_sandbox_network_needs_a_declared_allowlist():
         {"env": {"DOCKER_HOST": "unix:///var/run/docker.sock"}},
         {"env": {"BAD-NAME": "x"}},
         {"env": {"X": 1}},
-        {"secret_env": {"lower": "x"}},
-        {"secret_env": {"HTTPS_PROXY": "http://elsewhere:1"}},
-        {"secret_env": {"DOCKER_HOST": "tcp://elsewhere:2375"}},
-        {"secret_env": {"DOCKER_CONFIG": "/work"}},
-        {"secret_env": {"LD_PRELOAD": "/work/x.so"}},
-        {"secret_env": {"PATH": "/work"}},
-        {"secret_env": {"TOKEN": 1}},
-        {"env": {"TOKEN": "a"}, "secret_env": {"TOKEN": "b"}},
         {"command": []},
         {"command": "rev-parse HEAD"},
         {"command": ["ok", "\x00"]},
@@ -355,52 +346,6 @@ def test_every_scanner_in_athena_passes_the_runner_unchanged(scanner_specs):
     assert len(scanner_specs) == 8
     for spec in scanner_specs:
         assert spec_from_wire(json.loads(encode(spec_to_wire(spec, settings))), settings) == spec
-
-
-@pytest.mark.parametrize(
-    ("provider", "account", "regions", "values"),
-    [
-        (
-            "aws",
-            "123456789012",
-            [f"us-test-{n}" for n in range(MAX_REGIONS)],
-            {"access_key_id": "id", "secret_access_key": "key", "session_token": "session"},
-        ),
-        (
-            "azure",
-            "11111111-2222-3333-4444-555555555555",
-            [],
-            {"tenant_id": "t", "client_id": "c", "client_secret": "s"},
-        ),
-        ("gcp", "acme-prod", [], {"service_account": {}}),
-    ],
-)
-def test_a_prowler_scan_passes_the_runner_with_its_credentials(provider, account, regions, values):
-    settings = get_settings()
-    spec = prowler.build_spec(
-        provider=provider,
-        account_ref=account,
-        regions=regions,
-        secret=CloudSecret(provider, values),
-        scratch="cloudscan-0123456789ab",
-    )
-    rebuilt = spec_from_wire(json.loads(encode(spec_to_wire(spec, settings))), settings)
-    assert rebuilt == spec
-    assert bool(rebuilt.secret_env) == (provider != "gcp")
-
-
-def test_the_runner_hands_secrets_to_docker_by_name_and_audits_none(docker):
-    auditor = MemoryAuditor()
-    runner = SandboxRunner(SETTINGS, ledger=MemoryLedger(), auditor=auditor)
-    runner.run(_wire(secret_env={"API_TOKEN": "not-a-real-secret"}))
-    (run,) = [args for args in docker if args[:2] == ["docker", "run"]]
-    assert run[run.index("API_TOKEN") - 1] == "-e"
-    assert "not-a-real-secret" not in " ".join(run)
-    assert "not-a-real-secret" not in json.dumps(auditor.events)
-    with pytest.raises(Exception, match="API_TOKEN") as refused:
-        runner.run(_wire(secret_env={"API_TOKEN": "not-a-real-secret\x00"}))
-    assert "not-a-real-secret" not in str(refused.value)
-    assert "not-a-real-secret" not in json.dumps(auditor.events)
 
 
 def test_the_verifier_accepts_a_signed_request_once():

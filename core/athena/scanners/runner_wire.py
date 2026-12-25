@@ -10,7 +10,6 @@ from athena.scanners.egress import Destination, EgressAllowlist, EgressPolicyErr
 from athena.scanners.sandbox import (
     NO_NETWORK,
     PROXY_ENV,
-    SECRET_NAME,
     Mount,
     SandboxError,
     SandboxResult,
@@ -29,7 +28,6 @@ SPEC_KEYS = frozenset(
         "pids",
         "workdir",
         "env",
-        "secret_env",
         "tmpfs_size",
     }
 )
@@ -46,7 +44,7 @@ MAX_TIMEOUT = 3600
 MAX_PIDS = 4096
 MAX_MEMORY_MB = 8 * 1024
 MAX_TMPFS_MB = 2 * 1024
-MAX_DESTINATIONS = 260  # an aws scan of every allowed region names 3 + 8 * 32 hosts
+MAX_DESTINATIONS = 16
 
 PINNED_IMAGE = re.compile(
     r"^[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
@@ -93,7 +91,6 @@ def allowed_images(settings: Settings) -> frozenset[str]:
             settings.node_image,
             settings.python_image,
             settings.golang_image,
-            settings.prowler_image,
         }
     )
 
@@ -128,7 +125,6 @@ def spec_to_wire(spec: SandboxSpec, settings: Settings) -> dict[str, Any]:
         "pids": spec.pids,
         "workdir": spec.workdir,
         "env": dict(spec.env),
-        "secret_env": dict(spec.secret_env),
         "tmpfs_size": spec.tmpfs_size,
     }
 
@@ -281,22 +277,6 @@ def _env(value: Any, settings: Settings) -> dict[str, str]:
     return env
 
 
-def _secret_env(value: Any, env: dict[str, str]) -> dict[str, str]:
-    if not isinstance(value, dict):
-        raise SpecRefused("secret_env must be an object")
-    if len(value) > MAX_ENV:
-        raise SpecRefused(f"at most {MAX_ENV} sandbox secrets are allowed")
-    secrets: dict[str, str] = {}
-    for key, raw in value.items():
-        if not isinstance(key, str) or not SECRET_NAME.fullmatch(key):
-            raise SpecRefused("a sandbox secret name is not a plain identifier")
-        # The docker client reads its own settings from the environment secrets travel in.
-        if key in env or key in PROXY_ENV or key.startswith(("DOCKER_", "LD_")) or key == "PATH":
-            raise SpecRefused(f"{key} may not be a sandbox secret")
-        secrets[key] = _text(raw, f"secret {key}")
-    return secrets
-
-
 def _egress(value: Any) -> EgressAllowlist | None:
     if value is None:
         return None
@@ -349,7 +329,6 @@ def spec_from_wire(payload: Any, settings: Settings) -> SandboxSpec:
         )
 
     workdir = entry["workdir"]
-    env = _env(entry["env"], settings)
     return SandboxSpec(
         image=image,
         command=command,
@@ -359,8 +338,7 @@ def spec_from_wire(payload: Any, settings: Settings) -> SandboxSpec:
         memory=_size(entry["memory"], "memory", max_mb=MAX_MEMORY_MB),
         pids=_int(entry["pids"], "pids", low=1, high=MAX_PIDS),
         workdir=None if workdir is None else _path(workdir, "workdir"),
-        env=env,
-        secret_env=_secret_env(entry["secret_env"], env),
+        env=_env(entry["env"], settings),
         tmpfs_size=_size(entry["tmpfs_size"], "tmpfs_size", max_mb=MAX_TMPFS_MB),
     )
 
