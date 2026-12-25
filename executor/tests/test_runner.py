@@ -100,11 +100,52 @@ def test_only_a_true_verify_counts_as_passed(answer):
     assert run_with(action).status is RunStatus.ROLLED_BACK
 
 
-def test_rollback_never_runs_after_a_failed_apply():
+def test_rollback_compensates_a_failed_apply():
     action = Recording(fail_in="apply")
     result = run_with(action)
-    assert action.calls == ["plan", "apply"]
-    assert result.status is RunStatus.APPLY_FAILED
+    assert action.calls == ["plan", "apply", "rollback"]
+    assert result.status is RunStatus.ROLLED_BACK
+    assert result.reason == "apply failed: RuntimeError"
+
+
+class Irreversible(Recording):
+    reversible = False
+
+
+@pytest.mark.parametrize("failure", [{"fail_in": "apply"}, {"verify_returns": False}])
+def test_a_failed_irreversible_action_needs_a_human_and_is_never_rolled_back(failure):
+    action = Irreversible(**failure)
+    result = run_with(action)
+    assert "rollback" not in action.calls
+    assert result.status is RunStatus.NEEDS_HUMAN
+
+
+def test_recovery_verifies_then_rolls_back_an_interrupted_apply():
+    action = Recording(verify_returns=False)
+    result = Runner(ActionRegistry([action])).recover(grant(), {"steps": ["touch"]})
+    assert action.calls == ["verify", "rollback"]
+    assert result.status is RunStatus.ROLLED_BACK
+
+
+def test_recovery_keeps_an_apply_that_had_completed():
+    action = Recording()
+    result = Runner(ActionRegistry([action])).recover(grant(), {"steps": ["touch"]})
+    assert action.calls == ["verify"]
+    assert result.status is RunStatus.VERIFIED
+
+
+def test_recovery_of_an_irreversible_action_needs_a_human():
+    action = Irreversible()
+    result = Runner(ActionRegistry([action])).recover(grant(), {"steps": ["touch"]})
+    assert action.calls == []
+    assert result.status is RunStatus.NEEDS_HUMAN
+
+
+def test_recovery_refuses_a_stored_plan_the_grant_did_not_approve():
+    action = Recording()
+    result = Runner(ActionRegistry([action])).recover(grant(), {"steps": ["other"]})
+    assert action.calls == []
+    assert result.status is RunStatus.NEEDS_HUMAN
 
 
 def test_a_failing_rollback_is_reported():
