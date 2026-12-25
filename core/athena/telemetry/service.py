@@ -19,6 +19,7 @@ from athena.telemetry import watermark
 from athena.telemetry.model import OcsfEvent
 from athena.telemetry.normalise import FORMATS, normalise_batch
 from athena.telemetry.store import (
+    EventKey,
     EventQuery,
     EventStore,
     PreparedEvent,
@@ -139,6 +140,16 @@ def prepare(event: OcsfEvent) -> PreparedEvent:
     )
 
 
+def _without_duplicates(
+    session: Session, store: EventStore, source_id: str, events: Sequence[OcsfEvent]
+) -> list[OcsfEvent]:
+    unique: dict[EventKey, OcsfEvent] = {}
+    for event in events:
+        unique.setdefault((event.fingerprint, event.utc_time), event)
+    stored = store.existing(session, source_id=source_id, keys=list(unique))
+    return [event for key, event in unique.items() if key not in stored]
+
+
 def ingest_records(
     session: Session,
     *,
@@ -164,13 +175,17 @@ def ingest_records(
     out_of_window = len(normalised.events) - len(in_window)
 
     watermark.register_source(session, source_id, fmt=fmt, asset_id=asset_id, node_id=node_id)
+    # admit() locks the source's day row, so a concurrent batch cannot store events between
+    # the duplicate check and the write.
     allowed = watermark.admit(session, source_id, day=moment.date(), wanted=len(in_window))
-    kept, over = in_window[:allowed], in_window[allowed:]
+    fresh = _without_duplicates(session, store, source_id, in_window)
+    kept, over = fresh[:allowed], fresh[allowed:]
 
     prepared = [prepare(e) for e in kept]
     written = store.write(
         session, batch_id=batch_id, source_id=source_id, asset_id=asset_id, events=prepared
     )
+    duplicates = len(in_window) - len(fresh) + written.duplicates
     watermark.record_ingest(
         session,
         source_id,
@@ -178,7 +193,7 @@ def ingest_records(
         accepted_times=written.inserted_times,
         over_budget_times=[e.utc_time for e in over],
         rejected=normalised.records_rejected,
-        duplicates=written.duplicates,
+        duplicates=duplicates,
         out_of_window=out_of_window,
         ingested_at=moment,
     )
@@ -192,7 +207,7 @@ def ingest_records(
         records=len(records),
         events=len(normalised.events),
         accepted=written.inserted,
-        duplicates=written.duplicates,
+        duplicates=duplicates,
         rejected=normalised.records_rejected,
         out_of_window=out_of_window,
         over_budget=len(over),
