@@ -35,15 +35,16 @@ type storeData struct {
 }
 
 type Store struct {
-	path string
-	data storeData
+	path    string
+	data    storeData
+	syncDir func(dir string) error
 }
 
 func OpenStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{path: filepath.Join(dir, "state.json")}
+	s := &Store{path: filepath.Join(dir, "state.json"), syncDir: syncDirectory}
 	raw, err := os.ReadFile(s.path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -87,7 +88,26 @@ func (s *Store) save() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	// The rename is durable only once the directory entry is on disk.
+	if err := s.syncDir(filepath.Dir(s.path)); err != nil {
+		return fmt.Errorf("cannot sync the helper state directory: %w", err)
+	}
+	return nil
+}
+
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return err
+	}
+	return d.Close()
 }
 
 func (s *Store) prune(now time.Time, skew time.Duration) {

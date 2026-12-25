@@ -126,7 +126,7 @@ func (o *serviceOp) Apply() error {
 	return nil
 }
 
-func (o *serviceOp) Verify() (bool, error) {
+func (o *serviceOp) Verify(json.RawMessage) (bool, error) {
 	st, err := o.state()
 	if err != nil {
 		return false, err

@@ -44,7 +44,11 @@ type helperRequest struct {
 	Revoked        []string `json:"revoked"`
 }
 
-func handleGrantTask(c *client.Client, task client.Task, socket string) error {
+func handleGrantTask(c *client.Client, task client.Task, socket string, results *outcomes) error {
+	if saved, ok := results.get(task.TaskID); ok {
+		slog.Info("grant task delivered again; resending its result", "task", task.TaskID)
+		return submitGrantResult(c, saved, results)
+	}
 	var args grantArgs
 	verifyErr := task.Verify(c.CorePublicKey)
 	if verifyErr == nil {
@@ -74,9 +78,26 @@ func handleGrantTask(c *client.Client, task client.Task, socket string) error {
 	}
 	slog.Info("grant task done", "task", task.TaskID, "op", args.Op, "grant", args.GrantID,
 		"status", outcome["status"])
-	return c.SubmitGrantResult(client.GrantResult{
+	result := client.GrantResult{
 		TaskID: task.TaskID, Payload: string(canonical), Signature: c.SignPayload(canonical),
-	})
+	}
+	// An unavailable helper gave no outcome to keep: a new delivery should try again.
+	if verifyErr == nil && outcome["status"] != statusUnavailable {
+		if err := results.put(result, time.Now()); err != nil {
+			slog.Warn("cannot save the grant result", "task", task.TaskID, "error", err)
+		}
+	}
+	return submitGrantResult(c, result, results)
+}
+
+func submitGrantResult(c *client.Client, result client.GrantResult, results *outcomes) error {
+	if err := c.SubmitGrantResult(result); err != nil {
+		return err
+	}
+	if err := results.drop(result.TaskID); err != nil {
+		slog.Warn("cannot drop the saved grant result", "task", result.TaskID, "error", err)
+	}
+	return nil
 }
 
 func deliver(c *client.Client, args grantArgs, socket string) map[string]any {

@@ -19,6 +19,7 @@ import (
 type fakeCore struct {
 	revoked   []string
 	submitted []client.GrantResult
+	dropNext  int
 }
 
 func (f *fakeCore) handler(w http.ResponseWriter, r *http.Request) {
@@ -28,6 +29,11 @@ func (f *fakeCore) handler(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/nodes/grant-results":
 		var got client.GrantResult
 		_ = json.NewDecoder(r.Body).Decode(&got)
+		if f.dropNext > 0 {
+			f.dropNext--
+			http.Error(w, "lost", http.StatusBadGateway)
+			return
+		}
 		f.submitted = append(f.submitted, got)
 		_ = json.NewEncoder(w).Encode(map[string]any{"accepted": true})
 	default:
@@ -117,7 +123,7 @@ func TestAGrantTaskIsRelayedVerbatimAndTheResultIsSigned(t *testing.T) {
 		"op": "apply", "grant_id": "g-1", "grant_payload": payload, "grant_signature": "c2ln",
 	})
 
-	if err := handleGrantTask(c, task, socket); err != nil {
+	if err := handleGrantTask(c, task, socket, noOutcomes(t)); err != nil {
 		t.Fatal(err)
 	}
 	req := <-seen
@@ -142,7 +148,7 @@ func TestAMissingHelperIsReportedAsUnavailable(t *testing.T) {
 	task := signedGrantTask(t, corePriv, map[string]any{
 		"op": "apply", "grant_id": "g-1", "grant_payload": "{}", "grant_signature": "c2ln",
 	})
-	if err := handleGrantTask(c, task, filepath.Join(t.TempDir(), "absent.sock")); err != nil {
+	if err := handleGrantTask(c, task, filepath.Join(t.TempDir(), "absent.sock"), noOutcomes(t)); err != nil {
 		t.Fatal(err)
 	}
 	body := decodeSubmitted(t, nodePub, core.submitted[0])
@@ -160,7 +166,7 @@ func TestAnEnvelopeCoreDidNotSignNeverReachesTheHelper(t *testing.T) {
 	task := signedGrantTask(t, stranger, map[string]any{
 		"op": "apply", "grant_id": "g-1", "grant_payload": "{}", "grant_signature": "c2ln",
 	})
-	if err := handleGrantTask(c, task, socket); err != nil {
+	if err := handleGrantTask(c, task, socket, noOutcomes(t)); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -171,5 +177,92 @@ func TestAnEnvelopeCoreDidNotSignNeverReachesTheHelper(t *testing.T) {
 	body := decodeSubmitted(t, nodePub, core.submitted[0])
 	if body["helper"].(map[string]any)["status"] != "refused" {
 		t.Fatalf("%v", body)
+	}
+}
+
+func noOutcomes(t *testing.T) *outcomes {
+	t.Helper()
+	results, err := openOutcomes(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return results
+}
+
+func TestADroppedResultIsResentWithoutRunningTheTaskAgain(t *testing.T) {
+	core := &fakeCore{dropNext: 1}
+	c, nodePub, corePriv := setup(t, core)
+	seen := make(chan helperRequest, 2)
+	socket := fakeHelper(t, map[string]any{"status": "rolled_back"}, seen)
+	args := map[string]any{
+		"op": "rollback", "grant_id": "g-1", "grant_payload": "{}", "grant_signature": "c2ln",
+	}
+	dir := t.TempDir()
+	results, err := openOutcomes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handleGrantTask(c, signedGrantTask(t, corePriv, args), socket, results); err == nil {
+		t.Fatal("the dropped submission was not reported")
+	}
+
+	restarted, err := openOutcomes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handleGrantTask(c, signedGrantTask(t, corePriv, args), socket, restarted); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 {
+		t.Fatalf("the helper was called %d times", len(seen))
+	}
+	body := decodeSubmitted(t, nodePub, core.submitted[0])
+	if body["helper"].(map[string]any)["status"] != "rolled_back" {
+		t.Fatalf("%v", body)
+	}
+	if after, _ := openOutcomes(dir); len(after.saved) != 0 {
+		t.Fatalf("kept an accepted result: %v", after.saved)
+	}
+}
+
+func TestAnUnavailableHelperIsTriedAgainOnTheNextDelivery(t *testing.T) {
+	core := &fakeCore{dropNext: 1}
+	c, nodePub, corePriv := setup(t, core)
+	results := noOutcomes(t)
+	args := map[string]any{
+		"op": "rollback", "grant_id": "g-1", "grant_payload": "{}", "grant_signature": "c2ln",
+	}
+	absent := filepath.Join(t.TempDir(), "absent.sock")
+	_ = handleGrantTask(c, signedGrantTask(t, corePriv, args), absent, results)
+
+	seen := make(chan helperRequest, 1)
+	socket := fakeHelper(t, map[string]any{"status": "rolled_back"}, seen)
+	if err := handleGrantTask(c, signedGrantTask(t, corePriv, args), socket, results); err != nil {
+		t.Fatal(err)
+	}
+	body := decodeSubmitted(t, nodePub, core.submitted[0])
+	if body["helper"].(map[string]any)["status"] != "rolled_back" {
+		t.Fatalf("%v", body)
+	}
+}
+
+func TestSavedResultsAreBoundedInTimeAndSurviveACorruptFile(t *testing.T) {
+	dir := t.TempDir()
+	results, _ := openOutcomes(dir)
+	now := time.Now()
+	_ = results.put(client.GrantResult{TaskID: "old"}, now.Add(-outcomeRetention-time.Minute))
+	_ = results.put(client.GrantResult{TaskID: "new"}, now)
+	if _, ok := results.get("old"); ok || len(results.saved) != 1 {
+		t.Fatalf("saved %v", results.saved)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "grant-results.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openOutcomes(dir)
+	if err == nil {
+		t.Fatal("a corrupt file was not reported")
+	}
+	if err := reopened.put(client.GrantResult{TaskID: "next"}, now); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -13,6 +13,7 @@ type fakeRunner struct {
 	nftRules  []nftRule
 	nextRule  int64
 	tableUp   bool
+	chains    []string
 	units     map[string]*unitState
 	pkgVer    string
 	pkgHeld   bool
@@ -79,25 +80,28 @@ func (f *fakeRunner) Run(name string, args ...string) (string, error) {
 func (f *fakeRunner) nft(args []string) (string, error) {
 	joined := strings.Join(args, " ")
 	switch {
+	case joined == "-j list tables":
+		if !f.tableUp {
+			return `{"nftables":[{"table":{"family":"ip","name":"athena_helper"}}]}`, nil
+		}
+		return `{"nftables":[{"table":{"family":"inet","name":"athena_helper"}}]}`, nil
 	case strings.HasPrefix(joined, "-j list table"):
 		if !f.tableUp {
 			return "", fmt.Errorf("no such table")
 		}
-		return `{"nftables":[]}`, nil
-	case strings.HasPrefix(joined, "list chain"):
-		if !f.tableUp {
-			return "", fmt.Errorf("no such chain")
+		items := []map[string]any{}
+		for _, chain := range f.chains {
+			items = append(items, map[string]any{"chain": map[string]any{
+				"family": "inet", "table": nftTable, "name": chain,
+			}})
 		}
-		return "", nil
-	case strings.HasPrefix(joined, "list table"):
-		if !f.tableUp {
-			return "", fmt.Errorf("no such table")
-		}
-		return "", nil
+		raw, _ := json.Marshal(map[string]any{"nftables": items})
+		return string(raw), nil
 	case strings.HasPrefix(joined, "add table"):
 		f.tableUp = true
 		return "", nil
 	case strings.HasPrefix(joined, "add chain"):
+		f.chains = append(f.chains, args[4])
 		return "", nil
 	case strings.HasPrefix(joined, "add rule"):
 		comment, err := strconv.Unquote(args[len(args)-1])

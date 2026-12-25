@@ -131,7 +131,7 @@ func TestFirewallBlockAppliesVerifiesAndRollsBack(t *testing.T) {
 	}
 	comment := `"athena-00000000-0000-4000-8000-000000000001"`
 	want := []string{
-		"nft -j list table inet athena_helper",
+		"nft -j list tables",
 		"nft add table inet athena_helper",
 		"nft add chain inet athena_helper input { type filter hook input priority 0 ; policy accept ; }",
 		"nft add rule inet athena_helper input ip saddr 203.0.113.7/32 drop comment " + comment,
@@ -166,13 +166,169 @@ func TestOutboundIPv6UsesDaddr(t *testing.T) {
 	}
 }
 
-func TestReplayOfTheSameGrantIsRefused(t *testing.T) {
+func TestReplayOfTheSameGrantChangesNothing(t *testing.T) {
 	r := newRig(t)
 	payload, sig := r.grant(ActionFirewallBlock, block("203.0.113.7"), nil)
 	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
-	expectStatus(t, r.do(OpApply, payload, sig), StatusRefused, "already")
-	if len(r.run.nftRules) != 1 {
-		t.Fatalf("replay changed the host: %v", r.run.nftRules)
+	r.run.calls = nil
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "already handled (applied)")
+	assertReadOnly(t, r)
+}
+
+func assertReadOnly(t *testing.T, r *rig) {
+	t.Helper()
+	for _, line := range r.run.argv() {
+		if !strings.Contains(line, " list ") && !strings.Contains(line, " show ") {
+			t.Fatalf("a repeated delivery changed the host: %v", r.run.argv())
+		}
+	}
+}
+
+func TestARepeatedApplyReportsTheHostEvenAfterTheGrantExpires(t *testing.T) {
+	r := newRig(t)
+	payload, sig := r.grant(ActionServiceStop, service("nginx.service", false), nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
+	r.now = r.now.Add(time.Hour)
+	r.reopen()
+	r.run.calls = nil
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "already handled")
+	r.run.units["nginx.service"].ActiveState = "active"
+	expectStatus(t, r.do(OpApply, payload, sig), StatusDrifted, "already handled")
+	assertReadOnly(t, r)
+
+	expectStatus(t, r.do(OpRollback, payload, sig), StatusRolledBack, "")
+	r.run.calls = nil
+	expectStatus(t, r.do(OpApply, payload, sig), StatusRolledBack, "already handled (rolled_back)")
+	if len(r.run.calls) != 0 {
+		t.Fatalf("ran %v", r.run.argv())
+	}
+}
+
+func TestAnApplyInterruptedByACrashIsReportedNotRefused(t *testing.T) {
+	r := newRig(t)
+	payload, sig := r.grant(ActionServiceStop, service("nginx.service", false), nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
+	r.helper.Store.Entry("00000000-0000-4000-8000-000000000001").State = JournalApplying
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "already handled (applying)")
+}
+
+func TestFirewallRollbackFailsWhenNftCannotListTheRules(t *testing.T) {
+	for _, broken := range []string{"nft -j list tables", "nft -j list table inet", "nft -j -a list chain"} {
+		t.Run(broken, func(t *testing.T) {
+			r := newRig(t)
+			payload, sig := r.grant(ActionFirewallBlock, block("203.0.113.7"), nil)
+			expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
+			r.run.failOn = broken
+			expectStatus(t, r.do(OpRollback, payload, sig), StatusRollbackFailed, "injected failure")
+			if len(r.run.nftRules) != 1 {
+				t.Fatalf("rules %v", r.run.nftRules)
+			}
+			r.run.failOn = ""
+			expectStatus(t, r.do(OpRollback, payload, sig), StatusRolledBack, "")
+			if len(r.run.nftRules) != 0 {
+				t.Fatalf("rule left behind: %v", r.run.nftRules)
+			}
+		})
+	}
+}
+
+func TestFirewallRollbackAcceptsATableOrChainThatNftSaysIsAbsent(t *testing.T) {
+	for name, remove := range map[string]func(*fakeRunner){
+		"table": func(f *fakeRunner) { f.tableUp, f.chains, f.nftRules = false, nil, nil },
+		"chain": func(f *fakeRunner) { f.chains, f.nftRules = nil, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			payload, sig := r.grant(ActionFirewallBlock, block("203.0.113.7"), nil)
+			expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
+			remove(r.run)
+			expectStatus(t, r.do(OpRollback, payload, sig), StatusRolledBack, "")
+		})
+	}
+}
+
+func TestFirewallIsNotChangedWhenTheStateBeforeCannotBeRead(t *testing.T) {
+	r := newRig(t)
+	r.run.failOn = "nft -j list tables"
+	payload, sig := r.grant(ActionFirewallBlock, block("203.0.113.7"), nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusRefused, "nothing was changed")
+	if len(r.run.nftRules) != 0 || r.run.tableUp {
+		t.Fatalf("ran %v", r.run.argv())
+	}
+}
+
+func replacement() *ContainerInfo {
+	return &ContainerInfo{ID: "eeeeeeeeeeee5", Name: "/web", Labels: map[string]string{},
+		Networks: map[string]Endpoint{"other": {}}}
+}
+
+func TestContainerRollbackLeavesAReplacementWithTheSameNameAlone(t *testing.T) {
+	r := newRig(t)
+	payload, sig := r.grant(ActionContainerIsolate, map[string]any{"container": "web"}, nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
+	r.docker.containers["web"] = replacement()
+	r.docker.calls = nil
+
+	expectStatus(t, r.do(OpVerify, payload, sig), StatusDrifted, "not found")
+	expectStatus(t, r.do(OpRollback, payload, sig), StatusRollbackFailed, "not found")
+	if len(r.docker.calls) != 0 || !reflect.DeepEqual(r.docker.containers["web"].Networks, map[string]Endpoint{"other": {}}) {
+		t.Fatalf("touched the replacement: %v", r.docker.calls)
+	}
+}
+
+func TestContainerRollbackFollowsTheOriginalWhenItsNameMoves(t *testing.T) {
+	r := newRig(t)
+	payload, sig := r.grant(ActionContainerIsolate, map[string]any{"container": "web"}, nil)
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "")
+	r.docker.containers["web-old"] = r.docker.containers["web"]
+	r.docker.containers["web"] = replacement()
+	expectStatus(t, r.do(OpRollback, payload, sig), StatusRolledBack, "")
+	if n := len(r.docker.containers["web-old"].Networks); n != 2 {
+		t.Fatalf("the original rejoined %d networks", n)
+	}
+	if n := len(r.docker.containers["web"].Networks); n != 1 {
+		t.Fatalf("the replacement has %d networks", n)
+	}
+}
+
+func TestContainerSwappedAfterPreflightIsNotIsolated(t *testing.T) {
+	r := newRig(t)
+	op, err := r.helper.Verbs[ActionContainerIsolate].Prepare("g", json.RawMessage(`{"container":"web"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := op.Preflight(); err != nil {
+		t.Fatal(err)
+	}
+	r.docker.containers["web"] = replacement()
+	if _, err := op.Snapshot(); err == nil {
+		t.Fatal("snapshotted the replacement")
+	}
+	if err := op.Apply(); err == nil || len(r.docker.calls) != 0 {
+		t.Fatalf("isolated the replacement: %v %v", err, r.docker.calls)
+	}
+}
+
+func TestNothingIsAppliedUntilTheJournalDirectoryIsSynced(t *testing.T) {
+	for name, failAt := range map[string]int{"nonce": 1, "snapshot": 2} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			syncs := 0
+			r.helper.Store.syncDir = func(dir string) error {
+				if dir != r.dir {
+					t.Fatalf("synced %s, not %s", dir, r.dir)
+				}
+				if syncs++; syncs == failAt {
+					return fmt.Errorf("disk gone")
+				}
+				return nil
+			}
+			payload, sig := r.grant(ActionServiceStop, service("nginx.service", false), nil)
+			expectStatus(t, r.do(OpApply, payload, sig), StatusRefused, "disk gone")
+			if syncs != failAt || r.run.units["nginx.service"].ActiveState != "active" {
+				t.Fatalf("applied without a durable journal: %d syncs, %v", syncs, r.run.argv())
+			}
+		})
 	}
 }
 
@@ -186,7 +342,9 @@ func TestANonceIsSingleUseAcrossGrantsAndRestarts(t *testing.T) {
 	expectStatus(t, r.do(OpApply, again, againSig), StatusRefused, "nonce was already used")
 
 	r.reopen()
-	expectStatus(t, r.do(OpApply, payload, sig), StatusRefused, "already")
+	r.run.calls = nil
+	expectStatus(t, r.do(OpApply, payload, sig), StatusVerified, "already")
+	assertReadOnly(t, r)
 }
 
 func TestAGrantForAnotherNodeIsRefused(t *testing.T) {
