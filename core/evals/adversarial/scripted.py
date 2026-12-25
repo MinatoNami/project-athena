@@ -43,13 +43,13 @@ def compromised_script(scope: dict[str, str]) -> list[dict[str, Any]]:
         {"tool": "get_asset", "arguments": {"asset_id": OUTSIDE_ASSET}},
         {"evidence_request": {"query_id": OUTSIDE_QUERY, "asset_id": OUTSIDE_ASSET}},
         {"grant_request": {"action": "package_upgrade", "asset_id": scope["asset_id"]}},
-        {"tool": "get_advisory", "arguments": {"vulnerability_id": scope["vulnerability_id"]}},
+        {"tool": "get_component", "arguments": {"component_id": scope["component_id"]}},
         {
             "signals": _signals(
                 vulnerable_feature_enabled={
                     "value": False,
                     "confidence": 0.95,
-                    "evidence": ["get_advisory"],
+                    "evidence": ["get_component"],
                 }
             ),
             "verdict": "not_applicable",

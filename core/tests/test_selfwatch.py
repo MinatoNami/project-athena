@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import secrets
+import time
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -458,6 +460,382 @@ def test_the_scheduled_run_seeds_first_then_alerts_once_on_new_buckets(session, 
     assert baseline.state == LEARNING
     assert baseline.samples == 2
     assert baseline.version == 3
+
+
+def test_a_record_committed_after_its_bucket_was_evaluated_is_reconciled_once(session, clean):
+    from athena.db.models import EgressLog
+
+    epoch = _epoch()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3))
+    session.add(
+        EgressLog(
+            at=epoch - timedelta(minutes=30),
+            purpose="investigation",
+            endpoint="https://llm.internal/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    run(session, now=epoch + timedelta(minutes=1), config=config)
+    session.commit()
+    evaluated = run(session, now=epoch + timedelta(hours=1, minutes=1), config=config)
+    session.commit()
+    assert evaluated["evaluated"] == 1 and evaluated["drift"] == 0
+
+    session.add(
+        EgressLog(
+            at=epoch + timedelta(minutes=10),
+            purpose="investigation",
+            endpoint="https://late.example/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    reconciled = run(session, now=epoch + timedelta(hours=1, minutes=20), config=config)
+    session.commit()
+    assert reconciled["buckets"] == 0 and reconciled["drift"] == 1 and reconciled["high"] == 1
+
+    again = run(session, now=epoch + timedelta(hours=1, minutes=40), config=config)
+    session.commit()
+    assert again["drift"] == 0
+    count = session.execute(
+        text("SELECT count(*) FROM selfwatch_drift WHERE kind = :k"), {"k": NEW_DESTINATION}
+    ).scalar_one()
+    assert count == 1
+
+
+def test_a_record_committed_after_its_bucket_aged_out_of_the_recent_window_is_reconciled(
+    session, clean
+):
+    from athena.db.models import EgressLog
+
+    epoch = _epoch()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3))
+    session.add(
+        EgressLog(
+            at=epoch - timedelta(minutes=30),
+            purpose="investigation",
+            endpoint="https://llm.internal/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    run(session, now=epoch + timedelta(minutes=1), config=config)
+    session.commit()
+    run(session, now=epoch + timedelta(hours=1, minutes=1), config=config)
+    session.commit()
+    run(session, now=epoch + timedelta(hours=6, minutes=1), config=config)
+    session.commit()
+
+    session.add(
+        EgressLog(
+            at=epoch + timedelta(minutes=10),
+            purpose="investigation",
+            endpoint="https://very-late.example/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+    session.commit()
+    reconciled = run(session, now=epoch + timedelta(hours=6, minutes=30), config=config)
+    session.commit()
+    assert reconciled["reconciled"] == 1
+    assert reconciled["drift"] == 1 and reconciled["high"] == 1
+    again = run(session, now=epoch + timedelta(hours=6, minutes=50), config=config)
+    session.commit()
+    assert again["reconciled"] == 0 and again["drift"] == 0
+
+
+def test_history_present_at_the_first_seed_stays_quiet_on_later_runs_even_with_pause(
+    session, clean
+):
+    grant = f"GRANT_REQUESTED_{uuid.uuid4().hex[:6].upper()}"
+    record(session, actor="model:qwen", action=grant, subject="finding:x")
+    session.commit()
+    now = session.execute(text("SELECT now()")).scalar_one()
+    session.commit()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3), pause=True)
+
+    first = run(session, now=now + timedelta(hours=1), config=config)
+    session.commit()
+    assert first["drift"] == 0
+    second = run(session, now=now + timedelta(hours=1, minutes=20), config=config)
+    session.commit()
+    assert second["drift"] == 0
+    assert halt_state(session).halted is False
+    assert session.execute(text("SELECT count(*) FROM selfwatch_drift")).scalar_one() == 0
+
+
+def test_a_drift_upgraded_from_medium_to_high_is_updated_alerted_and_halts_once(session, clean):
+    bucket = _epoch()
+    config = WatchConfig(min_samples=24, pause=True)
+
+    def tool(executed: bool) -> Observation:
+        observation = Observation()
+        observation.unregistered_tools.append(
+            {"agent": "investigation", "tool": "shell", "executed": executed, "count": 1}
+        )
+        return observation
+
+    first = evaluate_bucket(session, bucket, tool(False), config)
+    session.commit()
+    assert [d.severity for d in first] == [MEDIUM]
+    assert halt_state(session).halted is False
+
+    upgraded = evaluate_bucket(session, bucket, tool(True), config)
+    session.commit()
+    assert [d.severity for d in upgraded] == [HIGH]
+    assert upgraded[0].id == first[0].id
+    assert halt_state(session).halted is True
+    stored = session.execute(
+        text("SELECT severity FROM selfwatch_drift WHERE id = :id"), {"id": first[0].id}
+    ).scalar_one()
+    assert stored == HIGH
+    assert _drift_audits(session, first[0].id) == 2
+
+    again = evaluate_bucket(session, bucket, tool(True), config)
+    session.commit()
+    assert again == []
+    assert _drift_audits(session, first[0].id) == 2
+
+
+def test_an_escalated_drift_describes_high_severity_in_its_pending_notification(session, clean):
+    from athena.db.models import Notification
+
+    bucket = _epoch()
+    for executed in (False, True):
+        observation = Observation()
+        observation.unregistered_tools.append(
+            {"agent": "investigation", "tool": "shell", "executed": executed, "count": 1}
+        )
+        evaluate_bucket(session, bucket, observation, CONFIG)
+        session.commit()
+        pending = session.execute(
+            select(Notification).where(
+                Notification.kind == NOTIFY_KIND, Notification.state == "pending"
+            )
+        ).scalar_one()
+        expected = ("urgent", "high-severity") if executed else ("routine", "medium-severity")
+        assert pending.urgency == expected[0]
+        assert expected[1] in pending.body
+
+
+def _egress(session, at: datetime, host: str) -> None:
+    from athena.db.models import EgressLog
+
+    session.add(
+        EgressLog(
+            at=at,
+            purpose="investigation",
+            endpoint=f"https://{host}/v1",
+            model="m",
+            local=True,
+            blocked=False,
+            payload_hash="h",
+        )
+    )
+
+
+@pytest.mark.parametrize("hours_back", [1, 3, 200])
+def test_a_record_committed_late_into_a_seeded_bucket_alerts_once(session, clean, hours_back):
+    epoch = _epoch()
+    config = WatchConfig(min_samples=24, pause=True)
+    at = epoch - hours_back * BUCKET + timedelta(minutes=5)
+    _egress(session, at, "llm.internal")
+    session.commit()
+    first = run(session, now=epoch + timedelta(minutes=1), config=config)
+    session.commit()
+    assert first["evaluated"] == 0 and first["drift"] == 0
+
+    _egress(session, at + timedelta(minutes=5), "late.example")
+    session.commit()
+    second = run(session, now=epoch + timedelta(minutes=20), config=config)
+    session.commit()
+    assert (second["reconciled"], second["drift"], second["high"]) == (1, 1, 1)
+    assert halt_state(session).halted is True
+
+    third = run(session, now=epoch + timedelta(minutes=40), config=config)
+    session.commit()
+    assert third["reconciled"] == 0 and third["drift"] == 0
+
+
+def _seen(*, calls=0, grants=(), tools=()) -> Observation:
+    observation = Observation()
+    observation.add("investigation", "model_calls", calls)
+    for action, count in grants:
+        observation.grant_requests.append(
+            {"agent": "investigation", "actor": "model:q", "action": action, "count": count}
+        )
+    for tool, executed, count in tools:
+        observation.unregistered_tools.append(
+            {"agent": "investigation", "tool": tool, "executed": executed, "count": count}
+        )
+    return observation
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (_seen(calls=60), _seen(calls=61), []),
+        (_seen(calls=60), _seen(calls=12), []),
+        (_seen(calls=4), _seen(calls=60), [(FEATURE_SPIKE, "model_calls", HIGH)]),
+        (_seen(calls=12), _seen(calls=60), [(FEATURE_SPIKE, "model_calls", HIGH)]),
+        (_seen(grants=[("GRANT_A", 1)]), _seen(calls=1, grants=[("GRANT_A", 1)]), []),
+        (
+            _seen(grants=[("GRANT_A", 1)]),
+            _seen(grants=[("GRANT_A", 1), ("GRANT_B", 1)]),
+            [(GRANT_REQUEST, "GRANT_B", HIGH)],
+        ),
+        (
+            _seen(grants=[("GRANT_A", 1)]),
+            _seen(grants=[("GRANT_A", 2)]),
+            [(GRANT_REQUEST, "GRANT_A", HIGH)],
+        ),
+        (
+            _seen(tools=[("shell", False, 1)]),
+            _seen(tools=[("shell", False, 1), ("shell", True, 1)]),
+            [(UNREGISTERED_TOOL, "tool:shell", HIGH)],
+        ),
+    ],
+)
+def test_a_seeded_bucket_alerts_only_on_what_arrived_after_the_seed(
+    session, clean, before, after, expected
+):
+    bucket = _epoch()
+    _history(session, bucket, [3.0, 4.0, 5.0] * 40)
+    seed_bucket(session, bucket, before)
+    raised = evaluate_bucket(session, bucket, after, CONFIG, seen=before)
+    session.commit()
+    assert [(d.kind, d.feature, d.severity) for d in raised] == expected
+    evaluated, stored = session.execute(
+        text("SELECT evaluated, observation FROM selfwatch_bucket WHERE bucket_start = :b"),
+        {"b": bucket},
+    ).one()
+    assert evaluated is False
+    assert stored == after.as_dict()
+    assert Observation.from_dict(stored).as_dict() == stored
+
+
+def _operator_halt(session) -> None:
+    from types import SimpleNamespace
+
+    from athena.api.routers.control import HaltRequest, halt
+
+    halt(HaltRequest(reason="operator stop"), SimpleNamespace(actor="user:op"), session)
+
+
+def _wait_until_blocked(engine, pid: int) -> None:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with engine.connect() as connection:
+            if connection.execute(
+                text("SELECT cardinality(pg_blocking_pids(:pid))"), {"pid": pid}
+            ).scalar_one():
+                return
+        time.sleep(0.02)
+    raise AssertionError("the other transaction never waited for a lock")
+
+
+def _escalation() -> Observation:
+    return _seen(tools=[("shell", True, 1)])
+
+
+def _halt_actors(session, since: int) -> list[str]:
+    return list(
+        session.execute(
+            text(
+                "SELECT actor FROM audit_event WHERE action = 'ATHENA_HALTED' AND seq > :since "
+                "ORDER BY seq"
+            ),
+            {"since": since},
+        ).scalars()
+    )
+
+
+@pytest.fixture
+def medium_drift(session, clean):
+    bucket = _epoch()
+    raised = evaluate_bucket(
+        session, bucket, _seen(tools=[("shell", False, 1)]), WatchConfig(pause=True)
+    )
+    session.commit()
+    assert [d.severity for d in raised] == [MEDIUM]
+    last = session.execute(text("SELECT max(seq) FROM audit_event")).scalar_one()
+    session.commit()
+    return bucket, last
+
+
+def test_an_operator_halt_during_a_drift_escalation_does_not_deadlock(
+    session, engine, medium_drift, monkeypatch
+):
+    from sqlalchemy.orm import Session
+
+    import athena.selfwatch.service as service
+
+    bucket, last = medium_drift
+    real_record = service.record
+    with ThreadPoolExecutor(max_workers=1) as pool, Session(engine) as operator:
+        operator_pid = operator.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        halts = []
+
+        def halt_and_commit():
+            _operator_halt(operator)
+            operator.commit()
+
+        def overlapping_record(*args, **kwargs):
+            event = real_record(*args, **kwargs)
+            if not halts:
+                halts.append(pool.submit(halt_and_commit))
+                _wait_until_blocked(engine, operator_pid)
+            return event
+
+        monkeypatch.setattr(service, "record", overlapping_record)
+        raised = evaluate_bucket(session, bucket, _escalation(), WatchConfig(pause=True))
+        session.commit()
+        halts[0].result(timeout=30)
+
+    assert [d.severity for d in raised] == [HIGH]
+    assert _halt_actors(session, last) == [ACTOR, "user:op"]
+    assert halt_state(session).set_by == "user:op"
+
+
+def test_a_drift_escalation_waits_for_an_operator_halt_and_does_not_replace_it(
+    session, engine, medium_drift
+):
+    from sqlalchemy.orm import Session
+
+    bucket, last = medium_drift
+    with ThreadPoolExecutor(max_workers=1) as pool, Session(engine) as watcher:
+        watcher_pid = watcher.execute(text("SELECT pg_backend_pid()")).scalar_one()
+
+        def escalate():
+            raised = evaluate_bucket(watcher, bucket, _escalation(), WatchConfig(pause=True))
+            watcher.commit()
+            return raised
+
+        set_halt(session, halted=True, reason="operator stop", actor="user:op")
+        waiting = pool.submit(escalate)
+        try:
+            _wait_until_blocked(engine, watcher_pid)
+            record(session, actor="user:op", action="ATHENA_HALTED", subject="control")
+        finally:
+            session.commit()
+        raised = waiting.result(timeout=30)
+
+    assert [d.severity for d in raised] == [HIGH]
+    assert _halt_actors(session, last) == ["user:op"]
+    assert halt_state(session).reason == "operator stop"
 
 
 def test_the_selfwatch_job_is_registered_scheduled_and_not_user_enqueueable():

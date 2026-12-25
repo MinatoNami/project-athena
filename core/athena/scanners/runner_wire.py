@@ -88,6 +88,9 @@ def allowed_images(settings: Settings) -> frozenset[str]:
             settings.syft_image,
             settings.git_image,
             settings.osv_scanner_image,
+            settings.node_image,
+            settings.python_image,
+            settings.golang_image,
         }
     )
 

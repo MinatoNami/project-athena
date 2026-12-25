@@ -19,6 +19,7 @@ from athena.remediation import workspace as ws
 from athena.remediation.dedupe import OpenPullRequest
 from athena.remediation.upgrade import ManifestEdit, Upgrade
 from athena.scanners import git as git_scanner
+from athena.scanners.runner_wire import spec_from_wire, spec_to_wire
 from athena.scanners.sandbox import (
     NO_NETWORK,
     Mount,
@@ -103,6 +104,9 @@ class FakeSandbox:
         return str(self.work) + value[len("/work") :] if value.startswith("/work") else value
 
     def __call__(self, spec: SandboxSpec) -> SandboxResult:
+        settings = get_settings()
+        wire = json.loads(json.dumps(spec_to_wire(spec, settings)))
+        assert spec_from_wire(wire, settings) == spec, "the deployed sandbox runner takes it as is"
         self.specs.append(spec)
         command = [self._local(c) for c in spec.command]
         workdir = pathlib.Path(self._local(spec.workdir)) if spec.workdir else None

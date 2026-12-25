@@ -6,7 +6,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import distinct, func, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
 from athena.audit import record
@@ -235,17 +236,22 @@ def record_reachability(
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
         .where(Finding.asset_id == asset.id, Finding.kind == VULNERABILITY)
     ).all()
+    by_finding: dict[Any, tuple[Finding, list[ReachabilityObservation]]] = {}
     for observation in observations:
         targets = [f for f, c, v in rows if _matches(observation, c, v)]
         if not targets:
             counts["unmatched"] += 1
             continue
         for finding in targets:
+            by_finding.setdefault(finding.id, (finding, []))[1].append(observation)
+    for finding, matched in by_finding.values():
+        for source in {o.source for o in matched}:
             session.query(Evidence).filter(
                 Evidence.finding_id == finding.id,
                 Evidence.kind == EVIDENCE_KIND,
-                Evidence.source_ref == observation.source,
+                Evidence.source_ref == source,
             ).delete(synchronize_session=False)
+        for observation in matched:
             session.add(_evidence(finding, observation, tool_version=tool_version))
             counts["matched"] += 1
             counts[observation.status] += 1
@@ -264,6 +270,9 @@ def record_reachability(
     return counts
 
 
+MAX_ANALYSES_RETURNED = 50
+
+
 def reachability_for(
     session: Session, *, asset_id: Any, component_id: Any, vulnerability_id: str
 ) -> dict[str, Any]:
@@ -280,17 +289,27 @@ def reachability_for(
         .all()
     )
     analyses: list[dict[str, Any]] = []
+    statuses: list[str] = []
     if findings:
-        evidence = (
-            session.execute(
-                select(Evidence)
-                .where(Evidence.finding_id.in_(findings), Evidence.kind == EVIDENCE_KIND)
-                .order_by(Evidence.observed_at.desc())
-                .limit(50)
-            )
-            .scalars()
-            .all()
+        matching = (Evidence.finding_id.in_(findings), Evidence.kind == EVIDENCE_KIND)
+        every_status = (
+            select(func.jsonb_agg(distinct(Evidence.value["status"]), type_=JSONB))
+            .where(*matching)
+            .scalar_subquery()
         )
+        evidence = session.execute(
+            select(
+                Evidence.value,
+                Evidence.source_ref,
+                Evidence.observed_at,
+                every_status.label("every_status"),
+            )
+            .where(*matching)
+            .order_by(Evidence.observed_at.desc(), Evidence.id)
+            .limit(MAX_ANALYSES_RETURNED)
+        ).all()
+        if evidence:
+            statuses = [normalise_status(raw) for raw in evidence[0].every_status]
         for item in evidence:
             value = item.value or {}
             analyses.append(
@@ -303,7 +322,7 @@ def reachability_for(
                     "observed_at": item.observed_at.isoformat() if item.observed_at else None,
                 }
             )
-    status = combine(a["status"] for a in analyses)
+    status = combine(statuses)
     return {"status": status, "meaning": MEANING[status], "analyses": analyses}
 
 
