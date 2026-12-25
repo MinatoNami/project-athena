@@ -110,6 +110,23 @@ def renew(session: Session, *, job_id: int, attempt: int) -> bool:
     return row is not None
 
 
+def release(session: Session, *, job_id: int, attempt: int, delay_seconds: int) -> bool:
+    row = session.execute(
+        text(
+            """
+            UPDATE job SET
+                attempts    = GREATEST(0, attempts - 1),
+                lease_until = NULL,
+                run_after   = now() + make_interval(secs => :delay)
+             WHERE id = :id AND attempts = :attempt AND finished_at IS NULL
+            RETURNING id
+            """
+        ),
+        {"id": job_id, "attempt": attempt, "delay": delay_seconds},
+    ).first()
+    return row is not None
+
+
 def finish(
     session: Session,
     job: Job,

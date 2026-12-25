@@ -205,3 +205,90 @@ def test_a_job_that_outlives_its_lease_is_not_claimed_twice(session, monkeypatch
     session.expire_all()
     job = session.get(Job, job_id)
     assert job.succeeded is True and job.attempts == 1
+
+
+def _claimed_with_expired_lease(session, kind):
+    from sqlalchemy import text
+
+    enqueue(session, kind=kind, key=f"release-{uuid.uuid4()}")
+    session.commit()
+    job = claim(session, kinds=[kind])
+    assert job is not None and job.attempts == 1
+    session.execute(
+        text("UPDATE job SET lease_until = now() - interval '1 second' WHERE id = :id"),
+        {"id": job.id},
+    )
+    session.commit()
+    return job.id
+
+
+def test_release_returns_only_the_current_unfinished_attempt(session):
+    from athena.db.models import Job
+    from athena.queue import release
+
+    job_id = _claimed_with_expired_lease(session, "system.release_probe")
+
+    assert release(session, job_id=job_id, attempt=2, delay_seconds=30) is False
+    assert release(session, job_id=job_id, attempt=1, delay_seconds=30) is True
+    session.commit()
+    session.expire_all()
+    job = session.get(Job, job_id)
+    assert job.attempts == 0 and job.lease_until is None
+
+    finish(session, job, succeeded=True)
+    session.commit()
+    assert release(session, job_id=job_id, attempt=0, delay_seconds=30) is False
+
+
+def test_a_halted_attempt_cannot_undo_a_reclaim_that_commits_while_it_releases(
+    session, monkeypatch
+):
+    import threading
+    import time
+
+    from sqlalchemy import text
+
+    from athena.control import Halted
+    from athena.db.base import session_scope
+    from athena.db.models import Job
+    from athena.workers import worker
+
+    kind = "system.halt_race_probe"
+    job_id = _claimed_with_expired_lease(session, kind)
+
+    def halted(_payload):
+        raise Halted("drill")
+
+    monkeypatch.setattr(worker, "claim", lambda other: other.get(Job, job_id))
+    monkeypatch.setattr(worker, "get_handler", lambda _kind: halted)
+    stale = threading.Thread(target=worker._run_one)
+
+    with session_scope() as reclaiming:
+        reclaimed = claim(reclaiming, kinds=[kind])
+        assert reclaimed is not None and reclaimed.id == job_id and reclaimed.attempts == 2
+        lease = reclaimed.lease_until
+        owner = reclaiming.execute(text("SELECT pg_backend_pid()")).scalar()
+        stale.start()
+        deadline = time.monotonic() + 10
+        blocked = 0
+        while not blocked and time.monotonic() < deadline:
+            blocked = session.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE :owner = ANY(pg_blocking_pids(pid))"
+                ),
+                {"owner": owner},
+            ).scalar()
+            session.rollback()
+            time.sleep(0.02)
+        assert blocked, "the stale attempt never reached the reclaimed row"
+    stale.join(timeout=10)
+    assert not stale.is_alive()
+
+    session.expire_all()
+    job = session.get(Job, job_id)
+    assert job.attempts == 2
+    assert job.lease_until == lease
+    assert job.finished_at is None
+    finish(session, job, succeeded=True, attempt=2)
+    session.commit()

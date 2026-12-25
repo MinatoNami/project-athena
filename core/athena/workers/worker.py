@@ -4,7 +4,6 @@ import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
 
 import structlog
 
@@ -18,6 +17,7 @@ from athena.queue import (
     get_handler,
     handlers,  # noqa: F401
     publish,
+    release,
     renew,
 )
 from athena.workers import (
@@ -95,12 +95,13 @@ def _run_one() -> bool:
         result = _execute(kind, payload, job_id, attempt)
     except Halted as exc:
         with session_scope() as session:
-            j = session.get(Job, job_id)
-            if j is not None and j.attempts == attempt and j.finished_at is None:
-                j.attempts = max(0, j.attempts - 1)
-                j.lease_until = None
-                j.run_after = datetime.now(UTC) + timedelta(seconds=HALT_RETRY_SECONDS)
-        log.info("job.held_by_halt", job_id=job_id, kind=kind, reason=str(exc))
+            released = release(
+                session, job_id=job_id, attempt=attempt, delay_seconds=HALT_RETRY_SECONDS
+            )
+        if released:
+            log.info("job.held_by_halt", job_id=job_id, kind=kind, reason=str(exc))
+        else:
+            log.warning("job.lease_lost", job_id=job_id, attempt=attempt)
         return True
     except Exception as exc:  # noqa: BLE001
         with session_scope() as session:
