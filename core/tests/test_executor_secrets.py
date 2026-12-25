@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import secrets
@@ -225,6 +226,42 @@ def test_the_store_opens_the_latest_submission(
     assert store.open("vendor-token") == b"new"
 
 
+def test_a_revocation_is_pinned_to_the_value_sealed_when_it_was_requested(
+    engine, role_engines, executor_key, executor_public, clean_credentials
+):
+    from athena_executor.credentials import CredentialUnavailable
+
+    from athena.executor_credentials import SealingError, pin_revisions
+
+    def submit(value: bytes) -> None:
+        with Session(role_engines[API]) as session:
+            store_sealed(
+                session,
+                name="vendor-token",
+                sealed=seal(executor_public, "vendor-token", value),
+                recipient_public_key=executor_public,
+                submitted_by=uuid.uuid4(),
+            )
+            session.commit()
+
+    submit(b"leaked")
+    with Session(role_engines[API]) as session:
+        pinned = pin_revisions(session, {"credentials": ["vendor-token"]})
+        assert pin_revisions(session, pinned) == pinned
+        with pytest.raises(SealingError, match="no credential named"):
+            pin_revisions(session, {"credentials": ["other"]})
+        with pytest.raises(SealingError, match="no such revision"):
+            pin_revisions(session, {**pinned, "credential_revisions": {"vendor-token": "f" * 64}})
+    revision = pinned["credential_revisions"]["vendor-token"]
+    submit(b"replacement")
+
+    store = SealedCredentialStore(role_engines[EXECUTOR], executor_key)
+    assert store.open("vendor-token") == b"replacement"
+    assert store.open("vendor-token", revision) == b"leaked"
+    with pytest.raises(CredentialUnavailable, match="approved revision"):
+        store.open("vendor-token", "f" * 64)
+
+
 def test_a_credential_tampered_in_the_database_is_refused(
     engine, role_engines, executor_key, executor_public, clean_credentials
 ):
@@ -313,7 +350,11 @@ def test_an_admin_submits_a_sealed_credential_and_it_is_audited(
         json={"name": "vendor-token", "sealed": base64.b64encode(sealed).decode()},
     )
     assert response.status_code == 201, response.text
-    assert response.json() == {"name": "vendor-token", "key_id": key_id(executor_public).hex()}
+    assert response.json() == {
+        "name": "vendor-token",
+        "key_id": key_id(executor_public).hex(),
+        "revision": hashlib.sha256(sealed).hexdigest(),
+    }
 
     with engine.connect() as connection:
         stored = connection.execute(

@@ -56,8 +56,12 @@ AWS_REVOKE = {
     "access_key_id": "AKIAIOSFODNN7EXAMPLE",
     "user_name": "deploy",
     "owner_confirmed_by": "alice",
+    "credential_revisions": {"leaked": "a" * 64, "iam-admin": "b" * 64},
 }
-OWNER = {"owner_confirmed_by": "alice (owner)"}
+OWNER = {
+    "owner_confirmed_by": "alice (owner)",
+    "credential_revisions": {"leaked": "a" * 64},
+}
 ROTATED = {**OWNER, "replacement_confirmed": True}
 PIN = {
     "branch": "athena/pin/pypi/agent-framework-1.26.0",
@@ -91,6 +95,7 @@ INVALID: list[tuple[str, str, dict[str, Any]]] = [
     ("secret.validate", FINDING, {**GITLAB, "host": "127.0.0.1"}),
     ("secret.validate", FINDING, {**SLACK, **OWNER}),
     ("credential.revoke", FINDING, GITHUB),
+    ("credential.revoke", FINDING, {**GITHUB, "owner_confirmed_by": "alice"}),
     ("secret.rotate", FINDING, {**GITHUB, **OWNER}),
     ("credential.revoke", FINDING, {**AWS_REVOKE, "credentials": ["leaked"]}),
     ("indicator.block", NODE, {"indicator": "10.0.0.1", "direction": "inbound"}),
@@ -159,7 +164,11 @@ def test_revocations_are_irreversible_and_carry_the_owner_confirmation():
     assert {"credential.revoke", "secret.rotate"} == IRREVERSIBLE_ACTIONS
     plan, _ = dry_run("secret.rotate", FINDING, {**GITHUB, **ROTATED})
     assert plan["reversible"] is False
-    assert plan["preconditions"] == ROTATED
+    assert plan["preconditions"] == {
+        "owner_confirmed_by": "alice (owner)",
+        "replacement_confirmed": True,
+    }
+    assert plan["credential_revisions"] == {"leaked": "a" * 64}
     assert plan["verify"] == "rejected: GET https://api.github.com/user"
     assert "leaked" == plan["credential"]
 

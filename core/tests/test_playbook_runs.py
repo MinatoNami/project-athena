@@ -43,6 +43,7 @@ def _wipe(engine, finding_id=None):
             )
         )
         connection.execute(text("DELETE FROM change_window"))
+        connection.execute(text("DELETE FROM executor_credential WHERE name = 'slack-bot'"))
         wipe_signer_state(connection)
 
 
@@ -298,6 +299,17 @@ def _parameters(client, run, step_id, parameters):
     )
 
 
+def _seal_slack_bot(engine) -> str:
+    with engine.begin() as connection:
+        return connection.execute(
+            text(
+                "INSERT INTO executor_credential (name, key_id, sealed, submitted_by) VALUES "
+                "('slack-bot', '0000000000000000', decode(repeat('ab', 80), 'hex'), "
+                "gen_random_uuid()) RETURNING revision"
+            )
+        ).scalar_one()
+
+
 def test_rotation_is_proposed_once_the_operator_supplies_its_parameters(engine, operator, finding):
     run = _start(operator, finding, playbook_id=MALICIOUS)
     assess = next(s for s in run["steps"] if s["name"] == "Assess")
@@ -307,6 +319,9 @@ def test_rotation_is_proposed_once_the_operator_supplies_its_parameters(engine, 
     assert "the proposal was refused" in rotate["reason"]
     incomplete = _parameters(operator, run, rotate["step_id"], {"provider": "slack"}).json()
     assert _step(incomplete, rotate["step_id"])["state"] == "blocked"
+    unsealed = _parameters(operator, run, rotate["step_id"], SLACK_ROTATION).json()
+    assert "no credential named slack-bot" in _step(unsealed, rotate["step_id"])["reason"]
+    revision = _seal_slack_bot(engine)
     run = _parameters(operator, run, rotate["step_id"], SLACK_ROTATION).json()
     rotate = _step(run, rotate["step_id"])
     assert rotate["state"] == "proposed"
@@ -315,6 +330,9 @@ def test_rotation_is_proposed_once_the_operator_supplies_its_parameters(engine, 
     assert proposal["change_record"]["target"] == f"finding:{finding}"
     assert proposal["change_record"]["state"] == "proposed"
     assert proposal["change_record"]["dry_run_output"]["reversible"] is False
+    assert proposal["change_record"]["parameters"]["credential_revisions"] == {
+        "slack-bot": revision
+    }
     assert _count(engine, "SELECT count(*) FROM approval_grant") == 0
     again = _parameters(operator, run, rotate["step_id"], SLACK_ROTATION)
     assert again.status_code == 409
