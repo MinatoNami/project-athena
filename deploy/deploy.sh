@@ -241,7 +241,7 @@ do_deploy() {
 
   if [[ -n "$RELEASE_TAG" ]]; then
     step "Pulling release $RELEASE_TAG images on $HOST, by digest"
-    remote "$(release_compose) pull migrate api worker scheduler executor web"
+    remote "$(release_compose) pull migrate api worker scheduler egress-proxy executor web"
     (( DRY_RUN )) || printf '%s\n' "$VERIFICATION_RECORD" \
       | "${SSH[@]}" "$HOST" "cat > ~/$REMOTE_DIR/RELEASE_VERIFICATION"
     ok "Images pulled"

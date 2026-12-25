@@ -45,6 +45,8 @@ jobs:
   self-scan:
     needs: identity
     uses: ./.github/workflows/self-scan.yml
+    with:
+      export-images: true
 
   images:
     needs: [identity, self-scan]
@@ -64,20 +66,31 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: { persist-credentials: false }
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: ${{ matrix.component }}
-          push: true
-          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
-          provenance: false
-          sbom: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: { name: "scanned-image-${{ matrix.component }}", path: scanned }
+      - name: Push the image archive that Trivy scanned, without rebuilding
+        id: build
+        run: |
+          (cd scanned && sha256sum --check --strict "$COMPONENT.sha256")
+          docker load --input "scanned/$COMPONENT.tar"
+          scanned_id="$(cat "scanned/$COMPONENT.id")"
+          loaded_id="$(docker image inspect --format '{{.Id}}' "athena-$COMPONENT:self-scan")"
+          if [[ "$loaded_id" != "$scanned_id" ]]; then
+            echo "::error::$COMPONENT image $loaded_id is not the scanned image $scanned_id"; exit 1
+          fi
+          docker tag "athena-$COMPONENT:self-scan" "$IMAGE:$GITHUB_REF_NAME"
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+          digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$GITHUB_REF_NAME" | grep -F "$IMAGE@" | head -n1)"
+          digest="${digest#"$IMAGE@"}"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no registry digest for $IMAGE:$GITHUB_REF_NAME after push"; exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-name: ${{ env.IMAGE }}
