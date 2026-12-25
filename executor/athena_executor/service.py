@@ -110,6 +110,8 @@ PASS_WATCH = text(
     "UPDATE change_record SET health_state = 'passed' "
     "WHERE id = :id AND state = 'verified' AND health_state = 'watching'"
 )
+CONTROL_LOCK_KEY = 0x41544845_4E410001
+LOCK_CONTROLS_SHARED = text("SELECT pg_advisory_xact_lock_shared(:key)")
 TRY_LOCK = text("SELECT pg_try_advisory_lock(:key)")
 UNLOCK = text("SELECT pg_advisory_unlock(:key)")
 
@@ -198,6 +200,7 @@ class Executor:
         locked: uuid.UUID | None = None
         try:
             with connection.begin():
+                connection.execute(LOCK_CONTROLS_SHARED, {"key": CONTROL_LOCK_KEY})
                 halt = connection.execute(HALTED).one_or_none()
                 halted = halt is None or bool(halt.halted)
                 skipped = set(self._passed_over)

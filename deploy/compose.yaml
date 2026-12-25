@@ -157,6 +157,7 @@ services:
   sandbox-runner:
     <<: *core
     command: ["sandbox-runner"]
+    stop_grace_period: 45s
     environment:
       <<: *core-env
       ATHENA_DB_USER: athena_sandbox_runner
@@ -287,7 +288,7 @@ services:
       ATHENA_DB_PASSWORD_FILE: /run/secrets/executor_egress_db_password
       ATHENA_EXECUTOR_EGRESS_BIND_PORT: 3129
     secrets: [executor_egress_db_password]
-    networks: [executoregress, egress]
+    networks: [executoregress, executoruplink]
     healthcheck:
       test: ["CMD", "python", "-c",
              "import socket; socket.create_connection(('127.0.0.1', 3129), timeout=3).close()"]
@@ -368,6 +369,7 @@ networks:
   executoregress:
     internal: true
   egress: {}
+  executoruplink: {}
   public: {}
 
 secrets:

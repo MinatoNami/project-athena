@@ -24,9 +24,32 @@ class ReleaseOverrideTests(unittest.TestCase):
     def test_every_locally_tagged_service_is_pinned_to_a_verified_digest(self):
         services = re.findall(r"^  ([a-z-]+):\n(?:    .*\n)*?    (?:<<: \*core|image: athena-)", COMPOSE, re.M)
         self.assertIn("egress-proxy", services)
+        self.assertIn("executor-egress", services)
         for service in services:
-            if service in {"migrate", "api", "worker", "scheduler", "egress-proxy"}:
+            if service not in {"executor", "web"}:
                 self.assertEqual(override_image(service), "ATHENA_CORE_IMAGE", service)
+
+    def test_release_pulls_every_digest_pinned_service(self):
+        deploy = (ROOT / "deploy/deploy.sh").read_text(encoding="utf-8")
+        pull = re.search(r"release_compose\) pull ([a-z -]+)\"", deploy)
+        self.assertIsNotNone(pull)
+        pulled = set(pull.group(1).split())
+        for service in re.findall(r"^  ([a-z-]+):\n    image: ", OVERRIDE, re.M):
+            self.assertIn(service, pulled)
+
+
+class ExecutorEgressIsolationTests(unittest.TestCase):
+    @staticmethod
+    def networks(service: str) -> set[str]:
+        block = re.search(rf"^  {service}:\n(?:    .*\n|\n)*?    networks: \[([^\]]*)\]", COMPOSE, re.M)
+        assert block, service
+        return {name.strip() for name in block.group(1).split(",")}
+
+    def test_worker_shares_no_network_with_executor_egress(self):
+        self.assertFalse(self.networks("worker") & self.networks("executor-egress"))
+
+    def test_executor_shares_a_network_with_executor_egress(self):
+        self.assertTrue(self.networks("executor") & self.networks("executor-egress"))
 
     def test_executor_and_web_use_their_own_images(self):
         self.assertEqual(override_image("executor"), "ATHENA_EXECUTOR_IMAGE")
