@@ -404,7 +404,7 @@ class DeployTests(ShellCase):
         self.assertIn(f"ATHENA_CORE_IMAGE=ghcr.io/minatonami/athena-core@{DIGEST}", result.stdout)
         self.assertIn("-f compose.release.yaml pull", result.stdout)
         self.assertIn("up -d --no-build", result.stdout)
-        self.assertIn("scheduler egress-proxy executor web", result.stdout)
+        self.assertIn("scheduler signer egress-proxy executor-egress executor web", result.stdout)
         self.assertNotIn("docker compose build", result.stdout)
         verified = [c for c in self.calls() if c.startswith("cosign verify ")]
         self.assertEqual(len(verified), 3)
