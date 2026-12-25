@@ -23,7 +23,9 @@ from athena.remediation.dedupe import (
     ForgeReader,
     ForgeUnavailable,
     OpenPullRequest,
-    find_equivalent,
+    candidates,
+    missing_from,
+    same_diff,
 )
 from athena.remediation.source import source_for
 from athena.remediation.upgrade import (
@@ -166,7 +168,14 @@ def pull_request_body(upgrade: Upgrade, finding_id: uuid.UUID | str) -> str:
     )
 
 
-def branch_name(upgrade: Upgrade) -> str:
+def branch_name(upgrade: Upgrade, *, base: str | None, manifests: Sequence[str]) -> str:
+    """The branch for one upgrade of one project: two projects in a repository never share it."""
+    scope = hashlib.sha256(canonical_json([base, sorted(manifests)])).hexdigest()[:10]
+    return f"{branch_stem(upgrade)}-{scope}"
+
+
+def branch_stem(upgrade: Upgrade) -> str:
+    """The start of the branch name, known before the project to edit has been found."""
     package = _BRANCH_UNSAFE.sub("-", upgrade.package).strip("-.") or "package"
     version = _BRANCH_UNSAFE.sub("-", upgrade.to_version).strip("-.") or "fixed"
     name = f"athena/{upgrade.ecosystem}/{package}-{version}"
@@ -486,7 +495,7 @@ def prepare_workspace(
 ) -> WorkspaceOutcome:
     settings = settings or get_settings()
     upgrade = target.upgrade
-    outcome = WorkspaceOutcome(status=FAILED, branch=branch_name(upgrade))
+    outcome = WorkspaceOutcome(status=FAILED, branch=branch_stem(upgrade))
     open_prs: list[OpenPullRequest] | None = None
     if forge is not None:
         try:
@@ -500,13 +509,10 @@ def prepare_workspace(
             outcome.evidence.append(
                 {"step": "dedupe", "outcome": "checked", "open_pull_requests": len(open_prs)}
             )
-            match = _equivalent(open_prs, target, outcome.branch, None)
-            if match is not None:
-                return _link(outcome, match)
 
     workspace = _Workspace(target, outcome, settings)
     try:
-        return _prepare(workspace, target, outcome, open_prs, suggestion)
+        return _prepare(workspace, target, outcome, forge, open_prs, suggestion)
     except UpgradeRefused as exc:
         outcome.status, outcome.reason = BLOCKED, str(exc)
     except (CheckoutError, SandboxError) as exc:
@@ -517,16 +523,35 @@ def prepare_workspace(
 
 
 def _equivalent(
-    open_prs: list[OpenPullRequest], target: PatchTarget, branch: str, diff_sha256: str | None
+    forge: ForgeReader,
+    open_prs: list[OpenPullRequest],
+    target: PatchTarget,
+    outcome: WorkspaceOutcome,
+    plan: EditPlan,
+    base: str,
 ) -> EquivalentPullRequest | None:
-    return find_equivalent(
-        open_prs,
-        ecosystem=target.upgrade.ecosystem,
-        package=target.upgrade.package,
-        fixed_version=target.upgrade.to_version,
-        branch=branch,
-        diff_sha256=diff_sha256,
-    )
+    """An open pull request whose own files fix this project, not one that is only named alike."""
+    for candidate in candidates(
+        open_prs, upgrade=target.upgrade, branch=outcome.branch, base=base
+    ):
+        pull = candidate.pull_request
+        problem = missing_from(
+            plan, lambda path, at=pull.head_commit: forge.read_file(target.repository, at, path)
+        )
+        outcome.evidence.append(
+            {
+                "step": "dedupe",
+                "outcome": "different" if problem else "equivalent",
+                "pull_request": pull.number,
+                "commit": pull.head_commit,
+                "matched_by": candidate.matched_by,
+                "files": list(plan.version_files),
+                "reason": problem,
+            }
+        )
+        if problem is None:
+            return candidate
+    return None
 
 
 def _link(outcome: WorkspaceOutcome, match: EquivalentPullRequest) -> WorkspaceOutcome:
@@ -548,6 +573,7 @@ def _prepare(
     workspace: _Workspace,
     target: PatchTarget,
     outcome: WorkspaceOutcome,
+    forge: ForgeReader | None,
     open_prs: list[OpenPullRequest] | None,
     suggestion: Sequence[ManifestEdit] | None,
 ) -> WorkspaceOutcome:
@@ -564,6 +590,22 @@ def _prepare(
     plan = plan_upgrade(root, upgrade, hint=target.manifest_hint)
     outcome.project_dir = plan.project_dir
     outcome.plan = plan.as_dict()
+    outcome.branch = branch_name(
+        upgrade, base=target.base_branch, manifests=[edit.path for edit in plan.edits]
+    )
+    base = target.base_branch
+    if forge is not None and open_prs:
+        try:
+            base = base or forge.default_branch(target.repository)
+            match = _equivalent(forge, open_prs, target, outcome, plan, base)
+        except ForgeUnavailable as exc:
+            outcome.dedupe_checked = False
+            outcome.evidence.append(
+                {"step": "dedupe", "outcome": "unchecked", "reason": str(exc)[:300]}
+            )
+        else:
+            if match is not None:
+                return _link(outcome, match)
     if suggestion is not None:
         outcome.drafted_by = SUGGESTED
         apply_edits(root, suggestion)
@@ -648,8 +690,8 @@ def _prepare(
     outcome.digest = dry_run_digest(
         repository=target.repository, branch=outcome.branch, diff_sha256=outcome.diff_sha256
     )
-    if open_prs is not None:
-        match = _equivalent(open_prs, target, outcome.branch, outcome.diff_sha256)
+    if open_prs and base:
+        match = same_diff(open_prs, diff_sha256=outcome.diff_sha256, base=base)
         if match is not None:
             return _link(outcome, match)
     outcome.status, outcome.reason = PROPOSED, None

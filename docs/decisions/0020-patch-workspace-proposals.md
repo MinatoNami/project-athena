@@ -18,7 +18,8 @@ Item 1.2 turns a dependency finding into a pull request. Opening the pull reques
 - A workspace is `proposed` only when the scope check passes and the project's tests pass. Failing, timed-out or absent tests block it; the database enforces this with a check constraint.
 - A model-drafted change is accepted only as a `suggestion` and must pass the same checks, which means it must match the deterministic edit. No model call is wired.
 - The dry-run digest is `sha256(canonical_json({"action": "forge.open_pull_request", "target": <repository>, "branch": <branch>, "diff_sha256": <sha256 of the diff>}))`, with the executor's canonical JSON (sorted keys, compact separators). The executor's `forge.open_pull_request` action must produce the same plan from its grant.
-- Before cloning, and again once the diff hash is known, open pull requests are compared by head branch, diff hash, and a title naming the package and a version at or above the fix (Renovate's formats). An equivalent pull request is linked instead of proposing a duplicate. Until the forge connector exists, dedupe is recorded as unchecked rather than clean.
+- Once the project to edit is known, and before any repository code runs, open pull requests into the same base branch are compared by head branch and by a title naming the package and a version at or above the fix (Renovate's formats). A name only makes a candidate: the pull request is linked instead of proposing a duplicate when the project's own manifests, and its npm lockfile, read at the pull request's head commit, hold the package to the fix or later. An identical diff hash is compared at the end. A candidate that cannot be read is not linked and dedupe is recorded as unchecked.
+- The branch name ends with a short hash of the base branch and the edited manifests, so two projects in one repository never share a branch. Until the forge connector exists, dedupe is recorded as unchecked rather than clean.
 
 ## Consequences
 

@@ -5,10 +5,11 @@ import os
 
 import pytest
 
-from athena.remediation.dedupe import OpenPullRequest, find_equivalent, title_target
+from athena.remediation.dedupe import OpenPullRequest, candidates, same_diff, title_target
 from athena.remediation.upgrade import (
     Upgrade,
     UpgradeRefused,
+    declared_floors,
     go_mod_edit,
     npm_edit,
     plan_upgrade,
@@ -185,8 +186,17 @@ def test_plan_refuses_unsupported_ecosystems(tmp_path):
         plan_upgrade(tmp_path, Upgrade("cargo", "serde", "1.0.0", "1.0.1"))
 
 
-def _pr(number, title, branch="feature", diff=None):
-    return OpenPullRequest(number=number, title=title, head_branch=branch, diff_sha256=diff)
+def _pr(number, title, branch="feature", *, base="main", diff=None):
+    return OpenPullRequest(
+        number=number, title=title, head_branch=branch, base_branch=base, diff_sha256=diff
+    )
+
+
+def _found(prs, upgrade=LODASH, branch="athena/npm/lodash"):
+    return [
+        (c.pull_request.number, c.matched_by)
+        for c in candidates(prs, upgrade=upgrade, branch=branch, base="main")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -197,17 +207,8 @@ def _pr(number, title, branch="feature", diff=None):
         "chore(deps): update lodash to 4.18.0",
     ],
 )
-def test_a_renovate_pr_that_reaches_the_fix_is_equivalent(title):
-    match = find_equivalent(
-        [_pr(7, title, "renovate/lodash-4.x")],
-        ecosystem="npm",
-        package="lodash",
-        fixed_version="4.17.21",
-        branch="athena/npm/lodash",
-    )
-    assert match is not None
-    assert match.matched_by == "title"
-    assert match.pull_request.number == 7
+def test_a_renovate_pr_that_reaches_the_fix_is_a_candidate(title):
+    assert _found([_pr(7, title, "renovate/lodash-4.x")]) == [(7, "title")]
 
 
 @pytest.mark.parametrize(
@@ -218,55 +219,56 @@ def test_a_renovate_pr_that_reaches_the_fix_is_equivalent(title):
         "Update dependency lodash",
     ],
 )
-def test_a_pr_that_does_not_reach_the_fix_is_not_equivalent(title):
-    assert (
-        find_equivalent(
-            [_pr(7, title)],
-            ecosystem="npm",
-            package="lodash",
-            fixed_version="4.17.21",
-            branch="athena/npm/lodash",
-        )
-        is None
-    )
+def test_a_pr_that_does_not_reach_the_fix_is_not_a_candidate(title):
+    assert _found([_pr(7, title)]) == []
 
 
-def test_dedupe_matches_on_branch_then_diff():
-    prs = [_pr(3, "something else", diff="d" * 64), _pr(9, "ours", "athena/npm/lodash-4.17.21")]
-    by_branch = find_equivalent(
-        prs,
-        ecosystem="npm",
-        package="lodash",
-        fixed_version="4.17.21",
-        branch="athena/npm/lodash-4.17.21",
-    )
-    assert (by_branch.pull_request.number, by_branch.matched_by) == (9, "branch")
-    by_diff = find_equivalent(
-        prs[:1],
-        ecosystem="npm",
-        package="lodash",
-        fixed_version="4.17.21",
-        branch="athena/npm/lodash-4.17.21",
-        diff_sha256="d" * 64,
-    )
-    assert (by_diff.pull_request.number, by_diff.matched_by) == (3, "diff")
+def test_candidates_come_by_branch_then_title_and_only_for_the_same_base():
+    title = "Update lodash to 4.17.21"
+    prs = [
+        _pr(3, title),
+        _pr(9, title, "athena/npm/lodash"),
+        _pr(1, title, "athena/npm/lodash", base="release-1"),
+    ]
+    assert _found(prs) == [(9, "branch"), (3, "title")]
+
+
+def test_the_same_diff_counts_only_for_the_same_base():
+    prs = [_pr(2, "x", base="release-1", diff="d" * 64), _pr(3, "x", diff="d" * 64)]
+    found = same_diff(prs, diff_sha256="d" * 64, base="main")
+    assert (found.pull_request.number, found.matched_by) == (3, "diff")
+    assert same_diff(prs, diff_sha256="e" * 64, base="main") is None
 
 
 def test_dedupe_normalises_python_names_and_go_modules():
-    assert find_equivalent(
-        [_pr(1, "Update dependency Requests to v2.33.0")],
-        ecosystem="pypi",
-        package="requests",
-        fixed_version="2.32.4",
-        branch="b",
-    )
-    assert find_equivalent(
-        [_pr(2, "fix(deps): update module golang.org/x/net to v0.33.0")],
-        ecosystem="golang",
-        package="golang.org/x/net",
-        fixed_version="0.33.0",
-        branch="b",
-    )
+    assert _found([_pr(1, "Update dependency Requests to v2.33.0")], REQUESTS)
+    assert _found([_pr(2, "fix(deps): update module golang.org/x/net to v0.33.0")], XNET)
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "floors"),
+    [
+        ("requirements.txt", "Requests==2.32.4  # pinned\nflask==1\n", ["2.32.4"]),
+        ("requirements.txt", "requests[socks]>=2.33,<3; python_version > '3'\n", ["2.33"]),
+        ("requirements.txt", "requests<3\n", [None]),
+        ("requirements.txt", "requests==2.*\n", [None]),
+        ("requirements.txt", "requests\n", [None]),
+        ("requirements.txt", "flask==1\n", []),
+        ("pyproject.toml", '[project]\ndependencies = ["requests~=2.32.4"]\n', ["2.32.4"]),
+        ("pyproject.toml", "not toml", [None]),
+        ("a/package.json", '{"dependencies": {"requests": "^2.32.4"}}', ["2.32.4"]),
+        ("a/package.json", '{"dependencies": {"requests": "latest"}}', [None]),
+        ("a/package.json", "[]", [None]),
+        ("go.mod", "module x\n\nrequire requests v2.32.4\n", ["2.32.4"]),
+        (
+            "go.mod",
+            "require requests v2.32.4\nreplace requests => ../fork\n",
+            [None],
+        ),
+    ],
+)
+def test_declared_floors_are_read_from_each_manifest_kind(path, text, floors):
+    assert declared_floors(path, text, REQUESTS) == floors
 
 
 def test_title_target_reads_the_version_after_to():

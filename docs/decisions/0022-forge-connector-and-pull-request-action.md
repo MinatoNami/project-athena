@@ -37,6 +37,6 @@ The dry-run digest stays ADR 0020's `{action, target, branch, diff_sha256}`. Bot
 
 ## Consequences
 
-- An operator seals a read-only token for the worker in `deploy/secrets/forge_read_token` and a write token as the executor credential `forge.<host>` (GitHub: contents and pull requests write; GitLab: `api` scope with Developer access).
+- An operator writes a read-only token for the worker to `deploy/secrets/forge_read_token` (GitHub: contents and pull requests read; GitLab: `read_api` scope) and seals a write token as the executor credential `forge.<host>` (GitHub: contents and pull requests write; GitLab: `api` scope with Developer access).
 - Grants for pull requests carry the whole diff (at most 1 MB), so the change record, grant and signature include it.
 - OSV-Scanner fix guidance in the workspace is still open.

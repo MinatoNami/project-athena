@@ -11,7 +11,7 @@ from urllib.parse import quote, urlencode
 import structlog
 
 from athena.config import Settings, _read_secret_file, get_settings
-from athena.notify.transport import DeliveryError, EgressRefused, StdlibTransport, Transport
+from athena.notify.transport import DeliveryError, EgressRefused, Reply, StdlibTransport, Transport
 from athena.remediation.dedupe import ForgeUnavailable, OpenPullRequest
 
 log = structlog.get_logger(__name__)
@@ -133,6 +133,39 @@ class ForgeClient:
             return self._github(location)
         return self._gitlab(location)
 
+    def default_branch(self, repository: str) -> str:
+        location = self._locate(repository)
+        path = (
+            self._github_repo(location)
+            if location.kind == GITHUB
+            else self._gitlab_project(location)
+        )
+        found = self._get(location, path, {})
+        branch = found.get("default_branch") if isinstance(found, dict) else None
+        if not isinstance(branch, str) or not branch:
+            raise ForgeUnavailable("the forge names no default branch")
+        return branch
+
+    def read_file(self, repository: str, commit: str, path: str) -> str | None:
+        """One file as it is at `commit`, or None when that commit does not have it."""
+        if not _COMMIT.match(commit):
+            raise ForgeUnavailable("a file can only be read at a full commit id")
+        location = self._locate(repository)
+        if location.kind == GITHUB:
+            url = f"{self._github_repo(location)}/contents/{quote(path, safe='/')}"
+            accept = "application/vnd.github.raw+json"
+        else:
+            project = self._gitlab_project(location)
+            url = f"{project}/repository/files/{quote(path, safe='')}/raw"
+            accept = "text/plain"
+        reply = self._fetch(location, url, {"ref": commit}, accept=accept)
+        if reply.status == 404:
+            return None
+        try:
+            return self._body(location, reply).decode("utf-8")
+        except UnicodeDecodeError:
+            raise ForgeUnavailable(f"{path} is not UTF-8 text") from None
+
     def pull_request(self, repository: str, number: int) -> PullRequestStatus:
         location = self._locate(repository)
         try:
@@ -243,32 +276,44 @@ class ForgeClient:
         path: str,
         query: Mapping[str, str] | Sequence[tuple[str, str]],
     ) -> Any:
+        body = self._body(location, self._fetch(location, path, query))
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise ForgeUnavailable(f"{location.api_host} sent malformed JSON") from None
+
+    @staticmethod
+    def _body(location: ForgeRepository, reply: Reply) -> bytes:
+        if reply.status != 200:
+            raise ForgeUnavailable(f"{location.api_host} answered {reply.status}")
+        if not reply.data:
+            raise ForgeUnavailable(f"{location.api_host} sent an empty or oversized reply")
+        return reply.data
+
+    def _fetch(
+        self,
+        location: ForgeRepository,
+        path: str,
+        query: Mapping[str, str] | Sequence[tuple[str, str]],
+        *,
+        accept: str | None = None,
+    ) -> Reply:
         url = f"https://{location.api_host}{location.api_prefix}{path}"
         if query:
             url += f"?{urlencode(query)}"
         headers = {
             "Authorization": f"Bearer {self._token}",
-            "Accept": "application/vnd.github+json"
-            if location.kind == GITHUB
-            else "application/json",
+            "Accept": accept or ACCEPT[location.kind],
             "User-Agent": "athena-forge-reader",
         }
         if location.kind == GITHUB:
             headers["X-GitHub-Api-Version"] = "2022-11-28"
         try:
-            reply = self._transport.exchange(
+            return self._transport.exchange(
                 method="GET", host=location.api_host, url=url, body=None, headers=headers
             )
         except (EgressRefused, DeliveryError) as exc:
             raise ForgeUnavailable(f"{location.api_host}: {exc}") from None
-        if reply.status != 200:
-            raise ForgeUnavailable(f"{location.api_host} answered {reply.status}")
-        if not reply.data:
-            raise ForgeUnavailable(f"{location.api_host} sent an empty or oversized reply")
-        try:
-            return json.loads(reply.data)
-        except ValueError:
-            raise ForgeUnavailable(f"{location.api_host} sent malformed JSON") from None
 
     def _pages(self, location: ForgeRepository, path: str, query: dict[str, str]) -> list[Any]:
         items: list[Any] = []
@@ -303,6 +348,8 @@ class ForgeClient:
                         head_branch=branch,
                         url=str(item.get("html_url") or ""),
                         author=str((item.get("user") or {}).get("login") or ""),
+                        base_branch=str(item["base"]["ref"]),
+                        head_commit=str(head["sha"]),
                     )
                 )
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -323,6 +370,9 @@ class ForgeClient:
                         head_branch=f"fork:{ref}" if fork else ref,
                         url=str(item.get("web_url") or ""),
                         author=str((item.get("author") or {}).get("username") or ""),
+                        base_branch=str(item["target_branch"]),
+                        # GitLab leaves this empty while a merge request is being prepared.
+                        head_commit=str(item.get("sha") or ""),
                     )
                 )
             except (KeyError, TypeError, ValueError, AttributeError):
