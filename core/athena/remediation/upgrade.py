@@ -90,6 +90,12 @@ class EditPlan:
     def expected_paths(self) -> frozenset[str]:
         return frozenset([edit.path for edit in self.edits] + list(self.lockfiles))
 
+    @property
+    def version_files(self) -> tuple[str, ...]:
+        """The files that decide which version is installed; go.sum only holds checksums."""
+        locks = [lock for lock in self.lockfiles if not lock.endswith(GO_SUM)]
+        return tuple([edit.path for edit in self.edits] + locks)
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "project_dir": self.project_dir,
@@ -609,6 +615,44 @@ def same_manifest(relative: str, actual: str, planned: str) -> bool:
     except (ValueError, tomllib.TOMLDecodeError):
         return False
     return actual.splitlines() == planned.splitlines()
+
+
+def declared_floors(relative: str, text: str, upgrade: Upgrade) -> list[str | None]:
+    """The lowest version each declaration of the package allows; None where it cannot be told."""
+    name, package = pathlib.PurePosixPath(relative).name, upgrade.package
+    try:
+        if name in NPM_LOCKS:
+            locked = npm_lock_version(text, package)
+            return [locked] if locked else []
+        if name == NPM_MANIFEST:
+            found = [
+                _NPM_SPEC.match(spec.strip()) if isinstance(spec, str) else None
+                for spec in npm_declared_specs(text, package).values()
+            ]
+            return [match["version"] if match else None for match in found]
+        if name == GO_MOD:
+            if any(
+                line.strip().startswith("replace") and f" {package} " in f" {line.strip()} "
+                for line in text.splitlines()
+            ):
+                return [None]
+            return [v.removeprefix("v") for m, v in _go_requirements(text) if m == package]
+        if name == PYPROJECT:
+            requirements = [r for _, r in _pyproject_requirements(tomllib.loads(text), package)]
+        else:
+            requirements = [r for r in text.splitlines() if _requirement_matches(r, package)]
+        return [_requirement_floor(requirement) for requirement in requirements]
+    except (ValueError, TypeError, AttributeError):
+        return [None]
+
+
+def _requirement_floor(requirement: str) -> str | None:
+    match = _REQUIREMENT.match(requirement.rstrip("\\ "))
+    for clause in (match["spec"] if match else "").strip().strip("()").split(","):
+        parsed = _CLAUSE.match(clause.strip())
+        if parsed and parsed["op"] in ("==", "===", "~=", ">=") and "*" not in parsed["version"]:
+            return parsed["version"]
+    return None
 
 
 def _go_semantics(text: str) -> list[str]:

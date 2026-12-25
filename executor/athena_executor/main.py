@@ -57,6 +57,7 @@ def build_registry(settings: ExecutorSettings) -> ActionRegistry:
         host_health_window=settings.host_health_window,
         forge_hosts=settings.forge_hosts,
         forge_timeout=settings.forge_timeout_seconds,
+        forge_rollback_window=settings.forge_rollback_window,
     )
 
 

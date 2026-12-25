@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import pathlib
 import sys
+import time
 import uuid
+from datetime import timedelta
 
 import pytest
 from athena_executor.actions.forge import OpenPullRequest
@@ -21,9 +24,12 @@ from athena.db.models import Asset, Finding, PatchWorkspace
 from athena.db.roles import EXECUTOR, SCHEDULER, WORKER
 from athena.inventory.identity import AssetKind
 from athena.inventory.service import ObservedComponent, register_asset
+from athena.notify.transport import StdlibTransport
 from athena.remediation import workspace as ws
+from athena.remediation.forge import MAX_REPLY_BYTES, ForgeClient
 from athena.remediation.source import link_image_source
 from athena.scanners.sandbox import SandboxResult
+from athena.workers import verify_jobs
 from tests import test_approvals_api as shared
 from tests.signer_support import wipe_signer_state
 from tests.test_inventory import _absence_scan
@@ -195,6 +201,49 @@ def _relock(package: str):
     return handle
 
 
+def _sweep(role_engines) -> dict[str, int]:
+    with Session(role_engines[SCHEDULER], expire_on_commit=False) as session:
+        session.execute(text("UPDATE verification_run SET next_due_at = now()"))
+        out = sweep(session)
+        session.commit()
+    return out
+
+
+def _run_id(engine) -> str:
+    with engine.connect() as connection:
+        return str(connection.execute(text("SELECT id FROM verification_run")).scalar_one())
+
+
+def _observe_merge(engine, role_engines, monkeypatch) -> dict:
+    with _as_role(monkeypatch, role_engines[WORKER]):
+        return verify_jobs.observe_merge({"verification_run_id": _run_id(engine)})
+
+
+def _image_scan(engine, image_id, package: str, *, run_id: str):
+    with Session(engine, expire_on_commit=False) as session:
+        run = _absence_scan(
+            session,
+            session.get(Asset, image_id),
+            [_component(package, "4.17.21")],
+            kind="image",
+            stats={"verification_run_id": run_id},
+        )
+        session.commit()
+        return run
+
+
+def _transport(github) -> StdlibTransport:
+    port = github.server.server_address[1]
+    return StdlibTransport(
+        resolver=lambda _host, _port: ["140.82.112.6"],
+        connector=lambda _address, _host, _port, timeout: http.client.HTTPConnection(
+            "127.0.0.1", port, timeout=timeout
+        ),
+        max_reply_bytes=MAX_REPLY_BYTES,
+        timeout=5,
+    )
+
+
 def _audit(engine, subject: str) -> list[str]:
     with engine.connect() as connection:
         return [
@@ -273,7 +322,13 @@ def test_a_vulnerable_image_is_patched_approved_applied_and_verified_resolved(
         executor = Executor(
             role_engines[EXECUTOR],
             GrantVerifier(grant_key.public_key),
-            ActionRegistry([OpenPullRequest(http_factory=github.http)]),
+            ActionRegistry(
+                [
+                    OpenPullRequest(
+                        http_factory=github.http, rollback_window=timedelta(milliseconds=50)
+                    )
+                ]
+            ),
             contexts=context_factory(vault, PROXY),
         )
         outcome = executor.run_once()
@@ -284,12 +339,23 @@ def test_a_vulnerable_image_is_patched_approved_applied_and_verified_resolved(
         assert pull["head"]["ref"] == workspace.branch
         upgraded = json.loads(github.file_at(workspace.branch, "package.json"))
         assert upgraded["dependencies"][estate["package"]] == "^4.17.21"
+        assert _sweep(role_engines) == {"started": 0, "finished": 0}, "the rollback window is open"
+        time.sleep(0.1)
+        assert [o.result for o in executor.watch()] == ["health_passed"]
+
+        reader = ForgeClient({"github.com": "github"}, TOKEN, transport=_transport(github))
+        monkeypatch.setattr(verify_jobs, "forge_client", lambda: reader)
+        assert _sweep(role_engines) == {"started": 1, "finished": 0}
+        assert _observe_merge(engine, role_engines, monkeypatch)["status"] == "waiting"
+        _image_scan(engine, image.id, estate["package"], run_id=_run_id(engine))
+        assert _sweep(role_engines) == {"started": 0, "finished": 0}, "the pull request is open"
+
+        github.merge(pull["number"], delete_branch=True)
+        assert _observe_merge(engine, role_engines, monkeypatch)["status"] == "merged"
+        assert _sweep(role_engines) == {"started": 0, "finished": 0}
     finally:
         github.close()
 
-    with Session(role_engines[SCHEDULER], expire_on_commit=False) as session:
-        assert sweep(session) == {"started": 1, "finished": 0}
-        session.commit()
     with engine.connect() as connection:
         queued = (
             connection.execute(
@@ -305,15 +371,8 @@ def test_a_vulnerable_image_is_patched_approved_applied_and_verified_resolved(
     with Session(engine) as session:
         assert session.get(Finding, finding.id).state == "verifying"
 
-    with Session(engine, expire_on_commit=False) as session:
-        rebuilt = session.get(Asset, image.id)
-        rescan = _absence_scan(
-            session, rebuilt, [_component(estate["package"], "4.17.21")], tool="trivy"
-        )
-        session.commit()
-    with Session(role_engines[SCHEDULER], expire_on_commit=False) as session:
-        assert sweep(session) == {"started": 0, "finished": 1}
-        session.commit()
+    rescan = _image_scan(engine, image.id, estate["package"], run_id=_run_id(engine))
+    assert _sweep(role_engines) == {"started": 0, "finished": 1}
 
     record_id = change["id"]
     shown = approver.get(f"/api/v1/change-records/{record_id}")
@@ -347,6 +406,8 @@ def test_a_vulnerable_image_is_patched_approved_applied_and_verified_resolved(
         "APPROVAL_SUBMITTED",
         "GRANT_CLAIMED",
         "CHANGE_APPLIED",
+        "CHANGE_HEALTH_PASSED",
+        "CHANGE_MERGE_OBSERVED",
     ]
     assert _audit(engine, f"finding:{finding.id}")[-2:] == ["FINDING_VERIFYING", "FINDING_RESOLVED"]
     with Session(engine) as session:

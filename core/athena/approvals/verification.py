@@ -10,10 +10,12 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from athena.approvals.host_plans import PIN_PACKAGE
 from athena.audit import record
 from athena.config import get_settings
 from athena.db.models import VULNERABILITY, Asset, Evidence, Finding
 from athena.findings.kinds import CLOSED_STATES
+from athena.inventory.service import SCAN_TAG
 from athena.notify.approvals import notify_change
 from athena.notify.message import VERIFY_FAILED_KIND
 from athena.queue import enqueue, publish
@@ -26,11 +28,18 @@ REOPENED = "reopened"
 INCONCLUSIVE = "inconclusive"
 UNTOUCHED_STATES = (*CLOSED_STATES, "unmatched")
 BATCH = 50
-AWAITS_MERGE = frozenset({OPEN_PULL_REQUEST})
+AWAITS_MERGE = frozenset({OPEN_PULL_REQUEST, PIN_PACKAGE})
+OBSERVE_MERGE_JOB = "verify.observe_merge"
+HOST = "host"
+SCAN_RECHECK = timedelta(seconds=30)
+MERGE_RECHECK = timedelta(minutes=10)
+UNMERGED = "the pull request was not seen merged before the deadline"
 
 _RUN_COLUMNS = (
     "id, change_record_id, finding_id, asset_id, scan_kind, prior_state, state, scan_run_id, "
-    "reason, deadline_at, created_at, completed_at"
+    "reason, deadline_at, created_at, completed_at, awaits_merge, scan_requested_at, "
+    "pull_number, pull_url, merge_commit, merged_at, merge_observed_at, merge_note, "
+    "covering_commit, checked_commit"
 )
 
 
@@ -38,6 +47,19 @@ _RUN_COLUMNS = (
 class Rescan:
     kind: str | None
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Expected:
+    kind: str
+    tool: str
+
+
+VULNERABILITY_SCANS = {
+    "scan.repository": Expected("repository", "syft"),
+    "scan.image": Expected("image", "syft"),
+    HOST: Expected("host", "athena-node/list_packages"),
+}
 
 
 def run_dict(row: Any) -> dict[str, Any]:
@@ -54,6 +76,12 @@ def run_dict(row: Any) -> dict[str, Any]:
         "deadline_at": row.deadline_at.isoformat(),
         "created_at": row.created_at.isoformat(),
         "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+        "awaits_merge": row.awaits_merge,
+        "pull_number": row.pull_number,
+        "pull_url": row.pull_url,
+        "merge_commit": row.merge_commit,
+        "merged_at": row.merged_at.isoformat() if row.merged_at else None,
+        "merge_note": row.merge_note,
     }
 
 
@@ -87,8 +115,14 @@ def runs_for_many(
 
 
 def _request_rescan(
-    session: Session, asset: Asset | None, run_id: uuid.UUID, round_key: str = ""
+    session: Session,
+    asset: Asset | None,
+    run_id: uuid.UUID,
+    round_key: str = "",
+    *,
+    send: bool = True,
 ) -> Rescan:
+    """Ask for the scan that can settle this run; with send=False only say which it would be."""
     from athena.api.routers.assets import COLLECT, _scan_offer
     from athena.nodes.dispatch import enqueue_collection
 
@@ -98,22 +132,37 @@ def _request_rescan(
     if offer.action is None:
         return Rescan(None, f"the finding's asset cannot be rescanned: {offer.reason}")
     if offer.action == COLLECT:
-        enqueue_collection(session, offer.node)
-        return Rescan("host")
+        if send:
+            enqueue_collection(session, offer.node)
+        return Rescan(HOST)
+    if not send:
+        return Rescan(offer.action)
     enqueue(
         session,
         kind=offer.action,
         key=f"verify:{run_id}{round_key}",
-        payload={"asset_id": str(asset.id)},
+        payload={"asset_id": str(asset.id), SCAN_TAG: str(run_id)},
         priority=3,
     )
     return Rescan(offer.action)
 
 
+def _request_observation(
+    session: Session, run_id: uuid.UUID, *, commit: str | None = None
+) -> None:
+    enqueue(
+        session,
+        kind=OBSERVE_MERGE_JOB,
+        key=f"verify-merge:{run_id}",
+        payload={SCAN_TAG: str(run_id), "commit": commit},
+        priority=3,
+    )
+
+
 def start_verifications(session: Session) -> list[dict[str, Any]]:
     changes = session.execute(
         text(
-            "SELECT c.id, c.finding_id, c.action FROM change_record c "
+            "SELECT c.id, c.finding_id, c.action, c.applied_reference FROM change_record c "
             "JOIN finding f ON f.id = c.finding_id "
             "WHERE c.state = 'verified' AND c.health_state IN ('none', 'passed') "
             "AND NOT EXISTS (SELECT 1 FROM verification_run v WHERE v.change_record_id = c.id) "
@@ -131,15 +180,20 @@ def start_verifications(session: Session) -> list[dict[str, Any]]:
             continue
         run_id = uuid.uuid4()
         asset = session.get(Asset, finding.asset_id) if finding.asset_id else None
-        rescan = _request_rescan(session, asset, run_id)
+        awaits_merge = change.action in AWAITS_MERGE
+        rescan = _request_rescan(session, asset, run_id, send=not awaits_merge)
+        reference = change.applied_reference or {}
         prior = finding.state
         state = SCANNING if rescan.kind is not None else INCONCLUSIVE
         row = session.execute(
             text(
                 "INSERT INTO verification_run (id, change_record_id, finding_id, asset_id, "  # noqa: S608
-                "scan_kind, prior_state, state, reason, deadline_at, completed_at) VALUES "
+                "scan_kind, prior_state, state, reason, deadline_at, completed_at, "
+                "awaits_merge, scan_requested_at, pull_number, pull_url, next_due_at) VALUES "
                 "(:id, :change, :finding, :asset, :kind, :prior, :state, :reason, "
-                "now() + :deadline, CASE WHEN :open THEN NULL ELSE now() END) "
+                "now() + :deadline, CASE WHEN :open THEN NULL ELSE now() END, :awaits_merge, "
+                "CASE WHEN :awaits_merge THEN NULL ELSE now() END, :pull_number, :pull_url, "
+                "now()) "
                 f"RETURNING {_RUN_COLUMNS}"
             ),
             {
@@ -152,13 +206,18 @@ def start_verifications(session: Session) -> list[dict[str, Any]]:
                 "state": state,
                 "open": state == SCANNING,
                 "reason": rescan.reason,
-                "deadline": merge_deadline if change.action in AWAITS_MERGE else deadline,
+                "deadline": merge_deadline if awaits_merge else deadline,
+                "awaits_merge": awaits_merge,
+                "pull_number": reference.get("number"),
+                "pull_url": reference.get("url"),
             },
         ).one()
         if rescan.kind is None:
             _alert(session, change.id, finding, row, rescan.reason or INCONCLUSIVE)
             started.append(run_dict(row))
             continue
+        if awaits_merge:
+            _request_observation(session, run_id)
         if prior not in UNTOUCHED_STATES:
             finding.state = "verifying"
             finding.state_changed_at = datetime.now(UTC)
@@ -178,23 +237,43 @@ def start_verifications(session: Session) -> list[dict[str, Any]]:
     return started
 
 
-def _latest_complete_scan(session: Session, run: Any, *, inventoried: bool) -> Any | None:
-    clause = "AND (stats ? 'scope_inventoried') " if inventoried else ""
+def _requested_scan(session: Session, run: Any, finding: Finding) -> Any | None:
+    """The newest complete scan that this run asked for, after the change took effect."""
+    vulnerability = finding.kind == VULNERABILITY
+    expected = VULNERABILITY_SCANS.get(run.scan_kind)
+    if expected is None or run.scan_requested_at is None:
+        return None
+    clauses = ["s.asset_id = :asset", "s.status = 'succeeded'", "s.started_at >= :since"]
+    values: dict[str, Any] = {"asset": run.asset_id, "since": run.scan_requested_at}
+    if run.scan_kind == HOST:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM node_task t WHERE t.scan_run_id = s.id "
+            "AND t.issued_at >= :since)"
+        )
+    else:
+        clauses.append(f"s.stats ->> '{SCAN_TAG}' = :tag")
+        values["tag"] = str(run.id)
+    if vulnerability:
+        clauses += ["s.kind = :kind", "s.tool = :tool", "(s.stats ? 'scope_inventoried')"]
+        values |= {"kind": expected.kind, "tool": expected.tool}
+    else:
+        clauses.append("s.kind = ANY(:kinds)")
+        values["kinds"] = [expected.kind if run.scan_kind == HOST else finding.kind]
     return session.execute(
         text(
-            "SELECT id, kind, tool, status, finished_at FROM scan_run "  # noqa: S608
-            "WHERE asset_id = :asset AND started_at >= :since AND status = 'succeeded' "
-            f"{clause}ORDER BY finished_at DESC NULLS LAST, id LIMIT 1"
+            "SELECT s.id, s.kind, s.tool, s.status, s.finished_at, s.stats ->> 'commit' AS commit "  # noqa: S608
+            f"FROM scan_run s WHERE {' AND '.join(clauses)} "
+            "ORDER BY s.finished_at DESC NULLS LAST, s.id LIMIT 1"
         ),
-        {"asset": run.asset_id, "since": run.created_at},
+        values,
     ).first()
 
 
 def _observed(session: Session, run: Any, finding: Finding) -> tuple[bool | None, Any | None]:
+    scan = _requested_scan(session, run, finding)
+    if scan is None:
+        return None, None
     if finding.kind == VULNERABILITY:
-        scan = _latest_complete_scan(session, run, inventoried=True)
-        if scan is None:
-            return None, None
         installed = session.execute(
             text(
                 "SELECT EXISTS (SELECT 1 FROM asset_component "
@@ -203,22 +282,99 @@ def _observed(session: Session, run: Any, finding: Finding) -> tuple[bool | None
             {"asset": finding.asset_id, "component": finding.component_id},
         ).scalar_one()
         return bool(installed), scan
-    scan = _latest_complete_scan(session, run, inventoried=False)
-    if finding.state == "resolved" and finding.state_changed_at >= run.created_at:
+    since = run.scan_requested_at
+    if finding.state == "resolved" and finding.state_changed_at >= since:
         return False, scan
-    if finding.last_evaluated_at >= run.created_at and finding.state not in UNTOUCHED_STATES:
+    if finding.last_evaluated_at >= since and finding.state not in UNTOUCHED_STATES:
         return True, scan
     return None, None
+
+
+def _covers_merge(run: Any, scan: Any) -> bool:
+    """A repository scan counts only if it read the merged commit or one built on it."""
+    return bool(scan.commit) and scan.commit in (run.merge_commit, run.covering_commit)
+
+
+def _judge(session: Session, run: Any, finding: Finding) -> tuple[bool | None, Any | None]:
+    observed, scan = _observed(session, run, finding)
+    if observed is None or not run.awaits_merge:
+        return observed, scan
+    if run.merge_observed_at is None:
+        return None, None
+    if run.scan_kind == "scan.repository" and not _covers_merge(run, scan):
+        if scan.commit and scan.commit != run.checked_commit:
+            _request_observation(session, run.id, commit=scan.commit)
+        return None, None
+    if observed and run.scan_kind != "scan.repository" and not run.overdue:
+        # The fix is merged, but this artifact is only fixed once it is rebuilt and deployed.
+        return None, None
+    return observed, scan
+
+
+def _collection_requested(session: Session, run: Any, *, within_hour: bool) -> bool:
+    since = "greatest(:since, now() - interval '1 hour')" if within_hour else ":since"
+    return session.execute(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM node_task t JOIN node n ON n.id = t.node_id "  # noqa: S608
+            "WHERE n.asset_id = :asset AND t.capability = 'list_packages' "
+            f"AND t.issued_at >= {since})"
+        ),
+        {"asset": run.asset_id, "since": run.scan_requested_at},
+    ).scalar_one()
+
+
+def _rescan_again(session: Session, run: Any) -> None:
+    """Ask once an hour, not once a sweep: a finished job no longer blocks its own key."""
+    asset = session.get(Asset, run.asset_id) if run.asset_id else None
+    if run.scan_kind == HOST:
+        if not _collection_requested(session, run, within_hour=True):
+            _request_rescan(session, asset, run.id)
+        return
+    round_key = f":{int(datetime.now(UTC).timestamp() // 3600)}"
+    asked = session.execute(
+        text("SELECT EXISTS (SELECT 1 FROM job WHERE kind = :kind AND key = :key)"),
+        {"kind": run.scan_kind, "key": f"verify:{run.id}{round_key}"},
+    ).scalar_one()
+    if not asked:
+        _request_rescan(session, asset, run.id, round_key)
+
+
+def _postpone(session: Session, run: Any) -> None:
+    """Move an open run behind the others that are due, and ask for what it still waits on."""
+    waits_for_merge = run.awaits_merge and run.merge_observed_at is None
+    if waits_for_merge:
+        _request_observation(session, run.id)
+    elif run.awaits_merge and run.scan_requested_at is None:
+        session.execute(
+            text(
+                "UPDATE verification_run SET scan_requested_at = now(), "
+                "deadline_at = greatest(deadline_at, now() + :deadline) WHERE id = :id"
+            ),
+            {
+                "id": run.id,
+                "deadline": timedelta(minutes=get_settings().verify_deadline_minutes),
+            },
+        )
+        asset = session.get(Asset, run.asset_id) if run.asset_id else None
+        _request_rescan(session, asset, run.id, ":merged")
+    elif run.awaits_merge:
+        _rescan_again(session, run)
+    elif run.scan_kind == HOST and not _collection_requested(session, run, within_hour=False):
+        # A collection that was already pending when the change landed does not count.
+        _request_rescan(session, session.get(Asset, run.asset_id), run.id)
+    session.execute(
+        text("UPDATE verification_run SET next_due_at = now() + :wait WHERE id = :id"),
+        {"id": run.id, "wait": MERGE_RECHECK if waits_for_merge else SCAN_RECHECK},
+    )
 
 
 def complete_verifications(session: Session) -> list[dict[str, Any]]:
     runs = session.execute(
         text(
-            f"SELECT {_RUN_COLUMNS}, now() > deadline_at AS overdue, "  # noqa: S608
-            "(SELECT c.action FROM change_record c "
-            "WHERE c.id = verification_run.change_record_id) AS action "
-            "FROM verification_run WHERE state = 'scanning' ORDER BY created_at, id "
-            "LIMIT :batch FOR UPDATE SKIP LOCKED"
+            f"SELECT {_RUN_COLUMNS}, now() > deadline_at AS overdue "  # noqa: S608
+            "FROM verification_run WHERE state = 'scanning' "
+            "AND (next_due_at <= now() OR deadline_at < now()) "
+            "ORDER BY next_due_at, id LIMIT :batch FOR UPDATE SKIP LOCKED"
         ),
         {"batch": BATCH},
     ).all()
@@ -227,19 +383,19 @@ def complete_verifications(session: Session) -> list[dict[str, Any]]:
         finding = session.get(Finding, run.finding_id, with_for_update=True)
         if finding is None:
             continue
-        observed, scan = _observed(session, run, finding)
-        if run.action in AWAITS_MERGE and observed is not False and not run.overdue:
-            _rescan_hourly(session, run)
-            continue
-        if observed is None and not run.overdue:
-            continue
-        if observed is False:
+        observed, scan = _judge(session, run, finding)
+        merged_unscanned = run.merge_observed_at is not None and run.scan_requested_at is None
+        if observed is None and (not run.overdue or merged_unscanned):
+            _postpone(session, run)
+        elif observed is False:
             finished.append(_resolve(session, run, finding, scan))
         elif observed is True:
             reason = "the rescan after the change still reports the finding"
             finished.append(_reopen(session, run, finding, scan, REOPENED, reason))
         else:
             reason = "no complete rescan observed the finding before the deadline"
+            if run.awaits_merge and run.merge_observed_at is None:
+                reason = f"{UNMERGED}: {run.merge_note}" if run.merge_note else UNMERGED
             finished.append(_reopen(session, run, finding, None, INCONCLUSIVE, reason))
     return finished
 
@@ -265,7 +421,8 @@ def _close_run(
 def _scan_detail(scan: Any | None) -> dict[str, Any] | None:
     if scan is None:
         return None
-    return {"id": str(scan.id), "kind": scan.kind, "tool": scan.tool, "status": scan.status}
+    detail = {"id": str(scan.id), "kind": scan.kind, "tool": scan.tool, "status": scan.status}
+    return {**detail, "commit": scan.commit} if scan.commit else detail
 
 
 def _resolve(session: Session, run: Any, finding: Finding, scan: Any | None) -> dict[str, Any]:
@@ -276,6 +433,12 @@ def _resolve(session: Session, run: Any, finding: Finding, scan: Any | None) -> 
         "verification_run_id": str(run.id),
         "scan_run": _scan_detail(scan),
     }
+    if run.awaits_merge:
+        detail["merge"] = {
+            "pull_number": run.pull_number,
+            "commit": run.merge_commit,
+            "merged_at": run.merged_at.isoformat() if run.merged_at else None,
+        }
     if finding.state not in CLOSED_STATES:
         finding.state = "resolved"
         finding.state_changed_at = datetime.now(UTC)
@@ -347,9 +510,3 @@ def sweep(session: Session) -> dict[str, int]:
     started = start_verifications(session)
     finished = complete_verifications(session)
     return {"started": len(started), "finished": len(finished)}
-
-
-def _rescan_hourly(session: Session, run: Any) -> None:
-    asset = session.get(Asset, run.asset_id) if run.asset_id else None
-    hour = int(datetime.now(UTC).timestamp() // 3600)
-    _request_rescan(session, asset, run.id, f":{hour}")

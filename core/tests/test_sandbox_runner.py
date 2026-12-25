@@ -37,6 +37,7 @@ from athena.scanners.sandbox import (
     SandboxError,
     SandboxResult,
     SandboxSpec,
+    docker_arguments,
     run_sandboxed,
 )
 from athena.scanners.sandbox_runner import SandboxRunner, build_server
@@ -45,6 +46,7 @@ SECRET = b"s" * 48
 SETTINGS = Settings()
 GIT = SETTINGS.git_image
 SYFT = SETTINGS.syft_image
+JOB = "checkout-0123456789ab"
 
 
 class MemoryLedger:
@@ -178,22 +180,61 @@ def test_the_runner_refuses_fields_that_widen_the_sandbox(field, value):
 @pytest.mark.parametrize(
     "mount",
     [
-        {"volume": "/var/run/docker.sock", "target": "/sock", "read_only": True},
-        {"volume": "/", "target": "/host", "read_only": True},
-        {"volume": "/etc", "target": "/work", "read_only": True},
-        {"volume": "./work", "target": "/work", "read_only": True},
-        {"volume": "athena-db", "target": "/work", "read_only": True},
-        {"volume": "athena-work", "target": "/etc", "read_only": True},
-        {"volume": "athena-work", "target": "/proc", "read_only": True},
-        {"volume": "athena-work", "target": "/work/../etc", "read_only": True},
-        {"volume": "athena-work", "target": "/work", "read_only": "no"},
-        {"volume": "athena-work", "target": "/work", "read_only": True, "propagation": "shared"},
-        {"volume": "athena-work", "target": "/work"},
+        {"volume": "/var/run/docker.sock", "target": "/sock", "read_only": True, "subpath": None},
+        {"volume": "/", "target": "/host", "read_only": True, "subpath": None},
+        {"volume": "/etc", "target": "/work", "read_only": True, "subpath": None},
+        {"volume": "./work", "target": "/work", "read_only": True, "subpath": None},
+        {"volume": "athena-db", "target": "/work", "read_only": True, "subpath": None},
+        {"volume": "athena-work", "target": "/etc", "read_only": True, "subpath": None},
+        {"volume": "athena-work", "target": "/proc", "read_only": True, "subpath": None},
+        {"volume": "athena-work", "target": "/work/../etc", "read_only": True, "subpath": None},
+        {"volume": "athena-work", "target": "/work", "read_only": "no", "subpath": None},
+        {
+            "volume": "athena-work",
+            "target": "/work",
+            "read_only": True,
+            "subpath": None,
+            "propagation": "shared",
+        },
+        {"volume": "athena-work", "target": "/work", "subpath": None},
+        {"volume": "athena-work", "target": "/work", "read_only": True},
+        {"volume": "athena-work", "target": "/work", "read_only": False, "subpath": JOB},
+        {"volume": "athena-work", "target": "/etc", "read_only": False, "subpath": JOB},
+        {"volume": "athena-work", "target": f"/work/{JOB}", "read_only": False, "subpath": None},
+        {"volume": "athena-work", "target": "/work/..", "read_only": False, "subpath": ".."},
+        {"volume": "athena-work", "target": "/work/.", "read_only": False, "subpath": "."},
+        {"volume": "athena-work", "target": "/work/", "read_only": False, "subpath": ""},
+        {
+            "volume": "athena-work",
+            "target": f"/work/{JOB},readonly",
+            "read_only": False,
+            "subpath": f"{JOB},readonly",
+        },
+        {"volume": "athena-db", "target": f"/work/{JOB}", "read_only": True, "subpath": JOB},
     ],
 )
 def test_the_runner_refuses_host_and_foreign_mounts(mount):
     with pytest.raises(SpecRefused):
         spec_from_wire(_wire(mounts=[mount]), SETTINGS)
+
+
+def test_a_job_directory_mount_reaches_docker_as_a_volume_subpath():
+    spec = SandboxSpec(
+        image=GIT,
+        command=["status"],
+        mounts=[
+            Mount("athena-work", f"/work/{JOB}", read_only=True, subpath=JOB),
+            Mount("athena-work", f"/work/{JOB}-deps", read_only=False, subpath=f"{JOB}-deps"),
+        ],
+    )
+    received = spec_from_wire(spec_to_wire(spec, SETTINGS), SETTINGS)
+    assert received == spec
+    args = docker_arguments(received, name="athena-sandbox-x", network="none")
+    assert "-v" not in args
+    assert [args[i + 1] for i, a in enumerate(args) if a == "--mount"] == [
+        f"type=volume,source=athena-work,target=/work/{JOB},volume-subpath={JOB},readonly",
+        f"type=volume,source=athena-work,target=/work/{JOB}-deps,volume-subpath={JOB}-deps",
+    ]
 
 
 @pytest.mark.parametrize(

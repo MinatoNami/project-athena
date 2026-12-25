@@ -5,6 +5,7 @@ from datetime import timedelta
 from typing import Any, ClassVar, Protocol
 
 from athena_executor.actions.base import Action, ActionRequest
+from athena_executor.actions.forge import ROLLBACK_WINDOW
 from athena_executor.actions.host import HOST_HEALTH_INTERVAL, HOST_HEALTH_WINDOW
 from athena_executor.actions.host_plans import (
     BLOCK_INDICATOR,
@@ -31,6 +32,8 @@ class PullRequests(Protocol):
     def is_open(self, request: ActionRequest, opened: Any) -> bool: ...
 
     def close(self, request: ActionRequest, opened: Any) -> None: ...
+
+    def reference(self, request: ActionRequest, opened: Any) -> Mapping[str, Any] | None: ...
 
 
 class IndicatorBlockAction(Action):
@@ -72,8 +75,11 @@ class RefusedRollback(Exception):
 class PackagePinAction(Action):
     name: ClassVar[str] = PIN_PACKAGE
 
-    def __init__(self, pulls: PullRequests) -> None:
+    def __init__(
+        self, pulls: PullRequests, *, rollback_window: timedelta = ROLLBACK_WINDOW
+    ) -> None:
         self._pulls = pulls
+        self.health_window = rollback_window
 
     def plan(self, request: ActionRequest) -> dict[str, Any]:
         plan = pin_plan(request.target, request.parameters)
@@ -97,6 +103,10 @@ class PackagePinAction(Action):
             raise RefusedRollback("a pin never reinstalls the version it replaced")
         self._pulls.close(request, _opened(applied))
 
+    def reference(self, request: ActionRequest, plan: Any, applied: Any) -> Any:
+        return self._pulls.reference(request, _opened(applied))
+
 
 def _opened(applied: Any) -> Any:
-    return applied.get("opened") if isinstance(applied, Mapping) else None
+    """What the forge opened, from `apply` or from the reference a later rollback is given."""
+    return applied.get("opened", applied) if isinstance(applied, Mapping) else None

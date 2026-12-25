@@ -11,7 +11,7 @@ import pytest
 
 from athena.notify.transport import StdlibTransport
 from athena.remediation import forge as forge_module
-from athena.remediation.dedupe import ForgeUnavailable, OpenPullRequest, find_equivalent
+from athena.remediation.dedupe import ForgeUnavailable, OpenPullRequest, candidates
 from athena.remediation.forge import (
     ForgeClient,
     credential_name,
@@ -20,9 +20,11 @@ from athena.remediation.forge import (
     locate,
     parse_forge_hosts,
 )
+from athena.remediation.upgrade import Upgrade
 
 TOKEN = "read-only-token"  # noqa: S105
 PUBLIC = "140.82.112.6"
+HEAD = "c" * 40
 HOSTS = parse_forge_hosts("github.com=github,gitlab.example.com=gitlab")
 
 
@@ -49,8 +51,10 @@ class FakeForge:
                 if fake.status != 200 or items is None:
                     body, status = b'{"message": "no"}', fake.status if fake.status != 200 else 404
                 else:
-                    chunk = items[(page - 1) * 100 : page * 100]
-                    body, status = json.dumps(chunk).encode(), 200
+                    if isinstance(items, list):
+                        items = items[(page - 1) * 100 : page * 100]
+                    raw = isinstance(items, bytes)
+                    body, status = items if raw else json.dumps(items).encode(), 200
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -92,7 +96,13 @@ def github_pull(number: int, title: str, ref: str, repo: str = "acme/app") -> di
         "title": title,
         "html_url": f"https://github.com/acme/app/pull/{number}",
         "user": {"login": "renovate[bot]"},
-        "head": {"ref": ref, "label": f"{repo.split('/')[0]}:{ref}", "repo": {"full_name": repo}},
+        "head": {
+            "ref": ref,
+            "label": f"{repo.split('/')[0]}:{ref}",
+            "sha": HEAD,
+            "repo": {"full_name": repo},
+        },
+        "base": {"ref": "main"},
     }
 
 
@@ -111,10 +121,14 @@ def test_github_open_pull_requests_are_read_across_pages(fake):
     assert {auth for *_, auth in fake.seen} == {f"Bearer {TOKEN}"}
     assert fake.connected[0] == (PUBLIC, "api.github.com")
     assert found[-1].head_branch == "someone:main"
-    match = find_equivalent(
-        found, ecosystem="npm", package="lodash", fixed_version="4.17.21", branch="athena/x"
+    [match] = candidates(
+        found,
+        upgrade=Upgrade("npm", "lodash", "4.17.20", "4.17.21"),
+        branch="athena/x",
+        base="main",
     )
-    assert match is not None and match.pull_request.number == 200
+    assert match.pull_request.number == 200
+    assert (match.pull_request.base_branch, match.pull_request.head_commit) == ("main", HEAD)
 
 
 def test_gitlab_merge_requests_are_read_for_nested_groups(fake):
@@ -123,6 +137,8 @@ def test_gitlab_merge_requests_are_read_for_nested_groups(fake):
             "iid": 7,
             "title": "Update dependency requests to v2.32.4",
             "source_branch": "renovate/requests",
+            "target_branch": "main",
+            "sha": HEAD,
             "web_url": "https://gitlab.example.com/group/sub/app/-/merge_requests/7",
             "author": {"username": "renovate"},
             "source_project_id": 3,
@@ -132,6 +148,8 @@ def test_gitlab_merge_requests_are_read_for_nested_groups(fake):
             "iid": 8,
             "title": "fork",
             "source_branch": "athena/pypi/requests-2.32.4",
+            "target_branch": "dev",
+            "sha": None,
             "source_project_id": 9,
             "target_project_id": 3,
         },
@@ -145,8 +163,10 @@ def test_gitlab_merge_requests_are_read_for_nested_groups(fake):
             "renovate/requests",
             url="https://gitlab.example.com/group/sub/app/-/merge_requests/7",
             author="renovate",
+            base_branch="main",
+            head_commit=HEAD,
         ),
-        OpenPullRequest(8, "fork", "fork:athena/pypi/requests-2.32.4"),
+        OpenPullRequest(8, "fork", "fork:athena/pypi/requests-2.32.4", base_branch="dev"),
     ]
     assert fake.seen[0][2]["state"] == "opened"
 
@@ -236,3 +256,131 @@ def test_the_patch_job_uses_the_configured_reader(monkeypatch, tmp_path):
     assert isinstance(patch_jobs.forge_reader(), ForgeClient)
     monkeypatch.setattr(config, "_settings", config.Settings(forge_read_token_file=None))
     assert patch_jobs.forge_reader() is None
+
+
+MERGE, LATER = "a" * 40, "b" * 40
+
+
+def _reader(fake) -> ForgeClient:
+    return ForgeClient(HOSTS, TOKEN, transport=fake.transport())
+
+
+def _github_pull(**override):
+    return {
+        "number": 7,
+        "state": "open",
+        "merged": False,
+        "merged_at": None,
+        # GitHub fills this with a test merge while the pull request is open.
+        "merge_commit_sha": MERGE,
+        "html_url": "https://github.com/acme/app/pull/7",
+        "head": {"ref": "athena/npm/x"},
+        "base": {"ref": "main"},
+        **override,
+    }
+
+
+def test_a_github_pull_request_is_merged_only_when_the_forge_says_so(fake):
+    path = "/repos/acme/app/pulls/7"
+    client = _reader(fake)
+
+    fake.routes[path] = _github_pull()
+    found = client.pull_request("github.com/acme/app", 7)
+    assert (found.state, found.merge_commit, found.merged) == ("open", None, False)
+
+    fake.routes[path] = _github_pull(state="closed")
+    assert client.pull_request("github.com/acme/app", 7).state == "closed"
+
+    merged = {"state": "closed", "merged": True, "merged_at": "2026-12-21T12:00:00Z"}
+    fake.routes[path] = _github_pull(**merged)
+    found = client.pull_request("github.com/acme/app", 7)
+    assert (found.merged, found.merge_commit, found.base_branch) == (True, MERGE, "main")
+    assert found.merged_at.isoformat() == "2026-12-21T12:00:00+00:00"
+
+    for broken in ({"merge_commit_sha": None}, {"number": 8}, {"merged_at": None}, {"head": None}):
+        fake.routes[path] = _github_pull(**{**merged, **broken})
+        with pytest.raises(ForgeUnavailable):
+            client.pull_request("github.com/acme/app", 7)
+
+
+@pytest.mark.parametrize(
+    ("commits", "expected"),
+    [
+        ({"merge_commit_sha": MERGE, "sha": LATER}, MERGE),
+        ({"merge_commit_sha": None, "squash_commit_sha": MERGE, "sha": LATER}, MERGE),
+        ({"merge_commit_sha": None, "squash_commit_sha": None, "sha": LATER}, LATER),
+    ],
+)
+def test_a_gitlab_merge_request_names_the_commit_that_landed(fake, commits, expected):
+    fake.routes["/api/v4/projects/group%2Fapp/merge_requests/7"] = {
+        "iid": 7,
+        "state": "merged",
+        "merged_at": "2026-12-21T12:00:00.000Z",
+        "source_branch": "athena/npm/x",
+        "target_branch": "main",
+        **commits,
+    }
+    found = _reader(fake).pull_request("gitlab.example.com/group/app", 7)
+    assert (found.merged, found.merge_commit) == (True, expected)
+
+
+@pytest.mark.parametrize(
+    ("status", "contained"),
+    [("ahead", True), ("identical", True), ("behind", False), ("diverged", False)],
+)
+def test_github_ancestry_comes_from_the_comparison(fake, status, contained):
+    fake.routes[f"/repos/acme/app/compare/{MERGE}...{LATER}"] = {"status": status}
+    assert _reader(fake).contains("github.com/acme/app", MERGE, LATER) is contained
+
+
+@pytest.mark.parametrize(("base", "contained"), [(MERGE, True), ("c" * 40, False)])
+def test_gitlab_ancestry_comes_from_the_merge_base(fake, base, contained):
+    fake.routes["/api/v4/projects/group%2Fapp/repository/merge_base"] = {"id": base}
+    client = _reader(fake)
+    assert client.contains("gitlab.example.com/group/app", MERGE, LATER) is contained
+
+
+def test_ancestry_needs_full_commits_and_a_readable_forge(fake):
+    client = _reader(fake)
+    assert client.contains("github.com/acme/app", MERGE, MERGE) is True
+    assert fake.seen == []
+    with pytest.raises(ForgeUnavailable, match="full commit"):
+        client.contains("github.com/acme/app", MERGE, "abc1234")
+    with pytest.raises(ForgeUnavailable, match="answered 404"):
+        client.contains("github.com/acme/app", MERGE, LATER)
+
+
+@pytest.mark.parametrize(
+    ("repository", "route"),
+    [
+        ("github.com/acme/app", "/repos/acme/app/contents/apps/one/package.json"),
+        (
+            "gitlab.example.com/group/app",
+            "/api/v4/projects/group%2Fapp/repository/files/apps%2Fone%2Fpackage.json/raw",
+        ),
+    ],
+)
+def test_a_file_is_read_at_one_commit(fake, repository, route):
+    client = _reader(fake)
+    assert client.read_file(repository, HEAD, "apps/one/package.json") is None
+    fake.routes[route] = b'{"name": "one"}'
+    assert client.read_file(repository, HEAD, "apps/one/package.json") == '{"name": "one"}'
+    assert fake.seen[-1][2] == {"ref": HEAD}
+
+    fake.routes[route] = b"\xff\xfe"
+    with pytest.raises(ForgeUnavailable, match="UTF-8"):
+        client.read_file(repository, HEAD, "apps/one/package.json")
+    fake.status = 403
+    with pytest.raises(ForgeUnavailable, match="403"):
+        client.read_file(repository, HEAD, "apps/one/package.json")
+    with pytest.raises(ForgeUnavailable, match="full commit"):
+        client.read_file(repository, "", "apps/one/package.json")
+
+
+def test_the_default_branch_is_read_from_the_repository(fake):
+    client = _reader(fake)
+    fake.routes["/repos/acme/app"] = {"default_branch": "trunk"}
+    fake.routes["/api/v4/projects/group%2Fapp"] = {"default_branch": None}
+    assert client.default_branch("github.com/acme/app") == "trunk"
+    with pytest.raises(ForgeUnavailable, match="default branch"):
+        client.default_branch("gitlab.example.com/group/app")

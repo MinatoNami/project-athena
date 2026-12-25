@@ -8,7 +8,7 @@ from fake_github import TOKEN, FakeGitHub, make_diff
 
 from athena_executor.actions.base import ActionRequest
 from athena_executor.actions.delegated import PackagePinAction
-from athena_executor.actions.forge import ForgePullRequests, OpenPullRequest
+from athena_executor.actions.forge import ROLLBACK_WINDOW, ForgePullRequests, OpenPullRequest
 from athena_executor.actions.host_plans import (
     PIN_KEYS,
     PIN_PACKAGE,
@@ -122,6 +122,24 @@ def test_a_pin_that_fails_verification_closes_its_pull_request(github):
     assert done.status is RunStatus.ROLLED_BACK
     assert params["branch"] not in github.refs
     assert github.open_pulls() == []
+
+
+def test_a_verified_pin_can_be_rolled_back_by_the_pull_request_it_recorded(github):
+    params = parameters(github)
+    plan = pin_plan(TARGET, params)
+    signed = grant(params, sha256_hex(plan))
+    done = runner(github).run(signed)
+
+    assert done.health_window == ROLLBACK_WINDOW
+    [pull] = github.open_pulls()
+    assert done.reference["number"] == pull["number"]
+    assert (done.reference["branch"], done.reference["base"]) == (params["branch"], "main")
+    assert runner(github).recover(signed, plan).reference == done.reference
+
+    undone = runner(github).roll_back(signed, plan, "operator", applied=done.reference)
+    assert undone.status is RunStatus.ROLLED_BACK, undone.reason
+    assert github.open_pulls() == []
+    assert params["branch"] not in github.refs
 
 
 def test_the_default_registry_dispatches_a_pin_through_the_forge(github):

@@ -20,13 +20,7 @@ from athena.notify.message import (
     render_subject,
     render_text,
 )
-from athena.notify.transport import (
-    MailEnvelope,
-    MailOutcome,
-    Reply,
-    Transport,
-    require_host,
-)
+from athena.notify.transport import MailEnvelope, MailOutcome, Reply, Transport, require_host
 
 NOTIFY_KINDS = ("slack", "telegram", "email", "webhook")
 TICKET_KINDS = ("ticket_webhook", "jira", "servicenow")

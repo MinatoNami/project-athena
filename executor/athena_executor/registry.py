@@ -11,7 +11,7 @@ from athena_executor.actions.delegated import (
     PackagePinAction,
     PullRequests,
 )
-from athena_executor.actions.forge import ForgePullRequests, OpenPullRequest
+from athena_executor.actions.forge import ROLLBACK_WINDOW, ForgePullRequests, OpenPullRequest
 from athena_executor.actions.host import HOST_HEALTH_WINDOW, host_actions
 from athena_executor.actions.noop import NoopAction, fixed_health
 from athena_executor.actions.secrets import CredentialRevokeAction, SecretValidateAction
@@ -56,8 +56,11 @@ def default_registry(
     host_health_window: timedelta = HOST_HEALTH_WINDOW,
     forge_hosts: str = "github.com=github",
     forge_timeout: float = 20.0,
+    forge_rollback_window: timedelta = ROLLBACK_WINDOW,
 ) -> ActionRegistry:
-    forge = OpenPullRequest(forge_hosts=forge_hosts, timeout=forge_timeout)
+    forge = OpenPullRequest(
+        forge_hosts=forge_hosts, timeout=forge_timeout, rollback_window=forge_rollback_window
+    )
     actions: list[Action] = [
         NoopAction(health_window=noop_health_window, health_check=fixed_health(noop_healthy)),
         forge,
@@ -68,5 +71,10 @@ def default_registry(
     ]
     if host is not None:
         actions.append(IndicatorBlockAction(host, health_window=host_health_window))
-    actions.append(PackagePinAction(pulls if pulls is not None else ForgePullRequests(forge)))
+    actions.append(
+        PackagePinAction(
+            pulls if pulls is not None else ForgePullRequests(forge),
+            rollback_window=forge_rollback_window,
+        )
+    )
     return ActionRegistry(actions)

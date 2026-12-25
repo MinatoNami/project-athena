@@ -124,6 +124,9 @@ class Forge:
     def is_open(self, request: ActionRequest, opened: Any) -> bool:
         return self.stays_open and opened == {"number": 17}
 
+    def reference(self, request: ActionRequest, opened: Any) -> Any:
+        return opened
+
     def close(self, request: ActionRequest, opened: Any) -> None:
         self.closed.append((request.target, request.parameters["branch"]))
 

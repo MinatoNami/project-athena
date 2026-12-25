@@ -160,7 +160,9 @@ def _https_connector(address: str, host: str, port: int, timeout: float) -> Any:
     )
 
 
-def _smtp_mailer(mail: MailEnvelope, address: str, timeout: float) -> Any:
+def _smtp_mailer(
+    mail: MailEnvelope, address: str, timeout: float
+) -> dict[str, tuple[int, bytes]]:
     context = ssl.create_default_context()
     message = EmailMessage()
     message["From"] = mail.sender

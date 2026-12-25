@@ -316,7 +316,7 @@ def test_partly_refused_email_retries_only_the_deferred_recipients(engine, clean
 def test_smtp_421_mid_envelope_defers_every_recipient_not_refused_outright(monkeypatch):
     import smtplib
 
-    from athena.notify import transport
+    from athena.notify import transport as transport_module
     from athena.notify.transport import MailEnvelope, StdlibTransport
 
     recipients = ("a@example.com", "b@example.com", "c@example.com")
@@ -337,7 +337,7 @@ def test_smtp_421_mid_envelope_defers_every_recipient_not_refused_outright(monke
         def send_message(self, message):
             raise smtplib.SMTPRecipientsRefused({"b@example.com": (421, b"shutting down")})
 
-    monkeypatch.setattr(transport, "_PinnedSMTP", Server)
+    monkeypatch.setattr(transport_module, "_PinnedSMTP", Server)
     outcome = StdlibTransport(resolver=lambda h, p: ["93.184.216.34"]).send_mail(
         MailEnvelope(
             host="smtp.example.com", port=587, tls_mode="starttls", username=None,

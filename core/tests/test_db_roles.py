@@ -111,7 +111,7 @@ def test_audit_privileges_are_select_and_insert_for_every_role(engine):
         "SELECT gen_random_uuid(), gen_random_uuid(), 'X'",
         "UPDATE finding SET state = state",
         "DELETE FROM finding",
-        "SELECT 1 FROM finding LIMIT 1",
+        "SELECT risk_band FROM finding LIMIT 1",
         "SELECT 1 FROM app_user LIMIT 1",
         "UPDATE job SET priority = priority",
         "INSERT INTO job (kind, key) VALUES ('system.echo', 'smuggled')",

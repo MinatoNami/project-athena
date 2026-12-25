@@ -652,7 +652,7 @@ def _propose_pin(engine, operator, finding):
     repository = "github.com/example/service"
     diff = f"--- a/r.txt\n+++ b/r.txt\n-{found.name}==1.0\n+{found.name}==1.0.1\n"
     upgrade = Upgrade("pypi", found.name, "1.0", "1.0.1", exact=True)
-    branch = ws.branch_name(upgrade)
+    branch = ws.branch_stem(upgrade)
     plan = ws.pin_dry_run_plan(
         repository=repository, branch=branch, diff_sha256=ws.diff_digest(diff), upgrade=upgrade
     )

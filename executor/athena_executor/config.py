@@ -34,6 +34,7 @@ class ExecutorSettings(BaseSettings):
     egress_proxy: str | None = None
 
     forge_hosts: str = "github.com=github,gitlab.com=gitlab"
+    forge_rollback_window_seconds: float = Field(default=3600.0, gt=0, le=604800)
     forge_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     node_result_timeout_seconds: int = Field(default=900, gt=0)
     node_health_timeout_seconds: float = Field(default=60.0, gt=0)
@@ -82,6 +83,10 @@ class ExecutorSettings(BaseSettings):
     @property
     def grant_max_lifetime(self) -> timedelta:
         return timedelta(seconds=self.grant_max_lifetime_seconds)
+
+    @property
+    def forge_rollback_window(self) -> timedelta:
+        return timedelta(seconds=self.forge_rollback_window_seconds)
 
     @property
     def noop_health_window(self) -> timedelta:

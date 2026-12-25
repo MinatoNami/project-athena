@@ -8,7 +8,13 @@ from fake_github import make_diff
 from fake_gitlab import TOKEN, FakeGitLab
 
 from athena_executor.actions.base import ActionRequest
-from athena_executor.actions.forge import ACTION, BranchTaken, OpenPullRequest, locate
+from athena_executor.actions.forge import (
+    ACTION,
+    BranchTaken,
+    OpenPullRequest,
+    RollbackIncomplete,
+    locate,
+)
 from athena_executor.canonical import sha256_hex
 from athena_executor.credentials import ApplyContext, CredentialUnavailable, context_factory
 from athena_executor.grants import VerifiedGrant
@@ -251,3 +257,21 @@ def test_runner_rolls_back_a_half_done_apply_on_recovery(gitlab):
     gitlab.failures.clear()
     assert runner.recover(grant(params, sha256_hex(plan)), plan).status == RunStatus.ROLLED_BACK
     assert params["branch"] not in gitlab.branches
+
+
+def test_rollback_reports_a_branch_that_remains_and_a_merge_that_landed(gitlab):
+    params = parameters(gitlab)
+    request = applying(params)
+    forge = action(gitlab)
+    plan = forge.plan(request)
+    applied = forge.apply(request, plan)
+    assert forge.reference(request, plan, None) == forge.reference(request, plan, applied)
+
+    gitlab.failures[("DELETE", "/repository/branches/")] = 404
+    with pytest.raises(RollbackIncomplete, match="still exists"):
+        forge.rollback(request, plan, applied)
+    gitlab.failures.clear()
+
+    gitlab.merges[0]["state"] = "merged"
+    with pytest.raises(RollbackIncomplete, match="already merged"):
+        forge.rollback(request, plan, applied)

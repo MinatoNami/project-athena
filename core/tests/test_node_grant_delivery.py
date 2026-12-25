@@ -83,6 +83,9 @@ def api(role_engines, monkeypatch, task_key):
     return TestClient(create_app())
 
 
+ENABLED_ACTIONS = ("host.service_stop", "indicator.block")
+
+
 @pytest.fixture
 def people(engine):
     with engine.begin() as connection:
@@ -92,8 +95,20 @@ def people(engine):
             "approver": make_user(connection, "approver"),
             "admin": make_user(connection, "admin"),
         }
+        for action in ENABLED_ACTIONS:
+            connection.execute(
+                text(
+                    "INSERT INTO action_autonomy (action_class, level, updated_by) "
+                    "VALUES (:a, 1, 'test') ON CONFLICT (action_class) DO NOTHING"
+                ),
+                {"a": action},
+            )
     yield made
     with engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM action_autonomy WHERE action_class = ANY(:a)"),
+            {"a": list(ENABLED_ACTIONS)},
+        )
         wipe_signer_state(connection)
         connection.execute(
             text("DELETE FROM app_user WHERE id = ANY(:ids)"), {"ids": list(made.values())}

@@ -39,6 +39,12 @@ class Action(ABC):
     @abstractmethod
     def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None: ...
 
+    def reference(
+        self, request: ActionRequest, plan: Any, applied: Any
+    ) -> Mapping[str, Any] | None:
+        """Identify what a verified apply left behind, so it can be followed up later."""
+        return None
+
     def health(self, request: ActionRequest, plan: Any) -> bool:
         return True
 

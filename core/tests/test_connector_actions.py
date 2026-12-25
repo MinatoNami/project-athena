@@ -198,7 +198,7 @@ def test_an_exact_pin_never_leaves_a_range_open_to_the_bad_version():
     npm = Upgrade("npm", "left-pad", "1.3.1", "1.3.0", exact=True)
     text = '{\n  "dependencies": {\n    "left-pad": "^1.3.1"\n  }\n}\n'
     assert '"left-pad": "1.3.0"' in npm_edit(text, npm)
-    assert ws.branch_name(pin) == "athena/pin/pypi/agent-framework-1.26.0"
+    assert ws.branch_stem(pin) == "athena/pin/pypi/agent-framework-1.26.0"
 
 
 def test_a_pin_workspace_plans_package_pin(monkeypatch, tmp_path):
@@ -489,7 +489,7 @@ def test_a_pin_workspace_becomes_a_package_pin_proposal(session):
     session.add(requester)
     diff = "--- a/r.txt\n+++ b/r.txt\n-agent-framework>=1.26\n+agent-framework==1.26.0\n"
     pin = Upgrade("pypi", "agent-framework", "1.26.1", "1.26.0", exact=True)
-    branch = ws.branch_name(pin)
+    branch = ws.branch_stem(pin)
     plan = ws.pin_dry_run_plan(
         repository=FORGE_REPO, branch=branch, diff_sha256=ws.diff_digest(diff), upgrade=pin
     )
