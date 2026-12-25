@@ -73,15 +73,17 @@ def emit(
         .returning(Notification.id)
     )
     notification_id = session.execute(stmt).scalar_one()
-    notification = session.get(Notification, notification_id)
+    notification = session.get(Notification, notification_id, populate_existing=True)
 
     if subject and subject not in (notification.subjects or []):
         existing = list(notification.subjects or [])
         if len(existing) < MAX_LISTED_SUBJECTS:
             existing.append(subject)
             notification.subjects = existing
-    if urgency == URGENT:
+    if urgency == URGENT and notification.urgency != URGENT:
         notification.urgency = URGENT
+        notification.title = title
+        notification.body = body
     return notification
 
 

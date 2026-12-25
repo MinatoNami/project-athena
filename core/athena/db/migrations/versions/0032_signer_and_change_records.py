@@ -12,8 +12,8 @@ from athena.db.roles import (
     revoke_privileges,
 )
 
-revision = "0030"
-down_revision = "0029"
+revision = "0032"
+down_revision = "0030"
 branch_labels = None
 depends_on = None
 

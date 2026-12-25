@@ -8,7 +8,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import column, exists, func, select, table
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session
 
 from athena.audit import record, record_isolated
@@ -27,11 +28,14 @@ from athena.queue import enqueue
 
 log = structlog.get_logger(__name__)
 
+investigation_hold = table("investigation_hold", column("finding_id", PG_UUID(as_uuid=True)))
+
 EVIDENCE_KIND = "evidence_query_result"
 MAX_EVIDENCE_REQUESTS = 2
 MAX_EVIDENCE_REQUESTS_PER_FINDING = 6
 MAX_STORED_ROWS = 200
 MAX_CELL_CHARS = 500
+MAX_KEY_CHARS = 64
 MAX_COLUMNS = 32
 MAX_RESULTS_FOR_MODEL = 5
 MAX_RECORDED_CHARS = 200
@@ -259,9 +263,12 @@ def dispatch(session: Session, row: EvidenceRequestRecord) -> bool:
     return True
 
 
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, default=str)
+
+
 def _cell(value: Any) -> str:
-    text = value if isinstance(value, str) else json.dumps(value, default=str)
-    return text[:MAX_CELL_CHARS]
+    return _text(value)[:MAX_CELL_CHARS]
 
 
 def _normalise(data: Any) -> dict[str, Any]:
@@ -279,19 +286,32 @@ def _normalise(data: Any) -> dict[str, Any]:
         return {"status": UNAVAILABLE, "reason": "the node returned rows in an unknown shape"}
     kept: list[dict[str, str]] = []
     malformed = 0
+    shortened = False
     for raw in rows[:MAX_STORED_ROWS]:
         if not isinstance(raw, dict):
             malformed += 1
             continue
-        kept.append({_cell(k)[:64]: _cell(v) for k, v in list(raw.items())[:MAX_COLUMNS]})
-    truncated = bool(data.get("truncated")) or len(rows) > MAX_STORED_ROWS or malformed > 0
+        shortened = (
+            shortened
+            or len(raw) > MAX_COLUMNS
+            or any(
+                len(_text(k)) > MAX_KEY_CHARS or len(_text(v)) > MAX_CELL_CHARS
+                for k, v in raw.items()
+            )
+        )
+        kept.append(
+            {_text(k)[:MAX_KEY_CHARS]: _cell(v) for k, v in list(raw.items())[:MAX_COLUMNS]}
+        )
+    truncated = (
+        bool(data.get("truncated")) or len(rows) > MAX_STORED_ROWS or malformed > 0 or shortened
+    )
     return {
         "status": "incomplete" if truncated else "ok",
         "rows": kept,
         "row_count": len(kept),
         "truncated": truncated,
         **(
-            {"reason": "the result was cut short; absent rows are not evidence of absence"}
+            {"reason": "the result was cut short; what is missing is not evidence of absence"}
             if truncated
             else {}
         ),
@@ -446,7 +466,14 @@ def sweep(session: Session, *, limit: int = 50) -> dict[str, int]:
     queued = (
         session.execute(
             select(EvidenceRequestRecord)
-            .where(EvidenceRequestRecord.status == "queued")
+            .where(
+                EvidenceRequestRecord.status == "queued",
+                ~exists(
+                    select(1)
+                    .select_from(investigation_hold)
+                    .where(investigation_hold.c.finding_id == EvidenceRequestRecord.finding_id)
+                ),
+            )
             .order_by(EvidenceRequestRecord.created_at)
             .limit(limit)
             .with_for_update(skip_locked=True)

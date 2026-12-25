@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import event
 
 from athena.codefindings.reachability import (
     NOT_REACHABLE,
@@ -354,9 +355,21 @@ def test_a_reachable_path_beyond_the_detail_limit_still_sets_the_status(session)
             row.observed_at = datetime(2021, 1, 1, tzinfo=UTC) + timedelta(seconds=len(rows))
     session.flush()
 
-    answer = reachability_for(
-        session, asset_id=asset.id, component_id=component.id, vulnerability_id=vulnerability.id
-    )
+    fetched = []
+
+    def count_rows(conn, cursor, statement, parameters, context, executemany):
+        if "FROM evidence" in statement:
+            fetched.append(cursor.rowcount)
+
+    event.listen(session.get_bind(), "after_cursor_execute", count_rows)
+    try:
+        answer = reachability_for(
+            session, asset_id=asset.id, component_id=component.id,
+            vulnerability_id=vulnerability.id,
+        )
+    finally:
+        event.remove(session.get_bind(), "after_cursor_execute", count_rows)
+    assert fetched == [50]
     assert len(answer["analyses"]) == 50
     assert REACHABLE not in [a["status"] for a in answer["analyses"]]
     assert answer["status"] == REACHABLE

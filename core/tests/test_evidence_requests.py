@@ -525,6 +525,139 @@ def test_a_truncated_result_is_incomplete(ingest_session):
     assert row.outcome == "incomplete"
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"path": "x" * (evidence_service.MAX_CELL_CHARS + 1)},
+        {"k" * (evidence_service.MAX_KEY_CHARS + 1): "x"},
+        {f"c{i}": "x" for i in range(evidence_service.MAX_COLUMNS + 1)},
+    ],
+)
+def test_a_row_core_has_to_shorten_makes_the_result_incomplete(row):
+    stored = evidence_service._normalise({"status": "ok", "rows": [row]})
+    assert stored["status"] == "incomplete" and stored["truncated"] is True
+
+
+def test_a_row_at_every_limit_is_still_complete():
+    row = {
+        f"{i:0{evidence_service.MAX_KEY_CHARS}d}": "x" * evidence_service.MAX_CELL_CHARS
+        for i in range(evidence_service.MAX_COLUMNS)
+    }
+    stored = evidence_service._normalise({"status": "ok", "rows": [row]})
+    assert stored["status"] == "ok" and stored["rows"] == [row]
+
+
+def _library_result(status="ok", rows=()):
+    return {"query_id": "process_loaded_libraries", "status": status, "rows": list(rows)}
+
+
+@pytest.mark.parametrize(
+    ("results", "expected"),
+    [
+        ([_library_result()], "not_applicable"),
+        ([_library_result(status="incomplete")], "uncertain"),
+        ([_library_result(rows=[{"path": f"/usr/lib/{i:0100d}.so"} for i in range(200)])],
+         "uncertain"),
+        ([_library_result(),
+          {"query_id": "cron_entries", "status": "ok", "rows": [{"command": "x" * 9000}]}],
+         "not_applicable"),
+    ],
+    ids=["complete", "truncated_by_the_node", "cut_short_in_the_prompt", "another_result_cut"],
+)
+def test_the_loop_dismisses_on_absence_only_when_the_model_saw_the_whole_result(
+    monkeypatch, results, expected
+):
+    monkeypatch.setattr(loop, "record_isolated", lambda **kw: None)
+    absent = {
+        "value": False, "confidence": 0.9, "evidence": ["evidence:process_loaded_libraries"]
+    }
+    reply = {
+        **_verdict(vulnerable_feature_enabled=absent),
+        "verdict": "not_applicable",
+        "verdict_confidence": 0.9,
+    }
+    prompts = _script(monkeypatch, [reply])
+    result = loop.investigate(
+        None,
+        asset_id="a-1",
+        component_id="c-1",
+        vulnerability_id="CVE-2099-1",
+        seed_facts={},
+        evidence_results=results,
+    )
+    assert result.verdict.verdict == expected
+    cut = len(json.dumps({"evidence_results": results}, indent=2)) > loop.MAX_QUOTED_CHARS
+    assert ("was cut short here" in prompts[0]) is cut
+
+
+def test_the_loop_treats_a_truncated_tool_answer_as_incomplete(monkeypatch):
+    monkeypatch.setattr(loop, "record_isolated", lambda **kw: None)
+    monkeypatch.setattr(loop, "call_tool", lambda *a: {"installations": [], "truncated": True})
+    absent = {"value": False, "confidence": 0.9, "evidence": ["get_component"]}
+    reply = {
+        **_verdict(vulnerable_feature_enabled=absent),
+        "verdict": "not_applicable",
+        "verdict_confidence": 0.9,
+    }
+    _script(
+        monkeypatch, [{"tool": "get_component", "arguments": {"component_id": "c-1"}}, reply]
+    )
+    result = loop.investigate(
+        None,
+        asset_id="a-1",
+        component_id="c-1",
+        vulnerability_id="CVE-2099-1",
+        seed_facts={},
+    )
+    assert result.tool_calls[0]["ok"] is True
+    assert result.verdict.verdict == "uncertain"
+
+
+@pytestmark_db
+def test_a_full_page_of_held_requests_does_not_starve_a_later_eligible_one(estate):
+    from athena.control import pause_investigation
+
+    limit = 5
+    held = Finding(
+        **{
+            column: getattr(estate.finding, column)
+            for column in (
+                "group_key", "vulnerability_id", "asset_id", "state", "match_method",
+                "match_confidence", "advisory_revision", "first_seen", "state_changed_at",
+            )
+        },
+    )
+    other = Component(ecosystem="deb", name=f"h-{uuid.uuid4().hex[:6]}", version="1.0")
+    estate.session.add(other)
+    estate.session.flush()
+    held.component_id = other.id
+    estate.session.add(held)
+    estate.session.flush()
+    pause_investigation(estate.session, held.id, actor="test")
+
+    old = datetime(2000, 1, 1, tzinfo=UTC)
+
+    def queued(finding, minutes):
+        row = EvidenceRequestRecord(
+            finding_id=finding.id,
+            asset_id=str(estate.asset.id),
+            query_id=QUERY,
+            requested_by="system:investigation",
+            status="queued",
+            created_at=old + timedelta(minutes=minutes),
+        )
+        estate.session.add(row)
+        return row
+
+    blocked = [queued(held, i) for i in range(limit)]
+    eligible = queued(estate.finding, limit)
+    estate.session.flush()
+
+    assert evidence_service.sweep(estate.session, limit=limit)["dispatched"] >= 1
+    assert eligible.status == "dispatched"
+    assert {row.status for row in blocked} == {"queued"}
+
+
 @pytestmark_db
 def test_no_node_for_the_asset_completes_as_unavailable(estate):
     estate.node.revoked_at = datetime.now(UTC)

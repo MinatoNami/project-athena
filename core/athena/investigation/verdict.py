@@ -65,6 +65,22 @@ MECHANISM_SIGNALS = frozenset({
     "authentication_required",
 })
 
+ABSENCE_SOURCES: dict[str, frozenset[str]] = {
+    "component_present": frozenset({"get_component"}),
+    "version_in_range": frozenset({"get_component", "get_advisory"}),
+    "vulnerable_feature_enabled": frozenset(
+        {
+            "get_component",
+            "evidence:process_loaded_libraries",
+            "evidence:listening_sockets_by_process",
+            "evidence:running_process_binaries",
+            "evidence:non_vendor_systemd_units",
+            "evidence:loaded_kernel_modules",
+            "evidence:setuid_binaries",
+        }
+    ),
+}
+
 DISMISSING: dict[str, Any] = {
     "component_present": (False,),
     "version_in_range": (False,),
@@ -216,17 +232,16 @@ def _system_signal(established: dict[str, Any], name: str) -> Signal:
 def _supports_dismissal(
     signals: dict[str, Signal], incomplete_evidence: frozenset[str] = frozenset()
 ) -> bool:
-    def complete_support(signal: Signal) -> bool:
-        if signal.value is not False:
-            return True
-        if any(cite in incomplete_evidence for cite in signal.evidence):
-            return False
-        return bool(signal.evidence)
+    def supported(name: str, signal: Signal) -> bool:
+        if name not in ABSENCE_SOURCES:
+            return bool(signal.evidence)
+        cited = set(signal.evidence)
+        return not cited & incomplete_evidence and bool(cited & ABSENCE_SOURCES[name])
 
     return any(
         (signal := signals.get(name)) is not None
         and signal.confidence > 0.0
         and signal.value in accepted
-        and complete_support(signal)
+        and supported(name, signal)
         for name, accepted in DISMISSING.items()
     )

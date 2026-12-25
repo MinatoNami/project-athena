@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -133,6 +134,33 @@ func TestEvidenceQueryCapsRowsAndMarksTheResultTruncated(t *testing.T) {
 	}
 	if len(result.Rows) != MaxEvidenceRows || !result.Truncated {
 		t.Fatalf("rows must be capped and flagged: %d rows, truncated=%v", len(result.Rows), result.Truncated)
+	}
+}
+
+func TestEvidenceQueryMarksAShortenedCellOrKeyAsTruncatedBelowTheRowCap(t *testing.T) {
+	cases := map[string]struct {
+		row       map[string]any
+		truncated bool
+	}{
+		"cell over the cap":     {map[string]any{"path": strings.Repeat("x", maxEvidenceCellBytes+1)}, true},
+		"cell at the cap":       {map[string]any{"path": strings.Repeat("x", maxEvidenceCellBytes)}, false},
+		"non-string over cap":   {map[string]any{"path": []string{strings.Repeat("x", maxEvidenceCellBytes)}}, true},
+		"key over the cap":      {map[string]any{strings.Repeat("k", maxEvidenceKeyBytes+1): "x"}, true},
+		"multi-byte at the cut": {map[string]any{"path": strings.Repeat("x", maxEvidenceCellBytes-1) + "é"}, true},
+	}
+	for name, tc := range cases {
+		out, err := json.Marshal([]map[string]any{{"path": "/bin/true"}, tc.row, {"path": "/bin/false"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		withFakeOsquery(t, true, &fakeOsquery{out: string(out)})
+		result, err := EvidenceQuery(map[string]any{"query_id": "running_process_binaries"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Status != "ok" || len(result.Rows) != 3 || result.Truncated != tc.truncated {
+			t.Fatalf("%s: status=%s rows=%d truncated=%v", name, result.Status, len(result.Rows), result.Truncated)
+		}
 	}
 }
 

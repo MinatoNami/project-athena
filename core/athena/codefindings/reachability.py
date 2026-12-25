@@ -6,7 +6,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import distinct, func, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
 from athena.audit import record
@@ -290,20 +291,27 @@ def reachability_for(
     analyses: list[dict[str, Any]] = []
     statuses: list[str] = []
     if findings:
-        evidence = (
-            session.execute(
-                select(Evidence)
-                .where(Evidence.finding_id.in_(findings), Evidence.kind == EVIDENCE_KIND)
-                .order_by(Evidence.observed_at.desc())
-            )
-            .scalars()
-            .all()
+        matching = (Evidence.finding_id.in_(findings), Evidence.kind == EVIDENCE_KIND)
+        every_status = (
+            select(func.jsonb_agg(distinct(Evidence.value["status"]), type_=JSONB))
+            .where(*matching)
+            .scalar_subquery()
         )
+        evidence = session.execute(
+            select(
+                Evidence.value,
+                Evidence.source_ref,
+                Evidence.observed_at,
+                every_status.label("every_status"),
+            )
+            .where(*matching)
+            .order_by(Evidence.observed_at.desc(), Evidence.id)
+            .limit(MAX_ANALYSES_RETURNED)
+        ).all()
+        if evidence:
+            statuses = [normalise_status(raw) for raw in evidence[0].every_status]
         for item in evidence:
             value = item.value or {}
-            statuses.append(normalise_status(value.get("status")))
-            if len(analyses) >= MAX_ANALYSES_RETURNED:
-                continue
             analyses.append(
                 {
                     "source": value.get("source") or item.source_ref,

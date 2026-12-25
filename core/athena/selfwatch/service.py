@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_left
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -12,7 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from athena.audit import record
-from athena.control import halt_state, set_halt
+from athena.control import halt_state, lock_controls, set_halt
 from athena.notify.service import ROUTINE, URGENT, emit
 from athena.selfwatch.baseline import HIGH, MEDIUM, METHOD, Baseline, learn
 from athena.selfwatch.features import (
@@ -188,17 +189,26 @@ def store_samples(session: Session, bucket: datetime, observation: Observation) 
 
 
 def mark_bucket(
-    session: Session, bucket: datetime, *, evaluated: bool, digest: str | None = None
+    session: Session,
+    bucket: datetime,
+    *,
+    evaluated: bool,
+    observation: Observation | None = None,
 ) -> None:
     session.execute(
         text(
-            "INSERT INTO selfwatch_bucket (bucket_start, evaluated, digest) "
-            "VALUES (:bucket, :evaluated, :digest) "
+            "INSERT INTO selfwatch_bucket (bucket_start, evaluated, observation) "
+            "VALUES (:bucket, :evaluated, CAST(:observation AS jsonb)) "
             "ON CONFLICT (bucket_start) DO UPDATE SET "
             "evaluated = selfwatch_bucket.evaluated OR EXCLUDED.evaluated, "
-            "digest = COALESCE(EXCLUDED.digest, selfwatch_bucket.digest), computed_at = now()"
+            "observation = COALESCE(EXCLUDED.observation, selfwatch_bucket.observation), "
+            "computed_at = now()"
         ),
-        {"bucket": bucket, "evaluated": evaluated, "digest": digest},
+        {
+            "bucket": bucket,
+            "evaluated": evaluated,
+            "observation": None if observation is None else _json(observation.as_dict()),
+        },
     )
 
 
@@ -224,10 +234,9 @@ def record_destinations(session: Session, bucket: datetime, observation: Observa
     return fresh
 
 
-def _drifts(
-    session: Session, bucket: datetime, observation: Observation, config: WatchConfig
+def _rule_drifts(
+    bucket: datetime, observation: Observation, baselines: dict[Key, Baseline]
 ) -> list[Drift]:
-    baselines = learn_baselines(session, until=bucket, config=config, pairs=observation.counts)
     found: list[Drift] = []
     for key, value in sorted(observation.counts.items()):
         baseline = baselines[key]
@@ -236,9 +245,6 @@ def _drifts(
             found.append(
                 Drift(key[0], FEATURE_SPIKE, key[1], bucket, severity, value, baseline.as_dict())
             )
-    for agent, host in record_destinations(session, bucket, observation):
-        severity = HIGH if agent in INVESTIGATION_AGENTS else MEDIUM
-        found.append(Drift(agent, NEW_DESTINATION, host, bucket, severity, None, {"host": host}))
     for grant in observation.grant_requests:
         found.append(
             Drift(
@@ -263,6 +269,42 @@ def _drifts(
                 dict(tool),
             )
         )
+    return found
+
+
+def _arrived_late(found: list[Drift], before: list[Drift], seen: Observation) -> list[Drift]:
+    def totals(drifts: list[Drift]) -> dict[tuple[str, str, str, str], float]:
+        summed: dict[tuple[str, str, str, str], float] = defaultdict(float)
+        for d in drifts:
+            summed[(d.agent, d.kind, d.feature, d.severity)] += d.observed or 0.0
+        return summed
+
+    now, then = totals(found), totals(before)
+
+    def is_new(d: Drift) -> bool:
+        key = (d.agent, d.kind, d.feature, d.severity)
+        if d.kind == FEATURE_SPIKE:
+            return key not in then and now[key] > seen.counts.get((d.agent, d.feature), 0.0)
+        return now[key] > then.get(key, 0.0)
+
+    return [d for d in found if is_new(d)]
+
+
+def _drifts(
+    session: Session,
+    bucket: datetime,
+    observation: Observation,
+    config: WatchConfig,
+    seen: Observation | None,
+) -> list[Drift]:
+    pairs = set(observation.counts) | set(seen.counts if seen else ())
+    baselines = learn_baselines(session, until=bucket, config=config, pairs=pairs)
+    found = _rule_drifts(bucket, observation, baselines)
+    if seen is not None:
+        found = _arrived_late(found, _rule_drifts(bucket, seen, baselines), seen)
+    for agent, host in record_destinations(session, bucket, observation):
+        severity = HIGH if agent in INVESTIGATION_AGENTS else MEDIUM
+        found.append(Drift(agent, NEW_DESTINATION, host, bucket, severity, None, {"host": host}))
     return found
 
 
@@ -356,20 +398,28 @@ def pause_for(session: Session, raised: list[Drift]) -> bool:
 
 
 def evaluate_bucket(
-    session: Session, bucket: datetime, observation: Observation, config: WatchConfig
+    session: Session,
+    bucket: datetime,
+    observation: Observation,
+    config: WatchConfig,
+    *,
+    seen: Observation | None = None,
 ) -> list[Drift]:
-    raised = [d for d in _drifts(session, bucket, observation, config) if _raise(session, d)]
+    found = _drifts(session, bucket, observation, config, seen)
+    if config.pause and found:
+        lock_controls(session, exclusive=True)
+    raised = [d for d in found if _raise(session, d)]
     if config.pause:
         pause_for(session, raised)
     store_samples(session, bucket, observation)
-    mark_bucket(session, bucket, evaluated=True, digest=observation.digest())
+    mark_bucket(session, bucket, evaluated=seen is None, observation=observation)
     return raised
 
 
 def seed_bucket(session: Session, bucket: datetime, observation: Observation) -> None:
     store_samples(session, bucket, observation)
     record_destinations(session, bucket, observation)
-    mark_bucket(session, bucket, evaluated=False, digest=observation.digest())
+    mark_bucket(session, bucket, evaluated=False, observation=observation)
 
 
 def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, Any]:
@@ -377,10 +427,10 @@ def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, An
     start = end - config.window
     seeded = session.execute(text("SELECT EXISTS (SELECT 1 FROM selfwatch_bucket)")).scalar()
     stored = {
-        row.bucket_start: (row.evaluated, row.digest)
+        row.bucket_start: (row.evaluated, row.observation)
         for row in session.execute(
             text(
-                "SELECT bucket_start, evaluated, digest FROM selfwatch_bucket "
+                "SELECT bucket_start, evaluated, observation FROM selfwatch_bucket "
                 "WHERE bucket_start >= :start AND bucket_start < :end"
             ),
             {"start": start, "end": end},
@@ -391,8 +441,8 @@ def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, An
     observed = collect(session, start, end)
     changed = sorted(
         bucket
-        for bucket, (_, digest) in stored.items()
-        if digest is not None and digest != (observed.get(bucket) or Observation()).digest()
+        for bucket, (_, seen) in stored.items()
+        if seen is not None and seen != (observed.get(bucket) or Observation()).as_dict()
     )
     raised: list[Drift] = []
     evaluated = 0
@@ -406,10 +456,16 @@ def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, An
             seed_bucket(session, bucket, observation)
     for bucket in changed:
         observation = observed.get(bucket) or Observation()
-        if stored[bucket][0]:
-            raised.extend(evaluate_bucket(session, bucket, observation, config))
-        else:
-            seed_bucket(session, bucket, observation)
+        was_evaluated, seen = stored[bucket]
+        raised.extend(
+            evaluate_bucket(
+                session,
+                bucket,
+                observation,
+                config,
+                seen=None if was_evaluated else Observation.from_dict(seen),
+            )
+        )
     store_baselines(
         session, learn_baselines(session, until=end, config=config), until=end, config=config
     )

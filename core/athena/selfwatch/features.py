@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import urlsplit
 
 from sqlalchemy import text
@@ -77,17 +77,27 @@ class Observation:
         if value:
             self.counts[(agent, feature)] += float(value)
 
-    def digest(self) -> str:
+    def as_dict(self) -> dict[str, Any]:
         def dump(item: object) -> str:
-            return json.dumps(item, default=str, sort_keys=True)
+            return json.dumps(item, sort_keys=True)
 
-        body = {
+        return {
             "counts": sorted([a, f, v] for (a, f), v in self.counts.items()),
-            "destinations": {a: sorted(h) for a, h in sorted(self.destinations.items())},
-            "grants": sorted(dump(g) for g in self.grant_requests),
-            "tools": sorted(dump(t) for t in self.unregistered_tools),
+            "destinations": {a: sorted(h) for a, h in self.destinations.items() if h},
+            "grants": sorted(self.grant_requests, key=dump),
+            "tools": sorted(self.unregistered_tools, key=dump),
         }
-        return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+    @classmethod
+    def from_dict(cls, stored: dict[str, Any]) -> Observation:
+        observation = cls()
+        for agent, feature, value in stored["counts"]:
+            observation.add(agent, feature, value)
+        for agent, hosts in stored["destinations"].items():
+            observation.destinations[agent].update(hosts)
+        observation.grant_requests.extend(stored["grants"])
+        observation.unregistered_tools.extend(stored["tools"])
+        return observation
 
     def finish(self) -> Observation:
         for agent, hosts in self.destinations.items():
