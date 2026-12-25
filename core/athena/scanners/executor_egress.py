@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -54,7 +55,13 @@ class GrantEgressLedger:
             found = parameters is not None
         if not found:
             return None
-        return RunGrant(run_id=run_id, destinations=grant_destinations(parameters))
+        # Expiry limits claiming a grant, not applying it: the grant ends when it leaves `applying`,
+        # which the proxy notices by asking again.
+        return RunGrant(
+            run_id=run_id,
+            destinations=grant_destinations(parameters),
+            seconds_left=math.inf,
+        )
 
     def connection_opened(
         self,

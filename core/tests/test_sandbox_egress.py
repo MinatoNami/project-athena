@@ -9,6 +9,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+import structlog
 
 from athena.config import Settings, get_settings
 from athena.scanners import git, sandbox, syft
@@ -65,7 +66,11 @@ class MemoryLedger:
         run = self.runs.get(run_id)
         if run is None or run["outcome"] is not None:
             return None
-        return RunGrant(run_id=run_id, destinations=run["allowlist"].destinations)
+        return RunGrant(
+            run_id=run_id,
+            destinations=run["allowlist"].destinations,
+            seconds_left=run["timeout"],
+        )
 
     def connection_opened(self, **fields):
         self.connections.append({**fields, "bytes_up": 0, "bytes_down": 0, "closed": False})
@@ -252,6 +257,103 @@ def test_a_timed_out_run_is_closed_as_timeout(monkeypatch):
     assert ledger.runs[result.egress_run]["outcome"] == "timeout"
 
 
+def _interrupted_docker(monkeypatch, interruption, removal=None):
+    """Docker whose `run` raises or returns `interruption`, and whose `rm` does `removal`."""
+    calls: list[list[str]] = []
+
+    def act(outcome):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def fake_run(args, **_kwargs):
+        calls.append(list(args))
+        if args[:2] == ["docker", "run"]:
+            return act(interruption)
+        if args[:2] == ["docker", "rm"] and removal is not None:
+            return act(removal)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    return calls
+
+
+def _assert_removed_exactly_what_was_started(calls):
+    (started,) = _sandbox_runs(calls)
+    name = started[started.index("--name") + 1]
+    assert [call for call in calls if call[:2] == ["docker", "rm"]] == [
+        ["docker", "rm", "--force", "--volumes", name]
+    ]
+
+
+@pytest.mark.parametrize("egress", [None, _github()], ids=["offline", "networked"])
+def test_a_timed_out_container_is_removed(egress, monkeypatch):
+    calls = _interrupted_docker(monkeypatch, subprocess.TimeoutExpired("docker", 1))
+    spec = SandboxSpec(image="img", command=["x"], egress=egress)
+    assert run_sandboxed(spec, ledger=MemoryLedger()).timed_out
+    _assert_removed_exactly_what_was_started(calls)
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt(), SystemExit(1)])
+def test_a_cancelled_container_is_removed_and_the_cancellation_propagates(
+    interruption, monkeypatch
+):
+    calls = _interrupted_docker(monkeypatch, interruption)
+    ledger = MemoryLedger()
+    with pytest.raises(type(interruption)):
+        run_sandboxed(SandboxSpec(image="img", command=["x"], egress=_github()), ledger=ledger)
+    _assert_removed_exactly_what_was_started(calls)
+    (run,) = ledger.runs.values()
+    assert run["outcome"] == "error"
+
+
+def test_a_container_is_removed_when_its_docker_client_is_killed(monkeypatch):
+    calls = _interrupted_docker(
+        monkeypatch, SimpleNamespace(returncode=-9, stdout=b"", stderr=b"")
+    )
+    assert run_sandboxed(SandboxSpec(image="img", command=["x"])).exit_code == -9
+    _assert_removed_exactly_what_was_started(calls)
+
+
+@pytest.mark.parametrize(
+    "removal",
+    [
+        SimpleNamespace(returncode=1, stdout=b"", stderr=b"permission denied"),
+        subprocess.TimeoutExpired("docker", 30),
+        OSError("docker went away"),
+    ],
+    ids=["refused", "timeout", "oserror"],
+)
+def test_a_failed_cleanup_is_logged_and_does_not_hide_the_timeout(removal, monkeypatch):
+    _interrupted_docker(monkeypatch, subprocess.TimeoutExpired("docker", 1), removal)
+    ledger = MemoryLedger()
+    with structlog.testing.capture_logs() as logs:
+        result = run_sandboxed(
+            SandboxSpec(image="img", command=["x"], egress=_github()), ledger=ledger
+        )
+    assert result.timed_out
+    assert ledger.runs[result.egress_run]["outcome"] == "timeout"
+    assert [e["log_level"] for e in logs if e["event"] == "sandbox.cleanup_failed"] == ["error"]
+
+
+def test_a_container_that_already_went_away_is_not_a_cleanup_failure(monkeypatch):
+    gone = SimpleNamespace(
+        returncode=1, stdout=b"", stderr=b"Error response from daemon: No such container: x"
+    )
+    _interrupted_docker(monkeypatch, subprocess.TimeoutExpired("docker", 1), gone)
+    with structlog.testing.capture_logs() as logs:
+        assert run_sandboxed(SandboxSpec(image="img", command=["x"])).timed_out
+    assert not [e for e in logs if e["event"] == "sandbox.cleanup_failed"]
+
+
+def test_containers_are_uniquely_named(docker):
+    for _ in range(2):
+        run_sandboxed(SandboxSpec(image="img", command=["x"]))
+    names = {args[args.index("--name") + 1] for args in _sandbox_runs(docker)}
+    assert len(names) == 2
+    assert not [call for call in docker if call[:2] == ["docker", "rm"]]
+
+
 def test_operator_settings_shape_the_policy():
     settings = Settings(
         sandbox_egress_allow="git.internal.example:8443",
@@ -412,7 +514,9 @@ def test_a_bad_token_is_treated_as_no_token():
 
 def test_decide_allows_only_the_runs_own_destinations():
     run_id = uuid.uuid4()
-    grant = RunGrant(run_id=run_id, destinations=(Destination("github.com", 443),))
+    grant = RunGrant(
+        run_id=run_id, destinations=(Destination("github.com", 443),), seconds_left=60
+    )
     allowed = parse_request(f"CONNECT github.com:443 HTTP/1.1\r\n{_auth(run_id)}".encode())
     other_port = parse_request(f"CONNECT github.com:22 HTTP/1.1\r\n{_auth(run_id)}".encode())
     assert decide(allowed, grant).allowed
@@ -617,6 +721,157 @@ def test_proxy_rejects_garbage_without_connecting():
     assert ledger.connections == []
 
 
+async def _open_tunnel(ledger, upstream_handler, client, *, timeout=60, **proxy_options):
+    """Run `client(reader, writer, run_id)` over an established tunnel to `upstream_handler`."""
+
+    async def resolver(_host, _port):
+        return ["127.0.0.1"]
+
+    upstream_server = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
+    port = upstream_server.sockets[0].getsockname()[1]
+    run_id = ledger.open_run(
+        EgressAllowlist(purpose="t", destinations=(Destination("upstream.test", port),)),
+        image="img",
+        timeout=timeout,
+    )
+    proxy = EgressProxy(
+        ledger, resolver=resolver, address_check=lambda address, internal: True, **proxy_options
+    )
+    proxy_server = await proxy.start("127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection(
+        "127.0.0.1", proxy_server.sockets[0].getsockname()[1]
+    )
+    try:
+        writer.write(f"CONNECT upstream.test:{port} HTTP/1.1\r\n{_auth(run_id)}\r\n\r\n".encode())
+        assert b" 200 " in await reader.readuntil(b"\r\n\r\n")
+        await client(reader, writer, run_id)
+        async with asyncio.timeout(5):
+            while not ledger.connections[0]["closed"]:
+                await asyncio.sleep(0.01)
+        assert proxy._watches == {}
+    finally:
+        writer.transport.abort()
+        proxy_server.close()
+        upstream_server.close()
+
+
+async def _chatter(reader, writer):
+    """An upstream that never goes idle."""
+    try:
+        while True:
+            writer.write(b"tick")
+            await writer.drain()
+            await asyncio.sleep(0.01)
+    except OSError:
+        pass
+    finally:
+        writer.close()
+
+
+async def _read_until_cut(reader) -> int:
+    received = 0
+    try:
+        async with asyncio.timeout(5):
+            while chunk := await reader.read(4096):
+                received += len(chunk)
+    except ConnectionError:
+        pass
+    return received
+
+
+def test_proxy_cuts_an_active_tunnel_when_its_run_is_closed():
+    ledger = MemoryLedger()
+
+    async def client(reader, writer, run_id):
+        for _ in range(10):
+            assert await reader.readexactly(4) == b"tick"
+        assert ledger.connections[0]["closed"] is False
+        ledger.close_run(run_id, exit_code=-1, outcome="timeout")
+        await _read_until_cut(reader)
+
+    asyncio.run(_open_tunnel(ledger, _chatter, client, grant_poll_interval=0.02))
+    assert ledger.connections[0]["bytes_down"] >= 40
+
+
+def test_proxy_cuts_an_active_tunnel_at_expiry_even_if_the_ledger_is_down():
+    class FailingLedger(MemoryLedger):
+        checks = 0
+
+        def active_grant(self, run_id):
+            self.checks += 1
+            if self.checks > 1:
+                raise RuntimeError("database down")
+            return super().active_grant(run_id)
+
+    ledger = FailingLedger()
+
+    async def client(reader, writer, run_id):
+        assert await _read_until_cut(reader) > 0
+
+    asyncio.run(_open_tunnel(ledger, _chatter, client, timeout=0.3, grant_poll_interval=0.02))
+    assert ledger.checks > 2
+
+
+def test_proxy_drops_a_peer_that_stops_reading():
+    ledger = MemoryLedger()
+    release = asyncio.Event()
+
+    async def never_reads(reader, writer):
+        reader._transport.pause_reading()
+        await release.wait()
+        writer.transport.abort()
+
+    async def client(reader, writer, run_id):
+        async def flood():
+            while True:
+                writer.write(b"x" * 65536)
+                await writer.drain()
+
+        with pytest.raises(ConnectionError):
+            async with asyncio.timeout(10):
+                await flood()
+        release.set()
+
+    asyncio.run(_open_tunnel(ledger, never_reads, client, idle_timeout=0.3))
+    assert ledger.connections[0]["bytes_up"] > 0
+
+
+def test_pipe_aborts_a_writer_that_never_drains():
+    class Transport:
+        aborted = False
+
+        def abort(self):
+            self.aborted = True
+
+    class StalledWriter:
+        transport = Transport()
+
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            if self.transport.aborted:
+                raise ConnectionResetError
+            await asyncio.Event().wait()
+
+        def can_write_eof(self):
+            return True
+
+        def is_closing(self):
+            return self.transport.aborted
+
+    async def scenario():
+        source = asyncio.StreamReader()
+        source.feed_data(b"payload")
+        sink = StalledWriter()
+        proxy = EgressProxy(MemoryLedger(), idle_timeout=0.05)
+        async with asyncio.timeout(2):
+            await proxy._pipe(source, sink, SimpleNamespace(count=0))
+        assert sink.transport.aborted
+
+    asyncio.run(scenario())
+
+
 def test_database_ledger_records_runs_grants_and_connections(engine):
     from sqlalchemy import delete, select
     from sqlalchemy.orm import Session
@@ -635,6 +890,7 @@ def test_database_ledger_records_runs_grants_and_connections(engine):
         grant = ledger.active_grant(run_id)
         assert grant is not None
         assert grant.permits("github.com", 443) == Destination("github.com", 443)
+        assert 60 < grant.seconds_left <= 120
         assert ledger.active_grant(uuid.uuid4()) is None
 
         allowed = ledger.connection_opened(
