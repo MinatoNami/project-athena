@@ -32,6 +32,7 @@ class Extraction:
     symlinks: int = 0
     special: int = 0
     whiteouts: int = 0
+    replaced: int = 0
     refused: list[str] = field(default_factory=list)
 
     def refuse(self, name: str, why: str) -> None:
@@ -50,6 +51,7 @@ class Extraction:
             "symlinks": self.symlinks,
             "special": self.special,
             "whiteouts": self.whiteouts,
+            "replaced": self.replaced,
             "refused": self.refused,
         }
 
@@ -96,6 +98,18 @@ def _make_parents(root: str, relative: str) -> None:
         if not stat.S_ISDIR(info.st_mode):
             os.unlink(current)
             os.mkdir(current, DIR_MODE)
+
+
+def _displace(root: str, relative: str, result: Extraction) -> None:
+    """Remove what an entry that is never created replaces, so no lower-layer content outlives it.
+
+    `replaced` counts these paths: the image holds something there that the tree does not show.
+    """
+    _make_parents(root, relative)
+    target = _inside(root, relative)
+    if os.path.lexists(target):
+        _remove(target)
+        result.replaced += 1
 
 
 def _whiteout(root: str, relative: str, result: Extraction) -> None:
@@ -157,9 +171,11 @@ def apply_layer(
             continue
         if member.issym():
             result.symlinks += 1
+            _displace(root, relative, result)
             continue
         if not (member.isreg() or member.islnk()):
             result.special += 1
+            _displace(root, relative, result)
             continue
         _extract_file(
             layer, member, relative, root, result, max_files=max_files, max_bytes=max_bytes
