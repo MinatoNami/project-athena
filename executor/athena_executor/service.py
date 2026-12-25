@@ -14,6 +14,7 @@ from sqlalchemy import Connection, Engine, text
 
 from athena_executor import audit
 from athena_executor.canonical import canonical_json
+from athena_executor.credentials import ContextFactory
 from athena_executor.grants import (
     GrantExpired,
     GrantRejected,
@@ -56,6 +57,8 @@ FINALIZE_RECORD = text(
     "UPDATE change_record SET state = :state "
     "WHERE id = :id AND claimed_by_grant = :grant AND state = 'applying'"
 )
+CONTROL_LOCK_KEY = 0x41544845_4E410001
+LOCK_CONTROLS_SHARED = text("SELECT pg_advisory_xact_lock_shared(:key)")
 TRY_LOCK = text("SELECT pg_try_advisory_lock(:key)")
 UNLOCK = text("SELECT pg_advisory_unlock(:key)")
 
@@ -103,10 +106,11 @@ class Executor:
         registry: ActionRegistry,
         *,
         hook: Hook = _no_hook,
+        contexts: ContextFactory | None = None,
     ) -> None:
         self._engine = engine
         self._verifier = verifier
-        self._runner = Runner(registry)
+        self._runner = Runner(registry, contexts)
         self._hook = hook
         self._halt_refused: set[uuid.UUID] = set()
 
@@ -136,6 +140,7 @@ class Executor:
         locked: uuid.UUID | None = None
         try:
             with connection.begin():
+                connection.execute(LOCK_CONTROLS_SHARED, {"key": CONTROL_LOCK_KEY})
                 halt = connection.execute(HALTED).one_or_none()
                 halted = halt is None or bool(halt.halted)
                 skip = [str(seen) for seen in self._halt_refused] if halted else []
@@ -260,6 +265,7 @@ class Executor:
                 "result": result.status.value,
                 "record_state": record_state,
                 "steps": list(result.steps),
+                "credentials": list(result.credentials),
                 "reason": result.reason,
             },
         )

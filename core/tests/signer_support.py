@@ -7,12 +7,12 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from sqlalchemy import text
 
 from athena_signer import cbor
 from athena_signer.canonical import b64url_encode, sha256_hex
-from athena_signer.webauthn import EDDSA, ES256, RelyingParty
+from athena_signer.webauthn import EDDSA, ES256, RS256, RelyingParty
 
 API_SECRET = b"a" * 48
 WORKER_SECRET = b"w" * 48
@@ -23,17 +23,30 @@ RELYING_PARTY = RelyingParty(rp_id=RP_ID, origins=frozenset({ORIGIN}))
 
 
 class FakeAuthenticator:
-    def __init__(self, algorithm: int = ES256, *, rp_id: str = RP_ID, origin: str = ORIGIN):
+    def __init__(
+        self,
+        algorithm: int = ES256,
+        *,
+        rp_id: str = RP_ID,
+        origin: str = ORIGIN,
+        rsa_bits: int = 2048,
+        modulus_padding: int = 0,
+        exponent_padding: int = 0,
+    ):
         self.algorithm = algorithm
         self.rp_id = rp_id
         self.origin = origin
         self.raw_id = os.urandom(32)
         self.credential_id = b64url_encode(self.raw_id)
         self.counter = 0
+        self.modulus_padding = modulus_padding
+        self.exponent_padding = exponent_padding
         if algorithm == ES256:
             self._key = ec.generate_private_key(ec.SECP256R1())
         elif algorithm == EDDSA:
             self._key = ed25519.Ed25519PrivateKey.generate()
+        elif algorithm == RS256:
+            self._key = rsa.generate_private_key(public_exponent=65537, key_size=rsa_bits)
         else:
             raise ValueError("unsupported test algorithm")
 
@@ -46,6 +59,15 @@ class FakeAuthenticator:
                 -1: 1,
                 -2: numbers.x.to_bytes(32, "big"),
                 -3: numbers.y.to_bytes(32, "big"),
+            }
+        if self.algorithm == RS256:
+            public = self._key.public_key().public_numbers()
+            modulus = public.n.to_bytes((public.n.bit_length() + 7) // 8, "big")
+            return {
+                1: 3,
+                3: RS256,
+                -1: b"\x00" * self.modulus_padding + modulus,
+                -2: b"\x00" * self.exponent_padding + public.e.to_bytes(3, "big"),
             }
         raw = self._key.public_key().public_bytes_raw()
         return {1: 1, 3: EDDSA, -1: 6, -2: raw}
@@ -98,6 +120,8 @@ class FakeAuthenticator:
         message = auth_data + hashlib.sha256(client_data).digest()
         if self.algorithm == ES256:
             signature = self._key.sign(message, ec.ECDSA(hashes.SHA256()))
+        elif self.algorithm == RS256:
+            signature = self._key.sign(message, padding.PKCS1v15(), hashes.SHA256())
         else:
             signature = self._key.sign(message)
         return {

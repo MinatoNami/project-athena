@@ -474,3 +474,109 @@ def test_only_the_bootstrap_step_holds_the_superuser_password() -> None:
     assert password_file.endswith("/migrate_db_password")
     assert migrate["depends_on"]["db-bootstrap"]["condition"] == "service_completed_successfully"
     assert services["db-bootstrap"]["command"] == ["db-bootstrap"]
+
+
+EXECUTOR_KEY_MARKERS = ("executor_private_key", "EXECUTOR_PRIVATE_KEY")
+CORE_SEALING_MODULE = CORE_PACKAGE / "executor_credentials.py"
+OPENING_CALLS = {
+    "decrypt",
+    "exchange_and_open",
+    "from_private_bytes",
+    "load_pem_private_key",
+    "load_der_private_key",
+    "load_ssh_private_key",
+}
+
+
+def test_core_never_imports_the_executor() -> None:
+    reached = {
+        module
+        for root in (CORE_PACKAGE, SIGNER_PACKAGE)
+        for py in _python_files(root)
+        for module in _imports_of(py)
+        if module == "athena_executor" or module.startswith("athena_executor.")
+    }
+    assert reached == set()
+
+
+def test_only_the_executor_references_its_private_key_path() -> None:
+    offenders = [
+        f"{py.relative_to(REPO)}: {marker}"
+        for root in (CORE_PACKAGE, REPO / "core" / "evals", SIGNER_PACKAGE)
+        for py in _python_files(root)
+        for marker in EXECUTOR_KEY_MARKERS
+        if marker in py.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
+    executor_sources = "".join(
+        py.read_text(encoding="utf-8") for py in _python_files(EXECUTOR_PACKAGE)
+    )
+    assert "executor_private_key" in executor_sources
+
+
+def _x25519_misuse(source: str) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute):
+            if node.attr in OPENING_CALLS:
+                found.add(node.attr)
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "X25519PrivateKey"
+                and node.attr != "generate"
+            ):
+                found.add(f"X25519PrivateKey.{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in OPENING_CALLS:
+            found.add(node.id)
+        elif isinstance(node, ast.ImportFrom):
+            found.update(alias.name for alias in node.names if alias.name in OPENING_CALLS)
+    return found
+
+
+def test_core_can_seal_to_the_executor_but_has_no_code_path_to_open() -> None:
+    holders = [
+        py
+        for root in (CORE_PACKAGE, SIGNER_PACKAGE)
+        for py in _python_files(root)
+        if "X25519PrivateKey" in py.read_text(encoding="utf-8")
+    ]
+    assert holders == [CORE_SEALING_MODULE]
+    assert _x25519_misuse(CORE_SEALING_MODULE.read_text(encoding="utf-8")) == set()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "aead.decrypt(nonce, data, aad)",
+        "X25519PrivateKey.from_private_bytes(raw)",
+        "from cryptography.hazmat.primitives.serialization import load_pem_private_key",
+        "serialization.load_pem_private_key(pem, None)",
+    ],
+)
+def test_the_opening_detector_catches_the_usual_routes(source: str) -> None:
+    assert _x25519_misuse(source)
+
+
+def test_only_the_executor_mounts_its_private_key() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    holders = {
+        name
+        for name, service in compose["services"].items()
+        for secret in service.get("secrets", [])
+        if (secret if isinstance(secret, str) else secret.get("source")) == "executor_private_key"
+    }
+    assert holders == {"executor"}
+    executor = compose["services"]["executor"]
+    assert executor["networks"] == ["private", "executoregress"]
+    assert "master_key" not in executor["secrets"]
+    egress = compose["services"]["executor-egress"]
+    assert egress["environment"]["ATHENA_DB_USER"] == "athena_executor_egress"
+    assert set(egress["networks"]) == {"executoregress", "executoruplink"}
+    assert compose["networks"]["executoregress"]["internal"] is True
+    sharing = {
+        name
+        for name, service in compose["services"].items()
+        if "executoregress" in service.get("networks", [])
+    }
+    assert sharing == {"db", "executor", "executor-egress"}

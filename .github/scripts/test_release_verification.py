@@ -409,6 +409,7 @@ class DeployTests(ShellCase):
             self.assertIn(image, pull.group(0))
         override = (REPO_ROOT / "deploy/compose.release.yaml").read_text(encoding="utf-8")
         pinned = re.findall(r"^  ([a-z-]+):$", override, re.M)
+        self.assertIn("executor-egress", pinned)
         self.assertCountEqual(re.findall(r"[a-z-]+", pull.group(1)), pinned)
         self.assertIn("up -d --no-build", result.stdout)
         self.assertNotIn("docker compose build", result.stdout)

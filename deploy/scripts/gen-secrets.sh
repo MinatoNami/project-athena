@@ -26,6 +26,7 @@ gen signer_db_password    openssl rand -base64 32
 gen executor_db_password  openssl rand -base64 32
 gen egress_proxy_db_password openssl rand -base64 32
 gen sandbox_runner_db_password openssl rand -base64 32
+gen executor_egress_db_password openssl rand -base64 32
 gen sandbox_runner_secret openssl rand -base64 48
 gen signer_api_secret     openssl rand -base64 48
 gen signer_worker_secret  openssl rand -base64 48
@@ -46,6 +47,14 @@ else
     ( set -o noclobber; openssl genpkey -algorithm ed25519 -out secrets/mandate_private_key )
     openssl pkey -in secrets/mandate_private_key -pubout -outform DER | tail -c 32 > secrets/mandate_public_key
     echo "  create  mandate keypair"
+fi
+
+if [[ -s secrets/executor_private_key ]]; then
+    echo "  keep    executor sealing keypair"
+else
+    ( set -o noclobber; openssl genpkey -algorithm x25519 -out secrets/executor_private_key )
+    openssl pkey -in secrets/executor_private_key -pubout -outform DER | tail -c 32 > secrets/executor_public_key
+    echo "  create  executor sealing keypair"
 fi
 
 if [[ -s secrets/node_signing_key ]]; then

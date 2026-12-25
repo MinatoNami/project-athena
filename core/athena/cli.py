@@ -463,6 +463,35 @@ def _keygen() -> int:
     return 0
 
 
+def _seal_credential(*, name: str, public_key_file: str, secret_file: str | None) -> int:
+    import base64
+    import json
+    from pathlib import Path
+
+    from athena.executor_credentials import SealingError, key_id, parse_public_key, seal
+
+    try:
+        public_key = parse_public_key(Path(public_key_file).read_bytes())
+        if secret_file:
+            plaintext = Path(secret_file).read_bytes()
+        else:
+            plaintext = sys.stdin.buffer.read().rstrip(b"\r\n")
+        sealed = seal(public_key, name, plaintext)
+    except (OSError, SealingError) as exc:
+        print(f"seal-credential: {exc}", file=sys.stderr)
+        return 2
+    print(
+        json.dumps(
+            {
+                "name": name,
+                "key_id": key_id(public_key).hex(),
+                "sealed": base64.b64encode(sealed).decode("ascii"),
+            }
+        )
+    )
+    return 0
+
+
 def _rescore(*, dry_run: bool) -> int:
     from athena.workers.rescore import rescore_all
 
@@ -494,6 +523,8 @@ def main(argv: list[str] | None = None) -> int:
             "    athena break-glass restore an admin (needs --confirm and --reason)\n"
             "    athena doctor      check schema, keys, connectivity, queue health\n"
             "    athena keygen      generate a master key\n"
+            "    athena seal-credential seal a connector credential to the executor\n"
+            "    athena executor-egress allowlisting proxy for executor actions\n"
         ),
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -503,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         "worker",
         "scheduler",
         "egress-proxy",
+        "executor-egress",
         "sandbox-runner",
         "migrate",
         "db-bootstrap",
@@ -523,6 +555,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     break_glass.add_argument(
         "--create", action="store_true", help="create the admin if no account has this email"
+    )
+    seal_credential = sub.add_parser(
+        "seal-credential",
+        help="seal a credential to the executor public key; reads the secret from stdin",
+    )
+    seal_credential.add_argument("--name", required=True)
+    seal_credential.add_argument("--public-key-file", required=True)
+    seal_credential.add_argument(
+        "--secret-file", help="read the secret from this file instead of stdin, byte for byte"
     )
     rescore = sub.add_parser("rescore")
     rescore.add_argument("--dry-run", action="store_true",
@@ -547,6 +588,17 @@ def main(argv: list[str] | None = None) -> int:
 
         run_egress_proxy()
         return 0
+
+    if args.command == "executor-egress":
+        from athena.scanners.executor_egress import run as run_executor_egress
+
+        run_executor_egress()
+        return 0
+
+    if args.command == "seal-credential":
+        return _seal_credential(
+            name=args.name, public_key_file=args.public_key_file, secret_file=args.secret_file
+        )
 
     if args.command == "sandbox-runner":
         from athena.scanners.sandbox_runner import run as run_sandbox_runner
