@@ -20,6 +20,7 @@ from athena.db.models import (
 )
 from athena.notify import dispatch, emit, outbound
 from athena.notify.outbound import DELIVER_JOB, DeliveryFailed, create_channel, deliver
+from athena.notify.transport import MailOutcome, mail_outcome
 from tests.test_notify_message import (
     CONFIGS,
     HOSTILE_BODY,
@@ -248,6 +249,127 @@ def test_a_failing_delivery_retries_then_gives_up(engine, cleanup):
     row = _delivery(engine, delivery_id)
     assert (row.state, row.attempts) == ("failed", 2)
     assert row.finished_at is not None
+
+
+class PartialMailTransport:
+    def __init__(self, *outcomes: MailOutcome):
+        self.outcomes = list(outcomes)
+        self.sent: list[tuple[str, ...]] = []
+
+    def post(self, **_):
+        raise AssertionError("email does not post")
+
+    def send_mail(self, mail):
+        self.sent.append(mail.recipients)
+        return self.outcomes.pop(0)
+
+
+def test_partly_refused_email_retries_only_the_deferred_recipients(engine, cleanup):
+    from sqlalchemy.orm import Session
+
+    with Session(engine) as s:
+        channel = create_channel(
+            s,
+            name=f"mail-{uuid.uuid4().hex[:8]}",
+            kind="email",
+            min_urgency="routine",
+            raw={
+                **CONFIGS["email"],
+                "recipients": ["a@example.com", "b@example.com", "c@example.com"],
+            },
+            actor="user:test",
+        )
+        s.commit()
+        cleanup[0].append(channel.id)
+        channel_id = channel.id
+    delivery_id = _committed_delivery(engine, cleanup, channel_id, max_attempts=3)
+    transport = PartialMailTransport(
+        MailOutcome(
+            accepted=("a@example.com",),
+            deferred=("b@example.com",),
+            refused=("c@example.com",),
+        ),
+        MailOutcome(accepted=("b@example.com",)),
+    )
+
+    with pytest.raises(DeliveryFailed):
+        deliver(str(delivery_id), transport=transport)
+    row = _delivery(engine, delivery_id)
+    assert row.state == "pending"
+    assert row.undelivered_recipients == ["b@example.com"]
+    assert row.last_error == "smtp accepted 1 recipient(s), deferred 1, refused 1"
+
+    outcome = deliver(str(delivery_id), transport=transport)
+    assert outcome["delivered"] is False
+    assert outcome["state"] == "partial"
+    row = _delivery(engine, delivery_id)
+    assert row.state == "partial"
+    assert row.undelivered_recipients is None
+    assert row.refused_recipients == ["c@example.com"]
+    assert "refused" in row.last_error
+    assert transport.sent == [
+        ("a@example.com", "b@example.com", "c@example.com"),
+        ("b@example.com",),
+    ]
+
+
+def test_smtp_421_mid_envelope_defers_every_recipient_not_refused_outright(monkeypatch):
+    import smtplib
+
+    from athena.notify import transport
+    from athena.notify.transport import MailEnvelope, StdlibTransport
+
+    recipients = ("a@example.com", "b@example.com", "c@example.com")
+
+    class Server:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self, **k):
+            pass
+
+        def send_message(self, message):
+            raise smtplib.SMTPRecipientsRefused({"b@example.com": (421, b"shutting down")})
+
+    monkeypatch.setattr(transport, "_PinnedSMTP", Server)
+    outcome = StdlibTransport(resolver=lambda h, p: ["93.184.216.34"]).send_mail(
+        MailEnvelope(
+            host="smtp.example.com", port=587, tls_mode="starttls", username=None,
+            password=None, sender="s@example.com", recipients=recipients,
+            subject="s", body="b",
+        )
+    )
+
+    assert outcome == MailOutcome(accepted=(), deferred=recipients, refused=())
+
+
+def test_email_refused_for_every_recipient_fails_without_retrying(engine, cleanup):
+    channel_id = _committed_channel(engine, cleanup, kind="email")
+    delivery_id = _committed_delivery(engine, cleanup, channel_id)
+    transport = PartialMailTransport(MailOutcome(accepted=(), refused=("oncall@example.com",)))
+
+    result = deliver(str(delivery_id), transport=transport)
+
+    assert result["refused"] is True
+    row = _delivery(engine, delivery_id)
+    assert row.state == "failed"
+    assert row.undelivered_recipients is None
+
+
+def test_smtp_refusals_are_split_into_deferred_and_permanent():
+    recipients = ("a@example.com", "b@example.com", "c@example.com")
+    outcome = mail_outcome(
+        recipients, {"b@example.com": (451, b"try later"), "c@example.com": (550, b"no such user")}
+    )
+    assert outcome == MailOutcome(
+        accepted=("a@example.com",), deferred=("b@example.com",), refused=("c@example.com",)
+    )
 
 
 def test_a_disabled_channel_sends_nothing(engine, cleanup):

@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "23 5 * * *"
   workflow_call:
+    inputs:
+      export-images:
+        description: Keep the scanned image archives so the caller can release exactly what was scanned
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -99,6 +104,22 @@ jobs:
           path: trivy-${{ matrix.component }}.json
           if-no-files-found: error
           retention-days: 30
+      - name: Keep the exact image archive Trivy scanned
+        if: inputs.export-images
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          mkdir -p scanned
+          cp "$RUNNER_TEMP/self-scan/$COMPONENT.tar" "scanned/$COMPONENT.tar"
+          docker image inspect --format '{{.Id}}' "athena-$COMPONENT:self-scan" > "scanned/$COMPONENT.id"
+          (cd scanned && sha256sum "$COMPONENT.tar" > "$COMPONENT.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.export-images
+        with:
+          name: scanned-image-${{ matrix.component }}
+          path: scanned/
+          if-no-files-found: error
+          retention-days: 1
 
   gate:
     needs: [release-tooling, dependencies, images]

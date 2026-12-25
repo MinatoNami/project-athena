@@ -20,7 +20,13 @@ from athena.notify.message import (
     render_subject,
     render_text,
 )
-from athena.notify.transport import MailEnvelope, Reply, Transport, require_host
+from athena.notify.transport import (
+    MailEnvelope,
+    MailOutcome,
+    Reply,
+    Transport,
+    require_host,
+)
 
 NOTIFY_KINDS = ("slack", "telegram", "email", "webhook")
 TICKET_KINDS = ("ticket_webhook", "jira", "servicenow")
@@ -79,9 +85,14 @@ class SendResult:
     status: int | None
     payload_sha256: str
     ticket: TicketRef | None = None
+    accepted: tuple[str, ...] = ()
+    deferred: tuple[str, ...] = ()
+    refused: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
+        if self.deferred or (self.refused and not self.accepted):
+            return False
         return self.status is None or 200 <= self.status < 300
 
 
@@ -353,6 +364,7 @@ def send(
     secret: dict[str, str],
     facts: MessageFacts,
     transport: Transport,
+    only_recipients: tuple[str, ...] | None = None,
 ) -> SendResult:
     json_headers = {"Content-Type": "application/json", "User-Agent": "athena-notify"}
 
@@ -378,6 +390,9 @@ def send(
 
     if kind == "email":
         text = render_text(facts)
+        recipients = tuple(settings["recipients"])
+        if only_recipients is not None:
+            recipients = tuple(r for r in recipients if r in only_recipients)
         mail = MailEnvelope(
             host=host,
             port=settings["smtp_port"],
@@ -385,12 +400,18 @@ def send(
             username=settings.get("username"),
             password=secret.get("password") or None,
             sender=settings["sender"],
-            recipients=tuple(settings["recipients"]),
+            recipients=recipients,
             subject=render_subject(facts),
             body=text,
         )
-        transport.send_mail(mail)
-        return SendResult(status=None, payload_sha256=_digest(text.encode("utf-8")))
+        outcome = transport.send_mail(mail) or MailOutcome(accepted=recipients)
+        return SendResult(
+            status=None,
+            payload_sha256=_digest(text.encode("utf-8")),
+            accepted=outcome.accepted,
+            deferred=outcome.deferred,
+            refused=outcome.refused,
+        )
 
     if kind in ("webhook", "ticket_webhook"):
         event = _webhook_event(kind, facts)
