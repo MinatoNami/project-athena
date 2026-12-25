@@ -754,6 +754,85 @@ def test_a_delayed_older_observation_does_not_overwrite_a_newer_one(session, mon
     assert newer.scan_run_id is not None
 
 
+def _node_and_tasks(session, monkeypatch, capability, results):
+    from athena.db.models import Node, NodeTask
+    from athena.workers import node_ingest
+
+    @contextmanager
+    def same_session():
+        yield session
+        session.flush()
+
+    monkeypatch.setattr(node_ingest, "session_scope", same_session)
+    host = _host(session)
+    node = Node(
+        display_name="n", public_key=uuid.uuid4().bytes * 2, capabilities=[],
+        asset_id=host.id, agent_version="0.2.0",
+    )
+    session.add(node)
+    session.flush()
+    now = datetime.now(UTC)
+    tasks = []
+    for age, result in results:
+        task = NodeTask(
+            node_id=node.id, capability=capability, args={},
+            issued_at=now - timedelta(minutes=age),
+            expires_at=now + timedelta(minutes=5), nonce=uuid.uuid4().hex,
+            succeeded=True, result=result,
+        )
+        session.add(task)
+        tasks.append(task)
+    session.flush()
+    return host, tasks, node_ingest
+
+
+def test_older_auth_reports_still_add_their_unique_events(session, monkeypatch):
+    from athena.db.models import HostAuthEvent
+
+    now = datetime.now(UTC)
+
+    def report(*events):
+        return {
+            "capability": "list_auth_events",
+            "data": {"source": "journald", "events": list(events), "malformed": 0,
+                     "truncated": False},
+        }
+
+    shared = _event("shared", now - timedelta(minutes=3))
+    older_only = _event("older-only", now - timedelta(minutes=9))
+    newer_only = _event("newer-only", now - timedelta(minutes=1))
+    host, (older, newer), node_ingest = _node_and_tasks(
+        session, monkeypatch, "list_auth_events",
+        [(5, report(older_only, shared)), (0, report(shared, newer_only))],
+    )
+
+    assert node_ingest.ingest({"task_id": newer.id})["status"] == "succeeded"
+    assert node_ingest.ingest({"task_id": older.id})["status"] == "succeeded"
+
+    rows = _rows(session, HostAuthEvent, host)
+    assert len(rows) == 3
+    assert len({r.occurred_at for r in rows}) == 3
+
+
+def test_a_result_reporting_another_capability_is_not_ingested(session, monkeypatch):
+    from athena.db.models import HostFile
+
+    forged = {
+        "capability": "list_pth_files",
+        "data": _pth_report(_pth(f"{SITE}/x.pth", b"import x\n")),
+    }
+    host, (task,), node_ingest = _node_and_tasks(
+        session, monkeypatch, "list_processes", [(0, forged)]
+    )
+
+    outcome = node_ingest.ingest({"task_id": task.id})
+
+    assert outcome["status"] == "skipped"
+    assert "differs" in outcome["reason"]
+    assert _rows(session, HostFile, host) == []
+    assert task.scan_run_id is None
+
+
 def test_a_malformed_report_fails_without_writing(session, monkeypatch):
     from athena.db.models import HostFile
 
