@@ -227,15 +227,19 @@ def list_services(
     return _envelope(session, node, "services", items, total, limit, offset)
 
 
-def _change_of(finding, current: dict[str, Any] | None = None) -> dict[str, Any]:
-    """`observed` is what the finding recorded; `current` is the path's state now, to review."""
+def _change_of(finding, row: HostFile | None) -> dict[str, Any]:
+    """`observed` is what the finding recorded; `current` is the path's state now, to review.
+
+    `accept_blocked` says why the current state cannot be accepted, or is null when it can.
+    """
     return {
         "finding_id": str(finding.id),
         "path": finding.detail.get("path"),
         "change": finding.detail.get("change"),
         "fields": finding.detail.get("fields", []),
         "observed": finding.detail.get("observed"),
-        "current": current,
+        "current": integrity.state_of(row) if row is not None else dict(integrity.MISSING),
+        "accept_blocked": integrity.unverified_content(row),
         "severity": finding.severity,
         "state": finding.state,
         "first_seen": finding.first_seen,
@@ -266,7 +270,7 @@ def list_files(
     findings = integrity.open_changes(session, asset_id=node.asset_id)
     paths = [f.detail.get("path") for f in findings if isinstance(f.detail.get("path"), str)]
     present = {
-        row.path: integrity.state_of(row)
+        row.path: row
         for row in session.execute(
             select(HostFile).where(
                 HostFile.asset_id == node.asset_id,
@@ -275,9 +279,7 @@ def list_files(
             )
         ).scalars()
     }
-    open_changes = [
-        _change_of(f, present.get(f.detail.get("path"), dict(integrity.MISSING))) for f in findings
-    ]
+    open_changes = [_change_of(f, present.get(f.detail.get("path"))) for f in findings]
     pending = {c["path"] for c in open_changes}
     stmt = select(HostFile).where(HostFile.asset_id == node.asset_id, HostFile.category == category)
     if changed and category == CATEGORY_INTEGRITY:
@@ -346,6 +348,12 @@ def accept_file_baseline(
         reason=body.reason.strip(),
         reviewed=body.reviewed.model_dump(exclude_none=True) if body.reviewed else None,
     )
+    if reason := outcome.get("unverified"):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The last collection could not hash this file, so its content cannot be accepted: "
+            f"{reason}",
+        )
     if outcome.get("conflict"):
         raise HTTPException(
             status.HTTP_409_CONFLICT,

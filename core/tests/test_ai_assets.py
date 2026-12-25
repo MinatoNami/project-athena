@@ -319,7 +319,12 @@ def test_node_agent_config_ingest_fills_the_inventory(session):
 
 
 @pytest.mark.parametrize(
-    "damage", [{"parse_error": "not valid JSON", "server_names": []}, {"names_capped": True}]
+    "damage",
+    [
+        {"parse_error": "not valid JSON", "server_names": []},
+        {"names_capped": True},
+        {"server_names": ["fs", 7]},
+    ],
 )
 def test_a_damaged_host_config_keeps_known_servers_and_makes_the_run_partial(session, damage):
     from athena.inventory.service import start_scan

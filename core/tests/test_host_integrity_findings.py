@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 
+import pytest
 from sqlalchemy import select
 
 from athena.nodes import host_state, integrity
@@ -390,3 +391,135 @@ def test_ingest_raises_integrity_findings_against_the_reporting_node(session, mo
     assert outcome["integrity_findings"] == {"created": 1}
     (finding,) = _findings(session, host).values()
     assert finding.node_id == node.id and finding.asset_id == host.id
+
+
+def _accept(session, host, path, reviewed):
+    return integrity.accept_baseline(
+        session, asset_id=host.id, path=path, actor="user:test", reason="planned edit",
+        reviewed=reviewed,
+    )
+
+
+def _unhashed(path, **extra):
+    return _file(path, sha256="", **extra)
+
+
+@pytest.mark.parametrize("hash_error", [{"hash_error": "permission denied"}, {}])
+@pytest.mark.parametrize("metadata", [{}, {"mode": 0o600}])
+def test_a_file_the_last_collection_could_not_hash_cannot_be_accepted(
+    session, hash_error, metadata
+):
+    from athena.db.models import HostFile
+
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    _collect(session, host, node, _file("/etc/hosts", "b"))
+    before = _baseline(session, host, "/etc/hosts")
+    _collect(session, host, node, _unhashed("/etc/hosts", **metadata, **hash_error))
+
+    row = session.get(
+        HostFile, (host.id, "integrity", "/etc/hosts"), populate_existing=True
+    )
+    assert row.sha256 == (None if metadata else _sha("b")), "carried forward unless it changed"
+    for reviewed in (integrity.state_of(row), _reviewed(_file("/etc/hosts", "b")), None):
+        refused = _accept(session, host, "/etc/hosts", reviewed)
+        reason = hash_error.get("hash_error", "no hash was reported")
+        assert refused == {"accepted": False, "unverified": reason}
+    session.flush()
+    assert _baseline(session, host, "/etc/hosts") == before
+    assert _findings(session, host)["/etc/hosts"].state == "discovered"
+    assert not [
+        a
+        for a in _audits(session, "FILE_INTEGRITY_BASELINE_ACCEPTED")
+        if a.subject == f"asset:{host.id}"
+    ]
+
+    _collect(session, host, node, _file("/etc/hosts", "evil", **metadata))
+    assert _baseline(session, host, "/etc/hosts") == before, "never filled from an unreviewed hash"
+    assert _findings(session, host)["/etc/hosts"].state == "discovered"
+    hashed = _reviewed(_file("/etc/hosts", "evil", **metadata))
+    assert _accept(session, host, "/etc/hosts", hashed)["accepted"]
+
+
+def test_a_change_that_leaves_no_file_content_can_still_be_accepted(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/link", "a"))
+    link = {**_file("/etc/link"), "type": "symlink", "sha256": ""}
+    _collect(session, host, node, link)
+    reviewed = {k: v for k, v in _reviewed(link).items() if k != "sha256"}
+    assert _accept(session, host, "/etc/link", reviewed)["accepted"]
+
+
+def test_two_collections_that_both_started_a_scan_do_not_deadlock(engine):
+    """Both transactions hold KEY SHARE on the asset from their scan run before either locks it."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import delete, text
+    from sqlalchemy.orm import Session
+
+    from athena.db.models import Asset, HostFile, Node, ScanRun
+    from athena.inventory.service import finish_scan, start_scan
+
+    with Session(engine) as setup:
+        host, node = _host_and_node(setup)
+        asset_id, node_id = host.id, node.id
+        setup.commit()
+
+    first, second = Session(engine), Session(engine)
+    try:
+        started = []
+        for s in (first, second):
+            s.execute(text("SET LOCAL deadlock_timeout = '200ms'"))
+            s.execute(text("SET LOCAL lock_timeout = '20s'"))
+            asset = s.get(Asset, asset_id)
+            started.append(
+                (s, asset, start_scan(s, asset=asset, kind="host", tool="athena-node/test"))
+            )
+
+        def collect(session, asset, run):
+            outcome = host_state.file_integrity(
+                session,
+                asset=asset,
+                run=run,
+                data={"roots": ["/etc"], "entries": [_file("/etc/hosts")], "errors": []},
+                node_id=node_id,
+            )
+            finish_scan(session, run, status="succeeded", stats={})
+            session.commit()
+            return outcome["complete"]
+
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(collect, *args) for args in started]
+            assert [f.result(timeout=30) for f in futures] == [True, True]
+    finally:
+        first.close()
+        second.close()
+        with Session(engine) as cleanup:
+            for model in (HostFile, ScanRun, Node):
+                cleanup.execute(delete(model).where(model.asset_id == asset_id))
+            cleanup.execute(delete(Asset).where(Asset.id == asset_id))
+            cleanup.commit()
+
+
+def test_a_collection_still_waits_for_a_baseline_acceptance(engine):
+    from sqlalchemy import delete, text
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import Session
+
+    from athena.db.models import Asset, Node
+
+    with Session(engine) as setup:
+        host, _ = _host_and_node(setup)
+        asset_id = host.id
+        setup.commit()
+    try:
+        with Session(engine) as holder, Session(engine) as waiter:
+            integrity.lock_asset(holder, asset_id)
+            waiter.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            with pytest.raises(OperationalError, match="lock timeout"):
+                integrity.lock_asset(waiter, asset_id)
+    finally:
+        with Session(engine) as cleanup:
+            cleanup.execute(delete(Node).where(Node.asset_id == asset_id))
+            cleanup.execute(delete(Asset).where(Asset.id == asset_id))
+            cleanup.commit()

@@ -271,3 +271,33 @@ def test_accepting_a_change_needs_an_operator_with_step_up(app, session, estate)
     assert audit.detail["reason"] == "planned change"
     files = operator.get(f"/api/v1/nodes/{node.id}/files").json()
     assert files["open_changes"] == []
+
+
+def test_an_unhashed_file_is_listed_as_blocked_and_refused_with_the_reason(app, session, estate):
+    from athena.inventory.service import start_scan
+
+    host, node = estate
+    url = f"/api/v1/nodes/{node.id}/files"
+    operator = _signed_in(app, session, "operator", step_up=True)
+    [change] = operator.get(url).json()["open_changes"]
+    assert change["accept_blocked"] is None
+
+    entry = _file("/etc/hosts", sha256="", hash_error="permission denied")
+    host_state.file_integrity(
+        session,
+        asset=host,
+        run=start_scan(session, asset=host, kind="host", tool="athena-node/check_file_integrity"),
+        data={"roots": ["/etc"], "entries": [entry], "errors": [], "truncated": False},
+        node_id=node.id,
+    )
+    session.commit()
+
+    [change] = operator.get(url).json()["open_changes"]
+    assert change["accept_blocked"] == "permission denied"
+    assert change["current"]["sha256"] == _sha("b"), "carried forward, so it looks reviewable"
+    refused = operator.post(
+        f"{url}/accept",
+        json={"path": "/etc/hosts", "reason": "planned change", "reviewed": change["current"]},
+    )
+    assert refused.status_code == 409 and "permission denied" in refused.json()["detail"]
+    assert len(operator.get(url).json()["open_changes"]) == 1

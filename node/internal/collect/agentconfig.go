@@ -1,14 +1,11 @@
 package collect
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -139,13 +136,32 @@ func jsonServerNames(data []byte) ([]string, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, err
 	}
-	names := objectKeys(doc["mcpServers"])
+	names, err := serverTable(doc["mcpServers"])
+	if err != nil {
+		return nil, err
+	}
 	names = append(names, objectKeys(doc["servers"])...)
 	var mcp map[string]json.RawMessage
 	if json.Unmarshal(doc["mcp"], &mcp) == nil {
-		names = append(names, objectKeys(mcp["servers"])...)
+		nested, err := serverTable(mcp["servers"])
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, nested...)
 	}
 	return names, nil
+}
+
+// serverTable is objectKeys for a key that only ever holds MCP servers: a value of another type is
+// damage, not a config with no servers.
+func serverTable(raw json.RawMessage) ([]string, error) {
+	var obj map[string]json.RawMessage
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, errors.New("the MCP server table is not an object")
+		}
+	}
+	return objectKeys(raw), nil
 }
 
 func objectKeys(raw json.RawMessage) []string {
@@ -158,95 +174,6 @@ func objectKeys(raw json.RawMessage) []string {
 		keys = append(keys, k)
 	}
 	return keys
-}
-
-const tomlParentKey = "mcp_servers"
-
-// tomlServerNames lists the [mcp_servers.<name>] tables, reading each table header structurally so
-// a quoted parent key such as ["mcp_servers".docs] names the same table. A header that mentions
-// mcp_servers but cannot be read is an error: its server would otherwise be missing from a report
-// that claims to be complete.
-func tomlServerNames(data []byte) ([]string, error) {
-	var names []string
-	s := bufio.NewScanner(bytes.NewReader(data))
-	s.Buffer(make([]byte, 0, 64<<10), MaxAgentConfigBytes)
-	for s.Scan() {
-		line := strings.TrimSpace(s.Text())
-		if !strings.HasPrefix(line, "[") {
-			continue
-		}
-		keys, ok := tomlHeaderKeys(line)
-		if !ok {
-			if strings.Contains(line, tomlParentKey) {
-				return nil, errors.New("unreadable mcp_servers table header")
-			}
-			continue
-		}
-		if len(keys) >= 2 && keys[0] == tomlParentKey {
-			names = append(names, keys[1])
-		}
-	}
-	if err := s.Err(); err != nil {
-		return nil, err
-	}
-	return names, nil
-}
-
-// tomlHeaderKeys decodes the dotted key of a [table] or [[array of tables]] header line.
-func tomlHeaderKeys(line string) ([]string, bool) {
-	rest, closing := line[1:], "]"
-	if strings.HasPrefix(rest, "[") {
-		rest, closing = rest[1:], "]]"
-	}
-	var keys []string
-	for {
-		rest = strings.TrimLeft(rest, " \t")
-		key, tail, ok := tomlKey(rest)
-		if !ok {
-			return nil, false
-		}
-		keys = append(keys, key)
-		rest = strings.TrimLeft(tail, " \t")
-		switch {
-		case strings.HasPrefix(rest, "."):
-			rest = rest[1:]
-		case strings.HasPrefix(rest, closing):
-			rest = strings.TrimSpace(rest[len(closing):])
-			return keys, rest == "" || strings.HasPrefix(rest, "#")
-		default:
-			return nil, false
-		}
-	}
-}
-
-func tomlKey(s string) (key, tail string, ok bool) {
-	if s == "" {
-		return "", "", false
-	}
-	switch s[0] {
-	case '\'':
-		end := strings.IndexByte(s[1:], '\'')
-		if end < 0 {
-			return "", "", false
-		}
-		return s[1 : 1+end], s[end+2:], true
-	case '"':
-		for i := 1; i < len(s); i++ {
-			if s[i] == '\\' {
-				i++
-			} else if s[i] == '"' {
-				decoded, err := strconv.Unquote(s[:i+1])
-				return decoded, s[i+1:], err == nil
-			}
-		}
-		return "", "", false
-	}
-	end := 0
-	for end < len(s) && (s[end] == '_' || s[end] == '-' || s[end] >= '0' && s[end] <= '9' ||
-		s[end] >= 'a' && s[end] <= 'z' || s[end] >= 'A' && s[end] <= 'Z') {
-		end++
-	}
-	return s[:end], s[end:], end > 0
 }
 
 func capNames(names []string) ([]string, bool) {

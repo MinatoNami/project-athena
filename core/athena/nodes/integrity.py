@@ -113,8 +113,26 @@ def lock_asset(session: Session, asset_id: uuid.UUID) -> None:
     """Serialize collection and baseline acceptance on the asset row, which always exists.
 
     A watched path's own row may be absent, so it cannot be the lock for a file that reappears.
+    The lock is FOR NO KEY UPDATE: each caller has already inserted a scan run, whose foreign key
+    holds KEY SHARE on the asset, and two callers waiting for FOR UPDATE over each other's KEY
+    SHARE would deadlock.
     """
-    session.execute(select(Asset.id).where(Asset.id == asset_id).with_for_update()).first()
+    session.execute(
+        select(Asset.id).where(Asset.id == asset_id).with_for_update(key_share=True)
+    ).first()
+
+
+def unverified_content(row: HostFile | None) -> str | None:
+    """Why the row's content cannot be approved: the latest collection did not hash the file.
+
+    The stored digest may be one carried forward from an earlier collection.
+    """
+    if row is None or row.file_type != "file":
+        return None
+    reason = (row.detail or {}).get("hash_error")
+    if reason is None and row.sha256:
+        return None
+    return str(reason or "no hash was reported")
 
 
 def snapshot(session: Session, asset: Asset) -> dict[str, tuple[str, dict | None]]:
@@ -243,7 +261,9 @@ def accept_baseline(
     """Accept the latest observation of a path, but only if it is the state that was reviewed.
 
     `reviewed` is the state the operator was shown. When the row has been updated since,
-    nothing changes and the result carries `conflict`.
+    nothing changes and the result carries `conflict`. When the latest collection could not hash
+    the file, nobody can have reviewed its content: nothing changes and the result carries
+    `unverified` with the reason.
     """
     now = datetime.now(UTC)
     lock_asset(session, asset_id)
@@ -270,6 +290,9 @@ def accept_baseline(
     )
     if row is None and not findings:
         return {"accepted": False}
+
+    if unverified := unverified_content(row):
+        return {"accepted": False, "unverified": unverified}
 
     # A path with no row is one collection found missing; that is a state to review too.
     baseline = state_of(row) if row is not None else dict(MISSING)

@@ -95,6 +95,7 @@ type OpenChange = {
   path: string
   current?: Record<string, unknown> | null
   observed?: Record<string, unknown> | null
+  accept_blocked?: string | null
 }
 
 function startAccept(change: OpenChange) {
@@ -272,10 +273,14 @@ function when(at: string | null | undefined) {
               <code><UntrustedText :text="c.path" /></code>
               <span v-if="c.fields?.length" class="muted">{{ changedFields(c.fields) }}</span>
               <NuxtLink :to="`/findings/${c.finding_id}`" class="muted">finding</NuxtLink>
-              <button v-if="canAccept && accepting !== c.path" class="btn small" @click="startAccept(c)">
+              <button v-if="canAccept && accepting !== c.path && !c.accept_blocked" class="btn small" @click="startAccept(c)">
                 Accept as baseline
               </button>
             </div>
+            <p v-if="canAccept && c.accept_blocked" class="muted small">
+              Cannot be accepted: the last collection could not hash this file
+              (<UntrustedText :text="c.accept_blocked" />), so there is no content to review.
+            </p>
             <form v-if="accepting === c.path" class="accept" @submit.prevent="accept">
               <p v-if="reviewed" class="muted reviewing">
                 Reviewing:
@@ -295,7 +300,7 @@ function when(at: string | null | undefined) {
                   <input v-model="totpCode" inputmode="numeric" autocomplete="one-time-code">
                 </label>
               </template>
-              <button class="btn primary small" type="submit" :disabled="reason.trim().length < 3">Accept</button>
+              <button class="btn primary small" type="submit" :disabled="reason.trim().length < 3 || !!c.accept_blocked">Accept</button>
               <button class="btn small" type="button" @click="cancelAccept">Cancel</button>
             </form>
           </div>

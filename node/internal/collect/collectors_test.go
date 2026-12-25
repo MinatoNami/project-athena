@@ -245,6 +245,67 @@ func TestTomlServerNamesDecodeQuotedParentAndKeys(t *testing.T) {
 	}
 }
 
+func TestTomlServerNamesInDottedKeysAndInlineTablesAreRead(t *testing.T) {
+	for body, want := range map[string]string{
+		"mcp_servers.docs.command = \"d\"\n":                                    "docs",
+		"[mcp_servers]\ndocs.command = \"d\"\nfiles = { url = \"u\" }\n":        "docs,files",
+		"mcp_servers = { docs = { command = \"d\" }, \"a b\" = {} }\n":          "docs,a b",
+		"mcp_servers = {\n  docs = {}, # note\n}\n":                             "docs",
+		"[mcp_servers.docs]\r\nargs = [\"a\", 'b',\r\n  { k = 1 }]\r\n":         "docs",
+		"\ufeff[mcp_servers.docs]\n":                                            "docs",
+		"note = \"\"\"\n[mcp_servers.fake]\n\\\"\"\"\"\"\n[mcp_servers.real]\n": "real",
+		"note = '''\n[mcp_servers.fake\n'''\n[mcp_servers.real]\n":              "real",
+		"a = 1979-05-27 07:32:00Z\nb = -1_000.5e+3 # x\nc = [true, inf]\n":      "",
+		"[other]\nmcp_servers.docs = {}\nx = [{ mcp_servers = 1 }]\n":           "",
+		"": "",
+	} {
+		names, err := tomlServerNames([]byte(body))
+		if err != nil {
+			t.Errorf("%q: %v", body, err)
+		}
+		if got := strings.Join(names, ","); got != want {
+			t.Errorf("%q: want %q, got %q", body, want, got)
+		}
+	}
+}
+
+func TestADamagedTomlDocumentIsAnErrorWhereverTheDamageIs(t *testing.T) {
+	for _, body := range []string{
+		"[mcp_servers.docs]\ncommand = \"d\n[mcp_servers.files]\n",
+		"[mcp_servers.docs]\ncommand = \"\"\"d\n[mcp_servers.files]\n",
+		"[mcp_servers.docs]\ncommand = d\n",
+		"[mcp_servers.docs]\ncommand =\n",
+		"[mcp_servers.docs]\ncommand\n",
+		"[mcp_servers.docs]\nargs = [\"a\"\n[mcp_servers.files]\n",
+		"[mcp_servers.docs] trailing\n",
+		"[mcp_servers.docs]\nk = \"v\" x\n",
+		"mcp_servers.docs = { command = \"d\"\n",
+		"mcp_servers = \"docs\"\n",
+		"mcpservers.docs]\n",
+		"[[mcp_servers.docs]\n",
+		"[broken\n",
+		"k = \"\xff\"\n",
+		"a = " + strings.Repeat("[", 100000),
+	} {
+		if names, err := tomlServerNames([]byte(body)); err == nil {
+			t.Errorf("%.60q must be an error, got %v", body, names)
+		}
+	}
+}
+
+func TestAJsonServerTableOfTheWrongTypeIsAnError(t *testing.T) {
+	for _, body := range []string{`{"mcpServers": []}`, `{"mcpServers": "x"}`, `{"mcp": {"servers": 1}}`} {
+		if _, err := jsonServerNames([]byte(body)); err == nil {
+			t.Errorf("%s must be an error", body)
+		}
+	}
+	for _, body := range []string{`{}`, `{"mcpServers": null}`, `{"mcpServers": {}}`, `{"servers": ["a"], "mcp": true}`} {
+		if names, err := jsonServerNames([]byte(body)); err != nil || len(names) != 0 {
+			t.Errorf("%s: want no names, got %v %v", body, names, err)
+		}
+	}
+}
+
 func TestServerNamesAreCappedAndSanitised(t *testing.T) {
 	names := []string{strings.Repeat("é", 100), "\xff\xfebad", ""}
 	for i := 0; i < MaxServerNames+10; i++ {

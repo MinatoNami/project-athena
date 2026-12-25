@@ -327,11 +327,14 @@ def file_integrity(
         if file_type not in FILE_TYPES:
             raise Malformed("type")
         missing = file_type == "missing"
+        digest = _sha(item.get("sha256"))
         hash_error = _text(item.get("hash_error"), 200)
+        if file_type == "file" and digest is None and not hash_error:
+            hash_error = "no hash was reported"
         return {
             "path": _path(item.get("path")),
             "file_type": file_type,
-            "sha256": _sha(item.get("sha256")),
+            "sha256": digest,
             "size": None if missing else _int(item.get("size", 0), low=0, high=2**62),
             "mode": None if missing else _int(item.get("mode", 0), low=0, high=0o7777),
             "uid": None if missing else _int(item.get("uid", -1), low=-1, high=2**32),
@@ -520,6 +523,8 @@ def agent_configs(
         }
         if item.get("names_capped") or len(item.get("server_names") or []) > MAX_SERVER_NAMES:
             detail["names_capped"] = True
+        if not all(isinstance(n, str) for n in item.get("server_names") or []):
+            detail["parse_error"] = "a server name was not text"
         for key in ("parse_error", "unread"):
             if value := _text(item.get(key), 200):
                 detail[key] = value
