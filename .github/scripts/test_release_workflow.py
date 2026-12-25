@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -27,6 +31,43 @@ class ReleaseOverrideTests(unittest.TestCase):
     def test_executor_and_web_use_their_own_images(self):
         self.assertEqual(override_image("executor"), "ATHENA_EXECUTOR_IMAGE")
         self.assertEqual(override_image("web"), "ATHENA_WEB_IMAGE")
+
+
+def compose_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
+    return probe.returncode == 0
+
+
+@unittest.skipUnless(compose_available(), "docker compose is not installed")
+class RenderedReleaseComposeTests(unittest.TestCase):
+    def test_no_athena_service_keeps_a_local_tag(self):
+        digests = {
+            component: f"ghcr.io/example/athena-{component}@sha256:{digit * 64}"
+            for component, digit in (("core", "a"), ("executor", "b"), ("web", "c"))
+        }
+        rendered = subprocess.run(
+            [
+                "docker", "compose", "--env-file", ".env.example",
+                "-f", "compose.yaml", "-f", "compose.release.yaml",
+                "--profile", "*", "config", "--format", "json",
+            ],
+            cwd=ROOT / "deploy",
+            env={**os.environ, **{f"ATHENA_{c.upper()}_IMAGE": i for c, i in digests.items()}},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        services = json.loads(rendered.stdout)["services"]
+        images = {name: service["image"] for name, service in services.items()}
+        for name in ("migrate", "api", "worker", "scheduler", "egress-proxy"):
+            self.assertEqual(images[name], digests["core"], name)
+        self.assertEqual(images["executor"], digests["executor"])
+        self.assertEqual(images["web"], digests["web"])
+        local = {name: image for name, image in images.items() if image.startswith("athena-")}
+        self.assertEqual(local, {})
 
 
 class ReleaseImageProvenanceTests(unittest.TestCase):
