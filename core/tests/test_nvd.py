@@ -353,6 +353,41 @@ def test_a_total_that_shrinks_within_a_window_fails_and_keeps_the_cursor(session
     assert datetime.now(UTC) - reached > timedelta(days=39)
 
 
+def _cves(*numbers: int) -> list[dict]:
+    return [{"cve": {"id": f"CVE-2099-{n}"}} for n in numbers]
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize(
+    ("later", "reason"),
+    [
+        ({"totalResults": 3, "vulnerabilities": _cves(9002, 9003)}, "repeated"),
+        ({"totalResults": 3, "startIndex": 0, "vulnerabilities": _cves(9003)}, "another page"),
+        ({"totalResults": 3, "vulnerabilities": _cves(9003, 9004)}, "more results"),
+    ],
+)
+def test_pages_that_shift_within_a_window_fail_and_keep_the_cursor(
+    session, nvd_job, later, reason
+):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"totalResults": 0})
+        if len(calls) == 2:
+            body = {"totalResults": 3, "startIndex": 0, "vulnerabilities": _cves(9001, 9002)}
+            if reason == "repeated":
+                body["vulnerabilities"] = _cves(9002)
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, json=later)
+
+    result = nvd_job(handle)
+    assert result["status"] == "failed" and reason in result["error"]
+    reached = nvd.parse_cursor(session.get(IntelSource, "nvd").cursor)
+    assert datetime.now(UTC) - reached > timedelta(days=39)
+
+
 @pytest.mark.usefixtures("engine")
 def test_a_disabled_feed_fetches_nothing(nvd_job):
     nvd_job.settings.nvd_enabled = False

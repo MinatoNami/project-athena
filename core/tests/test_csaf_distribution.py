@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from athena.config import Settings
 from athena.db.models import AffectedRange, AuditEvent, CsafDocument, IntelSource, Job
-from athena.intel import csaf, csaf_integrity, feeds, openpgp
+from athena.intel import csaf, csaf_integrity, csaf_ledger, feeds, openpgp
 from athena.workers import intel_jobs
 
 FIXTURES = Path(__file__).parent / "fixtures" / "csaf"
@@ -283,10 +283,15 @@ class Site:
         self.garbled_rows: set[str] = set()
         self.metadata_extra: dict = {}
         self.rolie_override: dict | None = None
+        self.changes_override: str | None = None
+        self.stamps: dict[str, str] = {}
+        self.missing: set[str] = set()
         self.requested: list[str] = []
 
     def _stamp(self, name: str, index: int) -> str:
-        return "not a date" if name in self.garbled_rows else f"2099-01-0{index + 1}T00:00:00Z"
+        if name in self.garbled_rows:
+            return "not a date"
+        return self.stamps.get(name, f"2099-01-0{index + 1}T00:00:00Z")
 
     def metadata(self) -> dict:
         return {
@@ -312,6 +317,8 @@ class Site:
         if path == "/csaf/changes.csv":
             if self.listing_status != 200:
                 return httpx.Response(self.listing_status)
+            if self.changes_override is not None:
+                return httpx.Response(200, text=self.changes_override)
             body = "".join(
                 f'"{name}","{self._stamp(name, i)}"\n'
                 for i, name in enumerate(sorted(self.documents))
@@ -328,6 +335,8 @@ class Site:
             ]
             return httpx.Response(200, json={"feed": {"entry": entries}})
         name = path.removeprefix("/csaf/")
+        if name in self.missing:
+            return httpx.Response(404)
         if name in self.documents:
             return httpx.Response(200, content=self.documents[name])
         if path in self.files:
@@ -514,7 +523,7 @@ def test_an_advisory_that_recovers_behind_a_later_row_is_still_read(session, pol
     assert session.get(IntelSource, poll.source).cursor is None
 
     site.garbled_rows.clear()
-    assert poll(site)["documents"] == 2
+    assert poll(site)["documents"] == 1, "the document already read is not read again"
     assert _ranges(session, "csaf:ALSA-2099:0007") > 0
 
 
@@ -647,3 +656,240 @@ def test_a_signature_is_checked_against_the_pinned_provider_key(session, poll, m
     assert seen == [(document, b"signature", [b"public key"], {PIN})]
     assert _row(session, poll, "2099/rhsa-2099_0001.json").integrity == "signed"
     assert site.requested.count("/keys/signing.asc") == 1
+
+
+RHSA = "2099/rhsa-2099_0001.json"
+ALSA = "2099/alsa-2099_0007.json"
+VEX = "2099/rhsa-vex-2099_30001.json"
+
+
+def _site(*names: str) -> Site:
+    return Site({name: _raw(name.removeprefix("2099/")) for name in names})
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_document_listed_late_with_a_timestamp_before_the_cursor_is_read(session, poll):
+    site = _site(RHSA)
+    site.stamps = {RHSA: "2099-03-01T00:00:00Z", ALSA: "2098-01-01T00:00:00Z"}
+    assert poll(site)["documents"] == 1
+    cursor = session.get(IntelSource, poll.source).cursor
+    assert cursor.startswith("2099-03-01")
+
+    site.documents[ALSA] = _raw("alsa-2099_0007.json")
+    assert poll(site)["documents"] == 1
+    assert _ranges(session, "csaf:ALSA-2099:0007") > 0
+    assert _row(session, poll, ALSA).last_read_at is not None
+    assert session.get(IntelSource, poll.source).cursor == cursor, "a backfill never rewinds it"
+    assert poll(site)["documents"] == 0
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_late_listed_document_stays_unread_until_the_limit_reaches_it(session, poll):
+    site = _site(RHSA)
+    site.stamps = {
+        RHSA: "2099-03-01T00:00:00Z",
+        ALSA: "2098-01-01T00:00:00Z",
+        VEX: "2098-01-02T00:00:00Z",
+    }
+    poll(site)
+    site.documents |= _site(ALSA, VEX).documents
+    assert [poll(site, limit=1)["documents"] for _ in range(3)] == [1, 1, 0]
+    assert _row(session, poll, ALSA).last_read_at and _row(session, poll, VEX).last_read_at
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_document_read_before_revisions_were_kept_is_not_read_again(session, poll):
+    site = _site(RHSA, ALSA)
+    poll(site)
+    for name in (RHSA, ALSA):
+        _row(session, poll, name).read_revision = None
+        session.flush()
+    assert poll(site)["documents"] == 0
+    site.stamps[RHSA] = "2099-05-01T00:00:00Z"
+    assert poll(site)["documents"] == 1
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("failure", ["rejected", "unsupported", "malformed", "not json", "missing"])
+@pytest.mark.parametrize("garbled", [True, False])
+def test_the_oldest_document_failing_every_time_does_not_starve_later_ones(
+    session, poll, failure, garbled
+):
+    first = "2099/aaa-broken.json"
+    site = _site(ALSA, RHSA, VEX)
+    broken = json.loads(_raw("rhsa-2099_0001.json"))
+    if failure == "unsupported":
+        broken["document"]["csaf_version"] = "3.0"
+    elif failure == "malformed":
+        broken["document"]["tracking"] = ["not an object"]
+    site.documents[first] = b"<html>" if failure == "not json" else json.dumps(broken).encode()
+    if failure == "rejected":
+        site.files[f"/csaf/{first}.sha256"] = _sha(b"tampered")
+    if failure == "missing":
+        site.missing.add(first)
+    if garbled:
+        site.documents["2099/zzz.json"] = b"{}"
+        site.garbled_rows.add("2099/zzz.json")
+
+    results = [poll(site, limit=1) for _ in range(5)]
+    assert [r["status"] for r in results] == ["ok"] * 5
+    for name in (ALSA, RHSA, VEX):
+        assert _row(session, poll, name).integrity == "unverified", name
+    row = _row(session, poll, first)
+    assert row.integrity == ("rejected" if failure == "rejected" else "unreadable")
+    assert site.requested.count(f"/csaf/{first}") == 2, "retried once nothing unread was left"
+
+    site.files.clear()
+    site.missing.clear()
+    site.documents[first] = _raw("rhsa-2099_0001.json")
+    assert poll(site, limit=1)["documents"] == 1
+    assert _row(session, poll, first).integrity == "unverified"
+
+
+@pytest.mark.usefixtures("engine")
+def test_failing_documents_take_turns_and_a_new_revision_is_read_at_once(session, poll):
+    broken = {f"2099/broken-{n}.json": b"[]" for n in range(3)}
+    site = Site(broken)
+    poll(site)
+    site.requested.clear()
+    for _ in range(3):
+        poll(site, limit=1)
+    fetched = [p.removeprefix("/csaf/") for p in site.requested if p.endswith("json")]
+    assert [p for p in fetched if p in broken] == sorted(broken)
+
+    site.stamps["2099/broken-2.json"] = "2099-06-01T00:00:00Z"
+    site.documents["2099/broken-2.json"] = _raw("alsa-2099_0007.json")
+    assert poll(site, limit=1)["new"] == 1
+
+
+def test_retries_get_a_bounded_share_of_a_poll():
+    def entries(prefix: str, count: int) -> list[csaf.IndexEntry]:
+        stamp = datetime(2099, 1, 1, tzinfo=UTC)
+        return [csaf.IndexEntry(stamp, f"https://x.test/{prefix}{n}.json") for n in range(count)]
+
+    def shares(fresh: int, failed: int, limit: int) -> tuple[int, int]:
+        chosen = csaf_ledger.select_for_poll(entries("n", fresh), entries("f", failed), limit)
+        retried = sum("/f" in e.url for e in chosen)
+        return len(chosen) - retried, retried
+
+    assert shares(1000, 1000, 100) == (75, 25)
+    assert shares(1000, 5, 100) == (95, 5)
+    assert shares(0, 1000, 100) == (0, 25)
+    assert shares(1000, 1000, 1) == (1, 0)
+    assert shares(0, 1000, 1) == (0, 1)
+    assert shares(1000, 0, 100) == (100, 0)
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_provider_outage_stops_the_poll_but_not_the_next_ones(session, poll):
+    site = _site(ALSA, RHSA)
+    serve = site.__class__.__call__
+
+    def flaky(request):
+        if request.url.path == f"/csaf/{ALSA}":
+            return httpx.Response(503)
+        return serve(site, request)
+
+    assert poll(flaky)["status"] == "failed"
+    assert (poll(flaky, limit=1)["status"], _ranges(session, "csaf:RHSA-2099:0001") > 0) == (
+        "ok",
+        True,
+    )
+    assert poll(site)["documents"] == 1
+    assert _ranges(session, "csaf:ALSA-2099:0007") > 0
+
+
+ROW = '"2099/alsa-2099_0007.json","2099-01-01T00:00:00Z"'
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize(
+    "changes",
+    [
+        "",
+        f'{ROW}\n"2099/rhsa-2099_0001.jso","2099-01-02T00:00:00Z"\n',
+        f'{ROW}\n"","2099-01-02T00:00:00Z"\n',
+        f'{ROW}\n"2099/rhsa-2099_0001.json,"2099-01-02T00:00:00Z"\n',
+        f'"2099/rhsa-2099_0001.json,"2099-01-02T00:00:00Z"\n{ROW}\n',
+        f'{ROW}\n"2099/rhsa-2099_0001.json","2099-01',
+    ],
+)
+def test_a_damaged_changes_file_beside_a_populated_feed_never_retracts(session, poll, changes):
+    site = _site(RHSA, ALSA)
+    site.documents["rolie/rhsa-vex-2099_30001.json"] = _raw("rhsa-vex-2099_30001.json")
+    poll(site)
+
+    site.changes_override = changes
+    result = poll(site)
+    assert (result["status"], result["retracted"]) == ("ok", 0)
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _row(session, poll, RHSA).retracted_at is None
+
+    site.changes_override = f"{ROW}\n"
+    assert poll(site)["retracted"] == 1
+
+
+def test_a_stray_quote_costs_only_its_own_row():
+    body = f'"2099/bad.json,"2099-01-02T00:00:00Z"\n{ROW}\n'
+    entries, complete = csaf.changes_listing(body, f"https://{PROVIDER}/csaf/")
+    assert [e.url for e in entries] == [f"https://{PROVIDER}/csaf/{ALSA}"]
+    assert not complete
+
+
+def test_companion_files_in_a_changes_file_do_not_make_it_incomplete():
+    body = f'{ROW}\n"{ALSA}.sha256","2099-01-01T00:00:00Z"\n"{ALSA}.asc","2099-01-01T00:00:00Z"\n'
+    entries, complete = csaf.changes_listing(body, f"https://{PROVIDER}/csaf/")
+    assert len(entries) == 1 and complete
+
+
+@pytest.mark.parametrize(
+    "feed",
+    [
+        {"entry": [], "link": [{"rel": "next", "href": "page2.json"}]},
+        {"entry": [{"updated": "2099-01-01T00:00:00Z", "content": "x"}]},
+        {"entry": [{"updated": "2099-01-01T00:00:00Z", "content": {"src": "../csaf/"}}]},
+        {"entry": [{"updated": "2099-01-01T00:00:00Z", "content": {"src": "https://[x/a.json"}}]},
+        {"entry": [{"updated": "2099-01-01T00:00:00Z", "link": 3}]},
+    ],
+)
+def test_a_rolie_feed_that_may_hold_more_is_not_complete(feed):
+    assert csaf.rolie_listing({"feed": feed}, f"https://{PROVIDER}/rolie/white.json") == ([], False)
+
+
+FEED = {"tlp_label": "WHITE", "url": f"https://{PROVIDER}/rolie/white.json"}
+
+
+@pytest.mark.parametrize(
+    ("distribution", "understood"),
+    [
+        ({"rolie": {"feeds": [FEED]}}, True),
+        ({"rolie": {"feeds": [FEED, {**FEED, "tlp_label": "AMBER"}]}}, True),
+        ({"directory_url": f"https://{PROVIDER}/csaf/"}, True),
+        ({"directory_url": None}, False),
+        ({"rolie": {"feeds": [{"tlp_label": "WHITE"}]}}, False),
+        ({"rolie": {"feeds": [{"url": FEED["url"]}]}}, False),
+        ({"rolie": {"feeds": "x"}}, False),
+        ({"rolie": []}, False),
+        ({}, False),
+        ("x", False),
+    ],
+)
+def test_a_distribution_that_cannot_be_read_makes_the_listing_incomplete(distribution, understood):
+    metadata = {"distributions": [distribution]}
+    assert csaf.distributions_understood(metadata) is understood
+    csaf.public_rolie_feeds(metadata), csaf.directory_urls(metadata)
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_feed_that_drops_out_of_damaged_metadata_never_retracts(session, poll):
+    site = _site(ALSA)
+    site.documents["rolie/rhsa-2099_0001.json"] = _raw("rhsa-2099_0001.json")
+    poll(site)
+    site.metadata_extra = {
+        "distributions": [
+            {"directory_url": f"https://{PROVIDER}/csaf/"},
+            {"rolie": {"feeds": [{"tlp_label": "WHITE", "url": None}]}},
+        ]
+    }
+    assert poll(site)["retracted"] == 0
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0

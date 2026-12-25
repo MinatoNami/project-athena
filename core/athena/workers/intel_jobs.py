@@ -129,7 +129,7 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
             _, metadata = feeds.discover_csaf_provider(client, provider)
             index, listing_complete = feeds.csaf_document_listing(client, metadata)
             with session_scope() as session:
-                retry = csaf_ledger.record_listing(session, name, index)
+                csaf_ledger.record_listing(session, name, index, cursor=cursor)
                 retraction = (
                     csaf_ledger.retract_missing(session, name, index)
                     if listing_complete
@@ -141,28 +141,27 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 skipped.append("listing: rows could not be read, retraction skipped")
             keys = csaf_integrity.ProviderKeys(client, metadata)
-            fresh = [e for e in index if csaf.after_cursor(e, cursor)]
-            # The cursor is held back while a row is unreadable, so skip what an earlier poll
-            # already read at its listed revision or the same prefix spends the whole budget.
             with session_scope() as session:
-                done = csaf_ledger.already_read(session, name, index)
-            fresh = [e for e in fresh if e.url not in done]
-            again = [e for e in index if e.url in retry and not csaf.after_cursor(e, cursor)]
-            for entry in (fresh + again)[:limit]:
-                raw = feeds.fetch_csaf_raw(client, entry.url)
-                integrity = csaf_integrity.check(
-                    client, entry, raw, keys, require_signature=require_signature
-                )
-                integrity_counts[integrity.status] = integrity_counts.get(integrity.status, 0) + 1
-                if not integrity.accepted:
-                    rejected.append(f"{entry.url}: {integrity.detail}")
-                    with session_scope() as session:
-                        csaf_ledger.record_rejection(
-                            session, name, entry.url, reason=integrity.detail
-                        )
-                else:
-                    document = feeds.csaf_json_object(raw, entry.url)
-                    try:
+                fresh, failed = csaf_ledger.backlog(session, name, index)
+
+            def fail(entry: csaf.IndexEntry, integrity: str, reason: str) -> None:
+                with session_scope() as session:
+                    csaf_ledger.record_failure(
+                        session, name, entry, integrity=integrity, reason=reason
+                    )
+
+            for entry in csaf_ledger.select_for_poll(fresh, failed, limit):
+                outcomes: dict[str, str] = {}
+                try:
+                    raw = feeds.fetch_csaf_raw(client, entry.url)
+                    integrity = csaf_integrity.check(
+                        client, entry, raw, keys, require_signature=require_signature
+                    )
+                    integrity_counts[integrity.status] = (
+                        integrity_counts.get(integrity.status, 0) + 1
+                    )
+                    if integrity.accepted:
+                        document = feeds.csaf_json_object(raw, entry.url)
                         with session_scope() as session:
                             record_, outcomes = csaf.ingest(session, document)
                             csaf_ledger.record_read(
@@ -170,17 +169,24 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
                                 detail=integrity.detail, source_record=record_,
                                 revision=entry.updated,
                             )
-                    except csaf.CsafError as exc:
-                        skipped.append(f"{entry.url}: {exc}")
-                        outcomes = {}
-                    tally(outcomes)
+                    else:
+                        rejected.append(f"{entry.url}: {integrity.detail}")
+                        fail(entry, csaf_ledger.REJECTED, integrity.detail)
+                except (csaf.CsafError, feeds.DocumentError) as exc:
+                    skipped.append(f"{entry.url}: {exc}")
+                    fail(entry, csaf_ledger.UNREADABLE, str(exc))
+                except feeds.FeedError as exc:
+                    # The provider is failing, so stop, but try other documents first next time.
+                    fail(entry, csaf_ledger.UNREADABLE, str(exc))
+                    raise
+                tally(outcomes)
                 documents += 1
                 cursor = csaf.later_cursor(cursor, entry)
     except feeds.FeedError as exc:
         error = str(exc)
 
-    # An unreadable listing row may be a new or revised advisory; keep the cursor where it was so
-    # the row is read once it becomes readable, whatever timestamp it carries.
+    # The ledger decides what is read next. The cursor only says how far a fully understood listing
+    # was followed, so it does not move past rows that could not be read.
     cursor = cursor if listing_complete else start_cursor
     with session_scope() as session:
         record_source_result(
