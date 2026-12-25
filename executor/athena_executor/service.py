@@ -28,7 +28,6 @@ from athena_executor.runner import Runner, RunResult, RunStatus
 log = structlog.get_logger(__name__)
 
 ACTOR = "executor"
-CONTROL_LOCK_KEY = 0x41544845_4E410001
 ONE_CLICK = 1
 
 PICK_ISSUED = text(
@@ -47,7 +46,6 @@ RECORD_ROW = text(
     "SELECT id, action, target, parameters, dry_run_output, dry_run_digest, state, "
     "claimed_by_grant, finding_id, advisory_revision FROM change_record WHERE id = :id"
 )
-LOCK_CONTROLS_SHARED = text("SELECT pg_advisory_xact_lock_shared(:key)")
 HALTED = text("SELECT halted, reason FROM control_state WHERE id = 1")
 CLAIM_RECORD = text(
     "UPDATE change_record SET state = 'applying', claimed_by_grant = :grant "
@@ -118,6 +116,8 @@ PASS_WATCH = text(
     "UPDATE change_record SET health_state = 'passed' "
     "WHERE id = :id AND state = 'verified' AND health_state = 'watching'"
 )
+CONTROL_LOCK_KEY = 0x41544845_4E410001
+LOCK_CONTROLS_SHARED = text("SELECT pg_advisory_xact_lock_shared(:key)")
 TRY_LOCK = text("SELECT pg_try_advisory_lock(:key)")
 UNLOCK = text("SELECT pg_advisory_unlock(:key)")
 

@@ -235,6 +235,65 @@ def test_a_halt_refuses_once_and_leaves_the_grant_issued_until_resumed(
     assert target.applied == ["first", "second"]
 
 
+def test_a_claim_waits_for_an_uncommitted_halt_and_then_refuses(
+    engine, role_engines, grant_key, grant, change
+):
+    from athena.control import CONTROL_LOCK_KEY
+
+    target = Target()
+    executor = _executor(role_engines, grant_key, ActionRegistry([FaultyNoop(target)]))
+    results: list[Any] = []
+    with engine.connect() as admin:
+        admin.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": CONTROL_LOCK_KEY})
+        admin.execute(text("UPDATE control_state SET halted = true, reason = 'drill'"))
+        worker = threading.Thread(target=lambda: results.append(executor.run_once()))
+        worker.start()
+        worker.join(timeout=0.5)
+        assert worker.is_alive()
+        admin.commit()
+    worker.join(timeout=10)
+
+    assert results[0].result == "halted"
+    assert target.calls == []
+    assert _states(engine, grant, change) == ("issued", None, "approved", None)
+
+
+def test_a_halt_committed_during_an_admitted_apply_does_not_stop_that_apply(
+    engine, role_engines, grant_key, grant, change
+):
+    from athena.control import is_halted, set_halt
+
+    target = Target()
+    hold, entered = threading.Event(), threading.Event()
+    executor = _executor(
+        role_engines, grant_key, ActionRegistry([FaultyNoop(target, hold=hold, entered=entered)])
+    )
+    results: list[Any] = []
+    worker = threading.Thread(target=lambda: results.append(executor.run_once()))
+    worker.start()
+    try:
+        assert entered.wait(10)
+        with Session(engine) as session:
+            session.execute(text("SET LOCAL lock_timeout = '5s'"))
+            set_halt(session, halted=True, reason="late", actor="test")
+            session.commit()
+        with Session(engine) as session:
+            assert is_halted(session)
+        assert _states(engine, grant, change) == ("applying", None, "applying", grant)
+        assert target.calls == ["apply"]
+        assert target.applied == []
+    finally:
+        hold.set()
+        worker.join(10)
+
+    assert not worker.is_alive()
+    assert results[0].record_state == "verified"
+    assert target.calls == ["apply", "verify"]
+    assert target.applied == ["first", "second"]
+    assert _states(engine, grant, change) == ("consumed", "verified", "verified", grant)
+    assert _audit(engine, change) == ["GRANT_CLAIMED", "CHANGE_APPLIED"]
+
+
 def test_an_expired_grant_is_retired_without_a_claim(
     engine, role_engines, grant_key, signer, people, approver, change, clock
 ):

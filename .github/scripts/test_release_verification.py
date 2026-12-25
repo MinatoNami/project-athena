@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -401,14 +402,16 @@ class DeployTests(ShellCase):
         result = self.deploy("--release", "v1.2.3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("core: signature and SLSA provenance verified", result.stdout)
-        self.assertIn(f"ATHENA_CORE_IMAGE=ghcr.io/minatonami/athena-core@{DIGEST}", result.stdout)
-        self.assertIn("-f compose.release.yaml pull", result.stdout)
+        pull = re.search(r"^.*-f compose\.release\.yaml pull (.+)$", result.stdout, re.M)
+        self.assertIsNotNone(pull, result.stdout)
+        for component in ("core", "executor", "web"):
+            image = f"ATHENA_{component.upper()}_IMAGE=ghcr.io/minatonami/athena-{component}@{DIGEST}"
+            self.assertIn(image, pull.group(0))
+        override = (REPO_ROOT / "deploy/compose.release.yaml").read_text(encoding="utf-8")
+        pinned = re.findall(r"^  ([a-z-]+):$", override, re.M)
+        self.assertIn("executor-egress", pinned)
+        self.assertCountEqual(re.findall(r"[a-z-]+", pull.group(1)), pinned)
         self.assertIn("up -d --no-build", result.stdout)
-        self.assertIn(
-            "pull db-bootstrap migrate api worker sandbox-runner scheduler signer "
-            "egress-proxy executor-egress executor web",
-            result.stdout,
-        )
         self.assertNotIn("docker compose build", result.stdout)
         verified = [c for c in self.calls() if c.startswith("cosign verify ")]
         self.assertEqual(len(verified), 3)

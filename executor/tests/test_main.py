@@ -51,6 +51,27 @@ def test_serve_recovers_once_before_claiming_and_retries_database_errors():
         "run_once",
         "watch",
         "run_once",
+        "recover",
+        "watch",
+        "run_once",
+        "watch",
+        "run_once",
+    ]
+
+
+def test_serve_recovers_again_after_a_run_error_before_claiming_more_work():
+    stop = threading.Event()
+    executor = Scripted([OperationalError("SELECT 1", {}, Exception("lost")), None], stop)
+    executor.calls.append("seed")
+
+    serve(executor, poll_interval=0.001, stop=stop)
+
+    assert executor.calls == [
+        "seed",
+        "recover",
+        "watch",
+        "run_once",
+        "recover",
         "watch",
         "run_once",
         "watch",

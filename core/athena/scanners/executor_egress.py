@@ -73,8 +73,12 @@ class GrantEgressLedger:
             found = parameters is not None
         if not found:
             return None
+        # Expiry limits claiming a grant, not carrying it out: egress ends when the grant leaves
+        # `applying` or its accepted rollback stops, which the proxy notices by asking again.
         return RunGrant(
-            run_id=run_id, destinations=grant_destinations(parameters), seconds_left=math.inf
+            run_id=run_id,
+            destinations=grant_destinations(parameters),
+            seconds_left=math.inf,
         )
 
     def connection_opened(
