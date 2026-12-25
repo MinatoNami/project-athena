@@ -87,6 +87,41 @@ def test_redacted_reports_fall_back_to_rule_path_and_entropy_for_deduplication()
     )
 
 
+def test_a_replaced_secret_of_equal_entropy_in_the_same_file_is_still_reported():
+    current, old = _key("Ab1"), _key("bA1")
+    tree = secrets.parse(json.dumps([_hit(current, path="app/.env")]), checkout=CHECKOUT)
+    history = [
+        _hit(current, path="app/.env", commit="c" * 40, date="2026-03-01T10:00:00Z"),
+        _hit(old, path="app/.env", commit="b" * 40, date="2026-02-01T10:00:00Z"),
+    ]
+    [found] = secrets.parse_history(json.dumps(history), checkout=CHECKOUT, working_tree=tree)
+    assert found.detail["secret_hash"] == secrets.secret_hash(old)
+
+
+@pytest.mark.parametrize("redacted", ["tree", "history"])
+def test_a_report_with_one_redacted_side_falls_back_to_the_loose_match(redacted):
+    key = _key("Rs5")
+    tree_hit = _hit(key, path="app/.env")
+    history_hit = _hit(key, path="app/.env", commit="a" * 40)
+    (tree_hit if redacted == "tree" else history_hit)["Secret"] = "REDACTED"  # noqa: S105
+    tree = secrets.parse(json.dumps([tree_hit]), checkout=CHECKOUT)
+    history = json.dumps([history_hit])
+    assert secrets.parse_history(history, checkout=CHECKOUT, working_tree=tree) == []
+
+
+def test_two_secrets_first_exposed_in_one_commit_file_and_entropy_are_two_findings():
+    first, second = _key("Ab1"), _key("bA1")
+    hits = [_hit(k, path="app/.env", commit="b" * 40, date="2026-02-01") for k in (first, second)]
+    found = secrets.parse_history(json.dumps(hits), checkout=CHECKOUT)
+    assert len({o.fingerprint for o in found}) == 2
+    assert len({o.detail["identity_group"] for o in found}) == 2
+
+    tree = secrets.parse(json.dumps([_hit(first, path="app/.env")]), checkout=CHECKOUT)
+    [left] = secrets.parse_history(json.dumps(hits), checkout=CHECKOUT, working_tree=tree)
+    [same] = [o for o in found if o.detail["secret_hash"] == secrets.secret_hash(second)]
+    assert left.fingerprint == same.fingerprint, "identity does not depend on what else is found"
+
+
 def test_one_secret_in_many_commits_is_one_finding_from_its_earliest_commit():
     key = _key("Jk7")
     history = json.dumps(
