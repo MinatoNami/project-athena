@@ -161,7 +161,7 @@ class FakeGitLab:
             return 200, [
                 m
                 for m in self.merges
-                if m["state"] == query.get("state")
+                if query.get("state") in ("all", m["state"])
                 and m["source_branch"] == query.get("source_branch")
             ]
         if method == "POST" and path == "/merge_requests":
@@ -188,7 +188,7 @@ class FakeGitLab:
         if method == "PUT" and (m := re.fullmatch(r"/merge_requests/(\d+)", path)):
             for merge in self.merges:
                 if merge["iid"] == int(m[1]):
-                    if body.get("state_event") == "close":
+                    if body.get("state_event") == "close" and merge["state"] == "opened":
                         merge["state"] = "closed"
                     return 200, merge
             return 404, None

@@ -39,12 +39,16 @@ type serviceParams struct {
 type serviceOp struct {
 	s *Services
 	p serviceParams
+	// The canonical name systemd resolved the requested one to.
+	id string
 }
 
 type unitState struct {
+	ID            string `json:"id,omitempty"`
 	LoadState     string `json:"load_state"`
 	ActiveState   string `json:"active_state"`
 	UnitFileState string `json:"unit_file_state"`
+	names         []string
 }
 
 func (s *Services) Prepare(_ string, raw json.RawMessage) (Operation, error) {
@@ -76,12 +80,42 @@ func (o *serviceOp) Preflight() error {
 	if o.s.protected(o.p.Unit) {
 		return refuse("%s is on the protected list and cannot be stopped", o.p.Unit)
 	}
+	id, err := o.identify()
+	if err != nil {
+		return err
+	}
+	o.id = id
 	return nil
 }
 
-func (o *serviceOp) state() (unitState, error) {
+// systemctl follows aliases, so an allowed name can stand for a protected unit.
+// Every name systemd knows the unit by has to be allowed.
+func (o *serviceOp) identify() (string, error) {
+	st, err := o.state(o.p.Unit)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve %s: %w", o.p.Unit, err)
+	}
+	if !unitPattern.MatchString(st.ID) || len(st.names) == 0 {
+		return "", refuse("systemd did not say which unit %s is", o.p.Unit)
+	}
+	for _, name := range append([]string{st.ID}, st.names...) {
+		if o.s.protected(name) {
+			return "", refuse("%s is %s, which is on the protected list and cannot be stopped", o.p.Unit, name)
+		}
+	}
+	return st.ID, nil
+}
+
+func (o *serviceOp) unit(before unitState) string {
+	if before.ID != "" {
+		return before.ID
+	}
+	return o.p.Unit
+}
+
+func (o *serviceOp) state(unit string) (unitState, error) {
 	out, err := o.s.Run.Run("systemctl", "show",
-		"--property=LoadState,ActiveState,UnitFileState", "--", o.p.Unit)
+		"--property=Id,Names,LoadState,ActiveState,UnitFileState", "--", unit)
 	if err != nil {
 		return unitState{}, err
 	}
@@ -92,6 +126,10 @@ func (o *serviceOp) state() (unitState, error) {
 			continue
 		}
 		switch key {
+		case "Id":
+			st.ID = value
+		case "Names":
+			st.names = strings.Fields(value)
 		case "LoadState":
 			st.LoadState = value
 		case "ActiveState":
@@ -104,7 +142,7 @@ func (o *serviceOp) state() (unitState, error) {
 }
 
 func (o *serviceOp) Snapshot() (json.RawMessage, error) {
-	st, err := o.state()
+	st, err := o.state(o.id)
 	if err != nil {
 		return nil, err
 	}
@@ -115,19 +153,30 @@ func (o *serviceOp) Snapshot() (json.RawMessage, error) {
 }
 
 func (o *serviceOp) Apply() error {
-	if _, err := o.s.Run.Run("systemctl", "stop", "--", o.p.Unit); err != nil {
+	id, err := o.identify()
+	if err != nil {
+		return err
+	}
+	if id != o.id {
+		return refuse("%s now means %s, not %s", o.p.Unit, id, o.id)
+	}
+	if _, err := o.s.Run.Run("systemctl", "stop", "--", o.id); err != nil {
 		return err
 	}
 	if o.p.Disable {
-		if _, err := o.s.Run.Run("systemctl", "disable", "--", o.p.Unit); err != nil {
+		if _, err := o.s.Run.Run("systemctl", "disable", "--", o.id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (o *serviceOp) Verify() (bool, error) {
-	st, err := o.state()
+func (o *serviceOp) Verify(snapshot json.RawMessage) (bool, error) {
+	var before unitState
+	if err := json.Unmarshal(snapshot, &before); err != nil {
+		return false, fmt.Errorf("the unit snapshot is unreadable: %w", err)
+	}
+	st, err := o.state(o.unit(before))
 	if err != nil {
 		return false, err
 	}
@@ -145,25 +194,26 @@ func (o *serviceOp) Rollback(snapshot json.RawMessage) error {
 	if err := json.Unmarshal(snapshot, &before); err != nil {
 		return fmt.Errorf("the unit snapshot is unreadable: %w", err)
 	}
+	unit := o.unit(before)
 	if o.p.Disable && before.UnitFileState == "enabled" {
-		if _, err := o.s.Run.Run("systemctl", "enable", "--", o.p.Unit); err != nil {
+		if _, err := o.s.Run.Run("systemctl", "enable", "--", unit); err != nil {
 			return err
 		}
 	}
 	if before.ActiveState == "active" {
-		if _, err := o.s.Run.Run("systemctl", "start", "--", o.p.Unit); err != nil {
+		if _, err := o.s.Run.Run("systemctl", "start", "--", unit); err != nil {
 			return err
 		}
 	}
-	after, err := o.state()
+	after, err := o.state(unit)
 	if err != nil {
 		return err
 	}
 	if before.ActiveState == "active" && after.ActiveState != "active" {
-		return fmt.Errorf("%s did not return to active", o.p.Unit)
+		return fmt.Errorf("%s did not return to active", unit)
 	}
 	if o.p.Disable && before.UnitFileState == "enabled" && after.UnitFileState != "enabled" {
-		return fmt.Errorf("%s did not return to enabled", o.p.Unit)
+		return fmt.Errorf("%s did not return to enabled", unit)
 	}
 	return nil
 }

@@ -345,8 +345,13 @@ def test_a_negative_noop_window_is_refused():
         NoopAction(health_window=timedelta(seconds=-1))
 
 
-def test_opening_a_pull_request_declares_no_health_window():
+def test_opening_a_pull_request_declares_a_rollback_window():
     from athena_executor.actions.forge import OpenPullRequest
+    from athena_executor.config import ExecutorSettings
 
-    action = default_registry().get(OpenPullRequest.name)
-    assert action.health_window == timedelta(0)
+    assert default_registry().get(OpenPullRequest.name).health_window == timedelta(hours=1)
+    settings = ExecutorSettings(forge_rollback_window_seconds=60)
+    registry = default_registry(forge_rollback_window=settings.forge_rollback_window)
+    assert registry.get(OpenPullRequest.name).health_window == timedelta(minutes=1)
+    with pytest.raises(ValueError):
+        ExecutorSettings(forge_rollback_window_seconds=0)

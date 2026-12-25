@@ -268,7 +268,7 @@ Extension patterns used below:
 
 **1.5 Outbound notifications and ticketing.** Add Slack, Telegram, email and webhook channels to `core/athena/notify/service.py`, which is in-app only today, so approvers are reached. Add ticket creation through a connector. Messages carry ids and links only, never secrets or untrusted text.
 
-**Status, 21 December 2026:** **Done:** a13ab11, be442ae, 9cc5e85, ec2ec6d, 8977620. Slack, Telegram, email, signed-webhook, Jira and ServiceNow channels with sealed secrets, external ticket ids recorded in `ticket_link` (migration 0040), digests on outbound channels, DNS-pinned https egress that refuses private addresses, an ids-only message builder, and approver notifications for new proposals. Open: a network-layer egress allowlist for notifications.
+**Status, 21 December 2026:** **Done:** a13ab11, be442ae, 9cc5e85, ec2ec6d, 8977620. Slack, Telegram, email, signed-webhook, Jira and ServiceNow channels with sealed secrets, external ticket ids recorded in `ticket_link` (migration 0040), digests on outbound channels, DNS-pinned https egress that refuses private addresses, an ids-only message builder, and approver notifications for new proposals. A partly refused email keeps the recipients the server deferred in `notification_delivery.undelivered_recipients` (migration 0030) and retries only those; permanently refused ones are noted in `last_error`. Open: a network-layer egress allowlist for notifications.
 
 ### Phase 2: Identify breadth, low risk (in parallel with Phase 1)
 

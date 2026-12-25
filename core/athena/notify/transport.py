@@ -43,6 +43,13 @@ class Reply:
     data: bytes
 
 
+@dataclass(frozen=True)
+class MailOutcome:
+    accepted: tuple[str, ...]
+    deferred: tuple[str, ...] = ()
+    refused: tuple[str, ...] = ()
+
+
 class Transport(Protocol):
     def post(self, *, host: str, url: str, body: bytes, headers: dict[str, str]) -> int: ...
 
@@ -50,7 +57,16 @@ class Transport(Protocol):
         self, *, method: str, host: str, url: str, body: bytes | None, headers: dict[str, str]
     ) -> Reply: ...
 
-    def send_mail(self, mail: MailEnvelope) -> None: ...
+    def send_mail(self, mail: MailEnvelope) -> MailOutcome | None: ...
+
+
+def mail_outcome(recipients: tuple[str, ...], refused: dict[str, tuple[int, bytes]]) -> MailOutcome:
+    transient = {r for r, (code, _) in refused.items() if 400 <= int(code) < 500}
+    return MailOutcome(
+        accepted=tuple(r for r in recipients if r not in refused),
+        deferred=tuple(r for r in recipients if r in transient),
+        refused=tuple(r for r in recipients if r in refused and r not in transient),
+    )
 
 
 Resolver = Callable[[str, int], list[str]]
@@ -144,7 +160,9 @@ def _https_connector(address: str, host: str, port: int, timeout: float) -> Any:
     )
 
 
-def _smtp_mailer(mail: MailEnvelope, address: str, timeout: float) -> Any:
+def _smtp_mailer(
+    mail: MailEnvelope, address: str, timeout: float
+) -> dict[str, tuple[int, bytes]]:
     context = ssl.create_default_context()
     message = EmailMessage()
     message["From"] = mail.sender
@@ -162,7 +180,7 @@ def _smtp_mailer(mail: MailEnvelope, address: str, timeout: float) -> Any:
             client.starttls(context=context)
         if mail.username:
             client.login(mail.username, mail.password or "")
-        client.send_message(message)
+        return client.send_message(message)
 
 
 class StdlibTransport:
@@ -215,15 +233,25 @@ class StdlibTransport:
             data = b""
         return Reply(status=status, data=data)
 
-    def send_mail(self, mail: MailEnvelope) -> None:
+    def send_mail(self, mail: MailEnvelope) -> MailOutcome:
         address = resolve_public(mail.host, mail.port, self._resolve)
         timeout = get_settings().notify_delivery_timeout_seconds
         try:
-            self._mail(mail, address, timeout)
+            refused = self._mail(mail, address, timeout) or {}
         except EgressRefused:
             raise
+        except smtplib.SMTPRecipientsRefused as exc:
+            # smtplib aborts before DATA, so nothing was delivered: only explicit
+            # 5xx refusals are permanent, everything else is retried.
+            permanent = {r for r, (code, _) in exc.recipients.items() if int(code) >= 500}
+            return MailOutcome(
+                accepted=(),
+                deferred=tuple(r for r in mail.recipients if r not in permanent),
+                refused=tuple(r for r in mail.recipients if r in permanent),
+            )
         except Exception as exc:
             raise DeliveryError(f"smtp delivery failed ({type(exc).__name__})") from None
+        return mail_outcome(mail.recipients, refused)
 
 
 _transport: Transport | None = None

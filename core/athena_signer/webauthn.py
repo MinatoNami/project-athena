@@ -27,6 +27,7 @@ FLAG_EXTENSIONS = 0x80
 MAX_CLIENT_DATA = 4096
 MAX_AUTHENTICATOR_DATA = 4096
 MAX_CREDENTIAL_ID = 1023
+MIN_RSA_BITS = 2048
 
 
 class WebAuthnError(ValueError):
@@ -175,11 +176,12 @@ def cose_to_public_key(cose: Mapping[int, Any]) -> tuple[bytes, int]:
             n, e = cose.get(-1), cose.get(-2)
             if kty != 3 or not isinstance(n, bytes) or not isinstance(e, bytes):
                 raise WebAuthnError("RS256 keys must be RSA")
-            if len(n) < 256:
-                raise WebAuthnError("RS256 keys must be at least 2048 bits")
-            key = rsa.RSAPublicNumbers(
-                int.from_bytes(e, "big"), int.from_bytes(n, "big")
-            ).public_key()
+            if n[:1] == b"\x00" or e[:1] == b"\x00":
+                raise WebAuthnError("RS256 key integers must not have leading zeros")
+            modulus = int.from_bytes(n, "big")
+            if modulus.bit_length() < MIN_RSA_BITS:
+                raise WebAuthnError(f"RS256 keys must be at least {MIN_RSA_BITS} bits")
+            key = rsa.RSAPublicNumbers(int.from_bytes(e, "big"), modulus).public_key()
     except ValueError as exc:
         if isinstance(exc, WebAuthnError):
             raise

@@ -10,6 +10,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from athena_executor.actions.base import ActionRequest
 from athena_executor.actions.host import HostAction, NodeHostActions, host_plan
 from athena_executor.canonical import canonical_json
 from athena_executor.credentials import (
@@ -49,6 +50,9 @@ class FakeNodes:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    def probe(self, grant: VerifiedGrant) -> dict[str, Any]:
+        return self.exchange(grant, "verify")
 
 
 def grant(
@@ -259,3 +263,54 @@ def test_an_indicator_block_runs_through_the_helper_with_the_delegating_action()
     )
     assert runner.run(signed).status is RunStatus.ROLLED_BACK
     assert nodes.ops == ["apply", "rollback"]
+
+
+def _watched(action: str, nodes: FakeNodes) -> tuple[Runner, VerifiedGrant, Any]:
+    from athena_executor.registry import default_registry
+
+    registry = default_registry(host=NodeHostActions())
+    signed = grant() if action == ACTION else _indicator_grant()
+    plan = registry.get(action).plan(ActionRequest(signed.target, signed.parameters))
+    signed = VerifiedGrant(**{**signed.__dict__, "dry_run_hash": plan_digest(plan)})
+    return Runner(registry, context_factory(nodes=nodes)), signed, plan
+
+
+@pytest.mark.parametrize("action", [ACTION, "indicator.block"])
+def test_a_verified_host_change_can_be_watched_and_rolled_back(action):
+    nodes = FakeNodes(
+        {
+            "apply": [{"status": "verified"}],
+            "verify": [
+                {"status": "verified"},
+                {"status": "drifted"},
+                {"status": "refused"},
+                {"status": "unavailable"},
+                NodeUnavailable("no result"),
+            ],
+            "rollback": [{"status": "rolled_back"}],
+        }
+    )
+    runner, signed, plan = _watched(action, nodes)
+
+    applied = runner.run(signed)
+    assert applied.status is RunStatus.VERIFIED
+    assert applied.health_window == timedelta(hours=1)
+    assert runner.health_interval(action) == timedelta(minutes=5)
+    answers = [runner.check_health(signed, plan) for _ in range(5)]
+    assert answers == [True, False, False, None, None]
+    undone = runner.roll_back(signed, plan, "a person requested a rollback")
+    assert undone.status is RunStatus.ROLLED_BACK
+    assert nodes.ops == ["apply", *["verify"] * 5, "rollback"]
+
+
+def test_every_host_action_offers_a_rollback_window():
+    from athena_executor.actions.helper_plans import SPECS
+    from athena_executor.registry import default_registry
+
+    registry = default_registry(
+        host=NodeHostActions(), host_health_window=timedelta(minutes=20)
+    )
+    for name in [*SPECS, "indicator.block"]:
+        assert registry.get(name).health_window == timedelta(minutes=20)
+    with pytest.raises(ValueError, match="rollback window"):
+        HostAction(ACTION, health_window=timedelta(0))

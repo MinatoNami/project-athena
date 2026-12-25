@@ -19,10 +19,12 @@ const usage = `athena-helper — Athena's privileged node helper
 
   athena-helper serve [--config /etc/athena-helper/helper.json]
   athena-helper check [--config /etc/athena-helper/helper.json]
+  athena-helper validate --config FILE --grant-public-key FILE [--node-state FILE]
   athena-helper version
 
 The helper performs one fixed verb per granted action, verifies every grant
-itself and listens only on a local unix socket for the node agent.
+itself and listens only on a local unix socket for the node agent. validate
+checks files before they are installed and writes nothing.
 `
 
 func main() {
@@ -48,6 +50,16 @@ func main() {
 		}
 		if err := serve(h, cfg); err != nil {
 			slog.Error("helper failed", "error", err)
+			os.Exit(1)
+		}
+	case "validate":
+		fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
+		config := fs.String("config", "", "helper config file to validate")
+		grantKey := fs.String("grant-public-key", "", "grant public key file to validate")
+		state := fs.String("node-state", helper.DefaultConfig().NodeState, "node identity, if enrolled")
+		_ = fs.Parse(os.Args[2:])
+		if err := helper.ValidateInstall(*config, *grantKey, *state); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	case "version":

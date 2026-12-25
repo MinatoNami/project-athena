@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -317,7 +318,7 @@ class VerifyTests(ShellCase):
         self.assertIn("'gh' is not installed", result.stderr)
 
 
-class InstallNodeTests(ShellCase):
+class NodeInstallCase(ShellCase):
     def setUp(self):
         super().setUp()
         self.binary = self.dir / "athena-node"
@@ -332,6 +333,8 @@ class InstallNodeTests(ShellCase):
         if os.geteuid() != 0:
             self.assertIn("run as root", result.stderr)
 
+
+class InstallNodeTests(NodeInstallCase):
     def test_signed_binary_is_verified_before_install(self):
         self.stub("cosign")
         result = self.install("--release-tag", "v1.2.3")
@@ -382,6 +385,91 @@ class InstallNodeTests(ShellCase):
         self.assertIn("needs a reason", result.stderr)
 
 
+HELPER_STUB = """#!/usr/bin/env bash
+printf 'helper %s\\n' "$*" >> "$STUB_LOG"
+while [[ $# -gt 0 ]]; do
+    [[ "$1" == --config ]] && printf 'config %s\\n' "$(cat "$2")" >> "$STUB_LOG"
+    shift
+done
+exit "${STUB_EXIT_HELPER:-0}"
+"""
+
+
+class InstallHelperTests(NodeInstallCase):
+    """The host is first changed after the root check, so a refusal that never
+    reaches it has changed nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.helper = self.dir / "athena-helper-linux-amd64"
+        self.helper.write_text(HELPER_STUB)
+        self.helper_bundle = self.dir / "athena-helper-linux-amd64.sigstore.json"
+        self.helper_bundle.write_text("{}")
+        self.key = self.dir / "grant.pub"
+        self.key.write_text("key")
+
+    def install(self, *args, **env):
+        return super().install(
+            "--with-helper", "--helper-binary", str(self.helper),
+            "--grant-public-key", str(self.key), *args, **env,
+        )
+
+    def assert_nothing_changed(self, result, code=1):
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertNotIn("run as root", result.stderr)
+        self.assertNotIn("created service account", result.stdout)
+
+    def test_both_binaries_are_verified_against_the_release_identity(self):
+        self.stub("cosign")
+        result = self.install("--release-tag", "v1.2.3")
+        verified = [c for c in self.calls() if c.startswith("cosign verify-blob")]
+        self.assertEqual(len(verified), 2, verified)
+        self.assertTrue(all(SIGNER in c for c in verified))
+        self.assertIn(f"--bundle {self.helper_bundle}", verified[1])
+        self.assert_reached_install(result)
+
+    def test_an_unsigned_helper_changes_nothing(self):
+        cosign = self.bin / "cosign"
+        cosign.write_text('#!/usr/bin/env bash\n[[ "$*" != *athena-helper* ]]\n')
+        cosign.chmod(0o755)
+        result = self.install()
+        self.assertIn("refusing to install " + str(self.helper), result.stderr)
+        self.assert_nothing_changed(result)
+        self.assertFalse(any(c.startswith("helper ") for c in self.calls()))
+
+    def test_a_skip_is_logged_for_each_binary(self):
+        result = self.install("--skip-verify", "air-gapped site")
+        logged = [c for c in self.calls() if c.startswith("logger ")]
+        self.assertEqual(len(logged), 2, logged)
+        self.assert_reached_install(result)
+
+    def test_a_missing_helper_bundle_changes_nothing(self):
+        self.stub("cosign")
+        self.helper_bundle.unlink()
+        result = self.install()
+        self.assertIn("signature bundle", result.stderr)
+        self.assert_nothing_changed(result)
+
+    def test_a_grant_key_or_config_the_helper_refuses_changes_nothing(self):
+        self.stub("cosign")
+        result = self.install(STUB_EXIT_HELPER="1")
+        self.assertIn("refused its grant key or configuration", result.stderr)
+        self.assert_nothing_changed(result)
+
+    def test_a_malformed_action_changes_nothing(self):
+        self.stub("cosign")
+        result = self.install("--helper-actions", "host.service_stop,rm -rf")
+        self.assertIn("bad helper action", result.stderr)
+        self.assert_nothing_changed(result, code=2)
+
+    def test_the_staged_config_holds_the_chosen_actions(self):
+        self.stub("cosign")
+        self.install("--helper-actions", "host.service_stop,indicator.block")
+        self.assertIn('config {"actions":["host.service_stop","indicator.block"]}', self.calls())
+        self.install()
+        self.assertIn("config {}", self.calls())
+
+
 class DeployTests(ShellCase):
     def deploy(self, *args, **env):
         return self.run_script(DEPLOY, "--host", "box.test", "--yes", "--dry-run", "--allow-dirty", *args, **env)
@@ -401,8 +489,15 @@ class DeployTests(ShellCase):
         result = self.deploy("--release", "v1.2.3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("core: signature and SLSA provenance verified", result.stdout)
-        self.assertIn(f"ATHENA_CORE_IMAGE=ghcr.io/minatonami/athena-core@{DIGEST}", result.stdout)
-        self.assertIn("-f compose.release.yaml pull", result.stdout)
+        pull = re.search(r"^.*-f compose\.release\.yaml pull (.+)$", result.stdout, re.M)
+        self.assertIsNotNone(pull, result.stdout)
+        for component in ("core", "executor", "web"):
+            image = f"ATHENA_{component.upper()}_IMAGE=ghcr.io/minatonami/athena-{component}@{DIGEST}"
+            self.assertIn(image, pull.group(0))
+        override = (REPO_ROOT / "deploy/compose.release.yaml").read_text(encoding="utf-8")
+        pinned = re.findall(r"^  ([a-z-]+):$", override, re.M)
+        self.assertIn("executor-egress", pinned)
+        self.assertCountEqual(re.findall(r"[a-z-]+", pull.group(1)), pinned)
         self.assertIn("up -d --no-build", result.stdout)
         self.assertNotIn("docker compose build", result.stdout)
         verified = [c for c in self.calls() if c.startswith("cosign verify ")]

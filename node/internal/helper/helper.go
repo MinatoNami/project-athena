@@ -122,14 +122,14 @@ func (h *Helper) Handle(req Request) Response {
 }
 
 func (h *Helper) apply(resp Response, grant *Grant, op Operation, now time.Time) Response {
+	if entry := h.Store.Entry(grant.GrantID); entry != nil {
+		return h.reapply(resp, grant, op, entry)
+	}
 	if h.Store.Revoked(grant.GrantID) {
 		return refusal(resp, refuse("grant %s has been revoked", grant.GrantID))
 	}
 	if err := grant.CheckTime(now, h.skew(), h.lifetime()); err != nil {
 		return refusal(resp, err)
-	}
-	if entry := h.Store.Entry(grant.GrantID); entry != nil {
-		return refusal(resp, refuse("grant %s was already handled (%s)", grant.GrantID, entry.State))
 	}
 	if err := h.Store.ConsumeNonce(grant.Nonce, grant.Expires, now, h.skew()); err != nil {
 		return refusal(resp, err)
@@ -157,7 +157,7 @@ func (h *Helper) apply(resp Response, grant *Grant, op Operation, now time.Time)
 		return h.compensate(resp, grant, op, entry, "apply failed: "+err.Error())
 	}
 	resp.Steps = append(resp.Steps, "verify")
-	verified, err := op.Verify()
+	verified, err := op.Verify(snapshot)
 	if err != nil || !verified {
 		reason := "verify failed"
 		if err != nil {
@@ -170,6 +170,22 @@ func (h *Helper) apply(resp Response, grant *Grant, op Operation, now time.Time)
 		return h.compensate(resp, grant, op, entry, "cannot journal the applied state: "+err.Error())
 	}
 	resp.Status = StatusVerified
+	return resp
+}
+
+// Core delivers a grant again when the answer to an earlier delivery was lost.
+// Refusing would tell the executor that nothing is on the host, so the helper
+// reports what its journal and the host say and never runs the change twice.
+func (h *Helper) reapply(resp Response, grant *Grant, op Operation, entry *JournalEntry) Response {
+	handled := fmt.Sprintf("grant %s was already handled (%s)", grant.GrantID, entry.State)
+	if entry.State == JournalCancelled {
+		return refusal(resp, refuse("%s", handled))
+	}
+	resp = h.verify(resp, grant, op)
+	if resp.Reason != "" {
+		handled += ": " + resp.Reason
+	}
+	resp.Reason = handled
 	return resp
 }
 
@@ -209,7 +225,7 @@ func (h *Helper) verify(resp Response, grant *Grant, op Operation) Response {
 		return resp
 	}
 	resp.Steps = append(resp.Steps, "verify")
-	verified, err := op.Verify()
+	verified, err := op.Verify(entry.Snapshot)
 	if err != nil || !verified {
 		resp.Status = StatusDrifted
 		if err != nil {

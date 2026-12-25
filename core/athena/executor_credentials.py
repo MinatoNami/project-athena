@@ -5,7 +5,9 @@ import binascii
 import hashlib
 import re
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -29,10 +31,42 @@ INSERT = text(
     "INSERT INTO executor_credential (name, key_id, sealed, submitted_by) "
     "VALUES (:name, :key_id, :sealed, :submitted_by)"
 )
+LATEST_REVISION = text(
+    "SELECT revision FROM executor_credential WHERE name = :name ORDER BY id DESC LIMIT 1"
+)
+KNOWN_REVISION = text(
+    "SELECT 1 FROM executor_credential WHERE name = :name AND revision = :revision LIMIT 1"
+)
 
 
 class SealingError(ValueError):
     pass
+
+
+def revision_of(sealed: bytes) -> str:
+    return hashlib.sha256(sealed).hexdigest()
+
+
+def pin_revisions(session: Session, parameters: Mapping[str, Any]) -> dict[str, Any]:
+    """Name the sealed value each credential means now, so a later one cannot replace it."""
+    names = parameters.get("credentials")
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        return dict(parameters)
+    given = parameters.get("credential_revisions", {})
+    if not isinstance(given, Mapping):
+        return dict(parameters)
+    pinned = dict(given)
+    for name in names:
+        if name in pinned:
+            known = session.execute(KNOWN_REVISION, {"name": name, "revision": str(pinned[name])})
+            if known.first() is None:
+                raise SealingError(f"credential {name} has no such revision")
+            continue
+        latest = session.execute(LATEST_REVISION, {"name": name}).scalar_one_or_none()
+        if latest is None:
+            raise SealingError(f"no credential named {name} has been submitted")
+        pinned[name] = latest
+    return {**parameters, "credential_revisions": pinned}
 
 
 def key_id(public_key: bytes) -> bytes:

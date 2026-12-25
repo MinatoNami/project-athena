@@ -30,7 +30,7 @@ type Operation interface {
 	Preflight() error
 	Snapshot() (json.RawMessage, error)
 	Apply() error
-	Verify() (bool, error)
+	Verify(snapshot json.RawMessage) (bool, error)
 	Rollback(snapshot json.RawMessage) error
 }
 

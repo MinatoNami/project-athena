@@ -63,11 +63,13 @@ The agent never changes the host. Host actions run in a separate binary, `athena
 
 ```
 sudo ./install-node.sh --core https://athena.example --token <token> \
-    --with-helper --helper-binary ./athena-helper \
+    --with-helper --helper-binary ./athena-helper-linux-amd64 \
     --grant-public-key ./grant.pub \
     --helper-actions host.firewall_block,indicator.block,host.service_stop
 ```
 
+- Each release publishes `athena-helper-linux-amd64` and `athena-helper-linux-arm64` with their `.sigstore.json` bundles, signed by the same release identity as the agent. Keep the bundle next to the binary, or pass `--helper-bundle`.
+- The installer stages and checks both binaries, the grant key and the helper configuration before it changes the host. On a first enrolment, the check that the grant key differs from the node-task key runs once core has returned that key, and still before any helper file is installed.
 - `--grant-public-key` is the **signer's grant public key** (raw 32 bytes or base64). The helper refuses to start if it equals the node-task key core signs tasks with.
 - `--helper-actions` limits which actions the helper accepts; without it every action below is enabled. The list is written to `/etc/athena-helper/helper.json`.
 - The helper has its own unit (`athena-helper.service`), runs as root with a reduced capability bounding set, and listens only on `/run/athena-helper/helper.sock` (mode 0660, group `athena-node`). It has no shell and runs only allowlisted absolute binaries with fixed arguments.
@@ -75,9 +77,9 @@ sudo ./install-node.sh --core https://athena.example --token <token> \
 | Action | What the helper does | Refuses | Inverse |
 |---|---|---|---|
 | `host.firewall_block`, `indicator.block` | adds a `drop` rule to its own nftables table `inet athena_helper` (`input`, `output` or both) | Athena's core host (from the agent's core URL, resolved at apply time; fail closed), extra `protected_hosts`, loopback, networks wider than /8 or /16 | deletes the rule by handle |
-| `host.service_stop` | `systemctl stop` and optionally `disable` | sshd/ssh, the agent, the helper, docker, containerd, dbus, polkit, networking, `systemd-*`, `getty@*`, extra `protected_units` | `enable` and `start` back to the snapshot |
+| `host.service_stop` | `systemctl stop` and optionally `disable` | sshd/ssh, the agent, the helper, docker, containerd, dbus, polkit, networking, `systemd-*`, `getty@*`, extra `protected_units`, and any alias of these | `enable` and `start` back to the snapshot |
 | `host.container_isolate` | disconnects the container from every network via the Docker API socket | containers named `athena*`, compose project `athena`, `org.athena.*` labels, host-network containers, extra `protected_containers` | reconnects each network with its aliases and IPAM config |
 | `host.package_pin` | `apt-get install pkg=ver` and `apt-mark hold`, or `dnf -y install pkg-ver` | packages that are not installed | unhold, and reinstall the previous version only if the grant says `reinstall_previous` |
 | `sensor.policy_apply`, `sensor.policy_remove` | writes the grant's Tetragon TracingPolicy, after checking its SHA-256 content hash, to `/etc/tetragon/tetragon.tp.d/athena-<name>.yaml` (mode 0600) and loads it with `tetra tracingpolicy add <file>`; remove runs `tetra tracingpolicy delete <name>` and deletes the file | a hash that does not match the document, namespaced policies, enforcing actions in `observe` mode, uprobe `Override` always, actions Athena does not support, a loaded policy of the same name that Athena did not write, (apply) a file on disk whose hash is not the one the grant's `replaces` names, or any file when `replaces` is null, and (remove) a file on disk that is not the named version | restores the snapshot: the previous file and loaded state |
 
-Every grant is verified by the helper itself: signature against the pinned key, `key_id`, `target` equal to `node:<this node>`, a 15-minute maximum lifetime, expiry, a nonce cache persisted in `/var/lib/athena-helper/state.json`, and the revocation list the agent fetches from core just before each delivery. The helper snapshots before applying, verifies afterwards, and rolls back with the inverse when verification fails; its journal lets the executor ask for a verify or rollback later, even after the grant has expired. Results travel back signed by the node's enrolment key.
+Every grant is verified by the helper itself: signature against the pinned key, `key_id`, `target` equal to `node:<this node>`, a 15-minute maximum lifetime, expiry, a nonce cache persisted in `/var/lib/athena-helper/state.json`, and the revocation list the agent fetches from core just before each delivery. The helper snapshots before applying, verifies afterwards, and rolls back with the inverse when verification fails; its journal lets the executor ask for a verify or rollback later, even after the grant has expired. A grant that is delivered again is never applied twice: the helper reports its journaled and observed state, and the agent resends a result that core has not accepted yet. Results travel back signed by the node's enrolment key.

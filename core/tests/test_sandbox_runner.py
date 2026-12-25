@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import uuid
 from types import SimpleNamespace
@@ -36,6 +37,7 @@ from athena.scanners.sandbox import (
     SandboxError,
     SandboxResult,
     SandboxSpec,
+    docker_arguments,
     run_sandboxed,
 )
 from athena.scanners.sandbox_runner import SandboxRunner, build_server
@@ -44,6 +46,7 @@ SECRET = b"s" * 48
 SETTINGS = Settings()
 GIT = SETTINGS.git_image
 SYFT = SETTINGS.syft_image
+JOB = "checkout-0123456789ab"
 
 
 class MemoryLedger:
@@ -52,7 +55,12 @@ class MemoryLedger:
 
     def open_run(self, allowlist, *, image, timeout):
         run_id = uuid.uuid4()
-        self.runs[run_id] = {"allowlist": allowlist, "image": image, "outcome": None}
+        self.runs[run_id] = {
+            "allowlist": allowlist,
+            "image": image,
+            "timeout": timeout,
+            "outcome": None,
+        }
         return run_id
 
     def close_run(self, run_id, *, exit_code, outcome):
@@ -62,7 +70,11 @@ class MemoryLedger:
         run = self.runs.get(run_id)
         if run is None:
             return None
-        return RunGrant(run_id=run_id, destinations=run["allowlist"].destinations)
+        return RunGrant(
+            run_id=run_id,
+            destinations=run["allowlist"].destinations,
+            seconds_left=run["timeout"],
+        )
 
     def connection_opened(self, **_fields):
         return None
@@ -168,22 +180,61 @@ def test_the_runner_refuses_fields_that_widen_the_sandbox(field, value):
 @pytest.mark.parametrize(
     "mount",
     [
-        {"volume": "/var/run/docker.sock", "target": "/sock", "read_only": True},
-        {"volume": "/", "target": "/host", "read_only": True},
-        {"volume": "/etc", "target": "/work", "read_only": True},
-        {"volume": "./work", "target": "/work", "read_only": True},
-        {"volume": "athena-db", "target": "/work", "read_only": True},
-        {"volume": "athena-work", "target": "/etc", "read_only": True},
-        {"volume": "athena-work", "target": "/proc", "read_only": True},
-        {"volume": "athena-work", "target": "/work/../etc", "read_only": True},
-        {"volume": "athena-work", "target": "/work", "read_only": "no"},
-        {"volume": "athena-work", "target": "/work", "read_only": True, "propagation": "shared"},
-        {"volume": "athena-work", "target": "/work"},
+        {"volume": "/var/run/docker.sock", "target": "/sock", "read_only": True, "subpath": None},
+        {"volume": "/", "target": "/host", "read_only": True, "subpath": None},
+        {"volume": "/etc", "target": "/work", "read_only": True, "subpath": None},
+        {"volume": "./work", "target": "/work", "read_only": True, "subpath": None},
+        {"volume": "athena-db", "target": "/work", "read_only": True, "subpath": None},
+        {"volume": "athena-work", "target": "/etc", "read_only": True, "subpath": None},
+        {"volume": "athena-work", "target": "/proc", "read_only": True, "subpath": None},
+        {"volume": "athena-work", "target": "/work/../etc", "read_only": True, "subpath": None},
+        {"volume": "athena-work", "target": "/work", "read_only": "no", "subpath": None},
+        {
+            "volume": "athena-work",
+            "target": "/work",
+            "read_only": True,
+            "subpath": None,
+            "propagation": "shared",
+        },
+        {"volume": "athena-work", "target": "/work", "subpath": None},
+        {"volume": "athena-work", "target": "/work", "read_only": True},
+        {"volume": "athena-work", "target": "/work", "read_only": False, "subpath": JOB},
+        {"volume": "athena-work", "target": "/etc", "read_only": False, "subpath": JOB},
+        {"volume": "athena-work", "target": f"/work/{JOB}", "read_only": False, "subpath": None},
+        {"volume": "athena-work", "target": "/work/..", "read_only": False, "subpath": ".."},
+        {"volume": "athena-work", "target": "/work/.", "read_only": False, "subpath": "."},
+        {"volume": "athena-work", "target": "/work/", "read_only": False, "subpath": ""},
+        {
+            "volume": "athena-work",
+            "target": f"/work/{JOB},readonly",
+            "read_only": False,
+            "subpath": f"{JOB},readonly",
+        },
+        {"volume": "athena-db", "target": f"/work/{JOB}", "read_only": True, "subpath": JOB},
     ],
 )
 def test_the_runner_refuses_host_and_foreign_mounts(mount):
     with pytest.raises(SpecRefused):
         spec_from_wire(_wire(mounts=[mount]), SETTINGS)
+
+
+def test_a_job_directory_mount_reaches_docker_as_a_volume_subpath():
+    spec = SandboxSpec(
+        image=GIT,
+        command=["status"],
+        mounts=[
+            Mount("athena-work", f"/work/{JOB}", read_only=True, subpath=JOB),
+            Mount("athena-work", f"/work/{JOB}-deps", read_only=False, subpath=f"{JOB}-deps"),
+        ],
+    )
+    received = spec_from_wire(spec_to_wire(spec, SETTINGS), SETTINGS)
+    assert received == spec
+    args = docker_arguments(received, name="athena-sandbox-x", network="none")
+    assert "-v" not in args
+    assert [args[i + 1] for i, a in enumerate(args) if a == "--mount"] == [
+        f"type=volume,source=athena-work,target=/work/{JOB},volume-subpath={JOB},readonly",
+        f"type=volume,source=athena-work,target=/work/{JOB}-deps,volume-subpath={JOB}-deps",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -622,3 +673,83 @@ def test_the_live_runner_refuses_oversized_bodies(live_runner):
     with httpx.Client(base_url=live_runner.url) as http:
         response = http.post(RUN_PATH, content=b"x" * (1024 * 1024 + 1))
     assert response.status_code == 413
+
+
+class HangingDocker:
+    """`docker run` blocks until `docker rm` names its container, as the real CLI does."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.removed = threading.Event()
+        self.ran: list[str] = []
+        self.removals: list[str] = []
+
+    def __call__(self, args, **_kwargs):
+        if args[:2] == ["docker", "run"]:
+            self.ran.append(args[args.index("--name") + 1])
+            self.started.set()
+            assert self.removed.wait(10)
+            return SimpleNamespace(returncode=137, stdout=b"", stderr=b"")
+        if args[:2] == ["docker", "rm"]:
+            self.removals.append(args[-1])
+            if args[-1] in self.ran:
+                self.removed.set()
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+
+def test_stopping_the_runner_removes_live_containers_and_closes_their_records(monkeypatch):
+    hanging = HangingDocker()
+    monkeypatch.setattr(sandbox.subprocess, "run", hanging)
+    monkeypatch.setattr(sandbox, "live", sandbox.LiveSandboxes())
+    ledger, auditor = MemoryLedger(), MemoryAuditor()
+    runner = SandboxRunner(SETTINGS, ledger=ledger, auditor=auditor)
+    server = build_server(
+        Settings(sandbox_runner_bind_host="127.0.0.1", sandbox_runner_bind_port=0),
+        runner=runner,
+        secret=SECRET,
+    )
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    body = encode(spec_to_wire(SandboxSpec(image=GIT, command=["x"], egress=_github()), SETTINGS))
+    answers: list[httpx.Response] = []
+
+    def request() -> None:
+        url = f"http://127.0.0.1:{server.server_address[1]}{RUN_PATH}"
+        headers = sign_request(SECRET, "POST", RUN_PATH, body)
+        answers.append(httpx.post(url, content=body, headers=headers, timeout=10))
+
+    client = threading.Thread(target=request, daemon=True)
+    client.start()
+    assert hanging.started.wait(10)
+
+    server.shutdown()
+    assert sandbox.live.stop(timeout=10)
+    server.server_close()
+
+    assert set(hanging.removals) == set(hanging.ran) and len(hanging.ran) == 1
+    (run,) = ledger.runs.values()
+    assert run["outcome"] == "error"
+    assert auditor.actions() == ["SANDBOX_RUN", "SANDBOX_RUN_FINISHED"]
+    client.join(10)
+    assert answers[0].status_code == 502
+    with pytest.raises(SandboxError, match="stopping"):
+        sandbox.run_locally(SandboxSpec(image="img", command=["x"]))
+    assert len(hanging.ran) == 1
+
+
+def test_the_runner_path_removes_a_timed_out_container(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(args, **_kwargs):
+        calls.append(list(args))
+        if args[:2] == ["docker", "run"]:
+            raise subprocess.TimeoutExpired("docker", 1)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    answer = SandboxRunner(SETTINGS, ledger=MemoryLedger(), auditor=MemoryAuditor()).run(_wire())
+
+    assert answer["timed_out"] is True
+    (started,) = [call for call in calls if call[:2] == ["docker", "run"]]
+    name = started[started.index("--name") + 1]
+    assert calls[-1] == ["docker", "rm", "--force", "--volumes", name]

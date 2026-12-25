@@ -537,13 +537,15 @@ def _ranges(
             if isinstance(product_id, str):
                 add(product_id, kind)
 
-    fixed_streams = {(r.package, r.distro_release, r.channel) for r in found.values() if r.fixed}
+    fixed_streams = {
+        (r.package, r.distro, r.distro_release, r.channel) for r in found.values() if r.fixed
+    }
     return [
         r
         for r in found.values()
         if r.fixed
         or r.last_affected
-        or (r.package, r.distro_release, r.channel) not in fixed_streams
+        or (r.package, r.distro, r.distro_release, r.channel) not in fixed_streams
     ]
 
 

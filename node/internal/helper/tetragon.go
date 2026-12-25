@@ -393,7 +393,7 @@ func (o *policyOp) unload(removeFile bool) error {
 	return nil
 }
 
-func (o *policyOp) Verify() (bool, error) {
+func (o *policyOp) Verify(json.RawMessage) (bool, error) {
 	snap, err := o.read()
 	if err != nil {
 		return false, err

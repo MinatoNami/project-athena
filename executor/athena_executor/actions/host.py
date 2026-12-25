@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Any
 
-from athena_executor.actions.base import Action, ActionRequest
+from athena_executor.actions.base import Action, ActionRequest, HealthUnknown
 from athena_executor.actions.helper_plans import SPECS, helper_plan
 from athena_executor.actions.host_plans import (
     BLOCK_INDICATOR,
@@ -18,6 +19,12 @@ ROLLED_BACK = frozenset({"rolled_back", "nothing_applied"})
 VERB_OPS = {FIREWALL_BLOCK: "apply", FIREWALL_UNBLOCK: "rollback"}
 DELEGATING = frozenset({BLOCK_INDICATOR, FIREWALL_BLOCK})
 
+# An approver can roll a verified host change back while its window is open.
+HOST_HEALTH_WINDOW = timedelta(hours=1)
+# Each check waits for the node's next poll, so it runs less often than the
+# executor's own interval.
+HOST_HEALTH_INTERVAL = timedelta(minutes=5)
+
 host_plan = helper_plan
 
 
@@ -30,13 +37,27 @@ def _rolled_back(outcome: Mapping[str, Any]) -> None:
         raise HostRollbackFailed(f"the helper answered {outcome.get('status')!r}")
 
 
+def _healthy(context: ApplyContext) -> bool:
+    try:
+        status = context.node_probe().get("status")
+    except NodeUnavailable as exc:
+        raise HealthUnknown(str(exc)) from None
+    if status == "unavailable":
+        raise HealthUnknown("the node could not reach its helper")
+    return status == "verified"
+
+
 class HostAction(Action):
     reversible = True
+    health_interval = HOST_HEALTH_INTERVAL
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, health_window: timedelta = HOST_HEALTH_WINDOW) -> None:
         if name not in SPECS:
             raise ValueError(f"{name} is not a host action")
+        if health_window <= timedelta(0):
+            raise ValueError("a host action needs a rollback window")
         self.name = name
+        self.health_window = health_window
 
     def plan(self, request: ActionRequest) -> dict[str, Any]:
         return helper_plan(self.name, request.target, request.parameters)
@@ -58,6 +79,9 @@ class HostAction(Action):
                 raise HostRollbackFailed("the helper could not restore the snapshot")
         _rolled_back(_context(request).node_exchange("rollback"))
 
+    def health(self, request: ActionRequest, plan: Any) -> bool:
+        return _healthy(_context(request))
+
 
 class NodeHostActions:
     def perform(
@@ -66,6 +90,18 @@ class NodeHostActions:
         op = VERB_OPS.get(verb)
         if op is None:
             raise NodeUnavailable(f"the node helper has no verb {verb}")
+        outcome = self._bound(node_id, parameters).node_exchange(op)
+        if op == "rollback":
+            _rolled_back(outcome)
+            return {"present": False, "status": outcome.get("status")}
+        status = outcome.get("status")
+        return {"present": status == "verified", "status": status}
+
+    def healthy(self, node_id: str, parameters: Mapping[str, Any]) -> bool:
+        return _healthy(self._bound(node_id, parameters))
+
+    @staticmethod
+    def _bound(node_id: str, parameters: Mapping[str, Any]) -> ApplyContext:
         context = active_context()
         grant = context.grant if context is not None else None
         if context is None or grant is None:
@@ -74,12 +110,7 @@ class NodeHostActions:
             raise NodeUnavailable("the host verb does not belong to the applied grant")
         if parameters.get("direction") != grant.parameters.get("direction"):
             raise NodeUnavailable("the host verb does not match the signed grant")
-        outcome = context.node_exchange(op)
-        if op == "rollback":
-            _rolled_back(outcome)
-            return {"present": False, "status": outcome.get("status")}
-        status = outcome.get("status")
-        return {"present": status == "verified", "status": status}
+        return context
 
 
 def _context(request: ActionRequest) -> ApplyContext:
@@ -88,5 +119,5 @@ def _context(request: ActionRequest) -> ApplyContext:
     return request.context
 
 
-def host_actions() -> list[HostAction]:
-    return [HostAction(name) for name in SPECS]
+def host_actions(health_window: timedelta = HOST_HEALTH_WINDOW) -> list[HostAction]:
+    return [HostAction(name, health_window=health_window) for name in SPECS]

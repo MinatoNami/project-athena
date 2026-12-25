@@ -130,7 +130,7 @@ func (o *packageOp) Apply() error {
 	return nil
 }
 
-func (o *packageOp) Verify() (bool, error) {
+func (o *packageOp) Verify(json.RawMessage) (bool, error) {
 	st, err := o.state()
 	if err != nil {
 		return false, err

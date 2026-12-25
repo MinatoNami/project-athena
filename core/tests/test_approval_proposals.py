@@ -301,6 +301,49 @@ def test_the_concurrency_limit_holds_back_further_approvals(engine, api, users, 
     assert _approve(approver, second, authenticators["approver"]).status_code == 200
 
 
+def _end_grant(engine, grant_id, how):
+    with engine.begin() as connection:
+        if how == "revoked":
+            connection.execute(
+                text("UPDATE approval_grant SET state = 'revoked' WHERE id = :id"),
+                {"id": grant_id},
+            )
+            return
+        connection.execute(text("ALTER TABLE approval_grant DISABLE TRIGGER USER"))
+        connection.execute(
+            text(
+                "UPDATE approval_grant SET issued_at = now() - interval '1 hour', "
+                "expires_at = now() - interval '1 second' WHERE id = :id"
+            ),
+            {"id": grant_id},
+        )
+        connection.execute(text("ALTER TABLE approval_grant ENABLE TRIGGER USER"))
+
+
+@pytest.mark.parametrize("how", ["revoked", "expired"])
+def test_a_slot_is_held_only_while_a_grant_can_still_run(
+    engine, api, users, authenticators, how
+):
+    admin = _client(api, users, "admin")
+    _configure(admin, max_concurrent=1)
+    operator = _client(api, users, "operator")
+    first = _propose(operator)["change_record"]["id"]
+    second = _propose(operator)["change_record"]["id"]
+    approver = _client(api, users, "approver")
+    grants = []
+    for _ in range(2):
+        answer = _approve(approver, first, authenticators["approver"])
+        assert answer.status_code == 200, answer.text
+        grants.append(answer.json()["grant_id"])
+
+    _end_grant(engine, grants[0], how)
+    held = _challenge(approver, second)
+    assert held.status_code == 409, "one live grant still holds the slot"
+
+    _end_grant(engine, grants[1], how)
+    assert _approve(approver, second, authenticators["approver"]).status_code == 200
+
+
 def test_a_revised_finding_makes_the_proposal_stale(engine, api, users, authenticators, finding):
     operator = _client(api, users, "operator")
     proposed = _propose(operator, finding_id=str(finding["finding"]))

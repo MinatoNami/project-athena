@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import secrets
@@ -225,6 +226,42 @@ def test_the_store_opens_the_latest_submission(
     assert store.open("vendor-token") == b"new"
 
 
+def test_a_revocation_is_pinned_to_the_value_sealed_when_it_was_requested(
+    engine, role_engines, executor_key, executor_public, clean_credentials
+):
+    from athena_executor.credentials import CredentialUnavailable
+
+    from athena.executor_credentials import SealingError, pin_revisions
+
+    def submit(value: bytes) -> None:
+        with Session(role_engines[API]) as session:
+            store_sealed(
+                session,
+                name="vendor-token",
+                sealed=seal(executor_public, "vendor-token", value),
+                recipient_public_key=executor_public,
+                submitted_by=uuid.uuid4(),
+            )
+            session.commit()
+
+    submit(b"leaked")
+    with Session(role_engines[API]) as session:
+        pinned = pin_revisions(session, {"credentials": ["vendor-token"]})
+        assert pin_revisions(session, pinned) == pinned
+        with pytest.raises(SealingError, match="no credential named"):
+            pin_revisions(session, {"credentials": ["other"]})
+        with pytest.raises(SealingError, match="no such revision"):
+            pin_revisions(session, {**pinned, "credential_revisions": {"vendor-token": "f" * 64}})
+    revision = pinned["credential_revisions"]["vendor-token"]
+    submit(b"replacement")
+
+    store = SealedCredentialStore(role_engines[EXECUTOR], executor_key)
+    assert store.open("vendor-token") == b"replacement"
+    assert store.open("vendor-token", revision) == b"leaked"
+    with pytest.raises(CredentialUnavailable, match="approved revision"):
+        store.open("vendor-token", "f" * 64)
+
+
 def test_a_credential_tampered_in_the_database_is_refused(
     engine, role_engines, executor_key, executor_public, clean_credentials
 ):
@@ -313,7 +350,11 @@ def test_an_admin_submits_a_sealed_credential_and_it_is_audited(
         json={"name": "vendor-token", "sealed": base64.b64encode(sealed).decode()},
     )
     assert response.status_code == 201, response.text
-    assert response.json() == {"name": "vendor-token", "key_id": key_id(executor_public).hex()}
+    assert response.json() == {
+        "name": "vendor-token",
+        "key_id": key_id(executor_public).hex(),
+        "revision": hashlib.sha256(sealed).hexdigest(),
+    }
 
     with engine.connect() as connection:
         stored = connection.execute(
@@ -577,6 +618,59 @@ def test_the_executor_opens_credentials_and_reaches_only_granted_hosts_while_app
         ).scalar_one()
     assert detail["credentials"] == ["vendor-token"]
     assert SECRET_VALUE.decode() not in everything
+
+
+def test_an_open_tunnel_is_cut_when_its_grant_stops_applying(
+    engine, signer, people, approver, submitted, egress_as_its_role
+):
+    from athena.scanners.executor_egress import executor_egress_proxy
+
+    port = _free_port()
+    change = _vendor_change(engine, people["requester"], {"egress": [f"{VENDOR_HOST}:{port}"]})
+    grant = _approve(signer, people, approver, change)
+
+    def move(state: str) -> None:
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE approval_grant SET state = :state WHERE id = :id"),
+                {"state": state, "id": grant},
+            )
+
+    async def scenario() -> None:
+        async def silent(reader, writer):
+            await reader.read()
+            writer.close()
+
+        async def resolver(_host, _port):
+            return ["127.0.0.1"]
+
+        proxy = executor_egress_proxy(
+            resolver=resolver,
+            address_check=lambda address, internal: True,
+            grant_poll_interval=0.05,
+        )
+        upstream = await asyncio.start_server(silent, "127.0.0.1", port)
+        server = await proxy.start("127.0.0.1", 0)
+        async with upstream, server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            token = base64.b64encode(f"{grant}:".encode()).decode()
+            writer.write(
+                f"CONNECT {VENDOR_HOST}:{port} HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {token}\r\n\r\n".encode()
+            )
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            assert head.startswith(b"HTTP/1.1 200")
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(reader.read(1), 0.3)
+            await asyncio.to_thread(move, "consumed")
+            try:
+                assert await asyncio.wait_for(reader.read(), 5) == b""
+            except ConnectionResetError:
+                pass
+            writer.close()
+
+    move("applying")
+    asyncio.run(scenario())
 
 
 def test_a_grant_that_names_no_allowlist_gets_no_egress_and_the_attempt_is_logged(

@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -38,6 +39,7 @@ MAX_TITLE = 256
 MAX_BODY = 65536
 MAX_EGRESS = 8
 MARKER = "Athena-Plan"
+ROLLBACK_WINDOW = timedelta(hours=1)
 
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -54,6 +56,10 @@ class ForgeError(RuntimeError):
 
 
 class BranchTaken(ForgeError):
+    pass
+
+
+class RollbackIncomplete(ForgeError):
     pass
 
 
@@ -300,14 +306,20 @@ class GitHub:
         return status == 201
 
     def delete_ref(self, branch: str) -> None:
+        # GitHub answers 422 both for a ref that is gone and for one a rule protects.
         self.call("DELETE", f"/git/refs/heads/{quote(branch, safe='/')}", accept=(204, 404, 422))
+        if self.ref(branch) is not None:
+            raise RollbackIncomplete(f"{branch} still exists after it was deleted")
 
     def open_pulls(self, branch: str) -> list[dict[str, Any]]:
+        return self.pulls(branch, "open")
+
+    def pulls(self, branch: str, state: str) -> list[dict[str, Any]]:
         _, pulls = self.call(
             "GET",
             "/pulls",
             query={
-                "state": "open",
+                "state": state,
                 "head": f"{self._location.owner}:{branch}",
                 "per_page": "100",
             },
@@ -336,7 +348,9 @@ class GitHub:
         return pull
 
     def close_pull(self, number: int) -> None:
-        self.call("PATCH", f"/pulls/{int(number)}", {"state": "closed"})
+        _, pull = self.call("PATCH", f"/pulls/{int(number)}", {"state": "closed"})
+        if not isinstance(pull, dict) or pull.get("state") != "closed" or pull.get("merged_at"):
+            raise RollbackIncomplete(f"pull request {int(number)} was not closed unmerged")
 
 
 @dataclass(frozen=True)
@@ -467,12 +481,17 @@ class GitLab:
 
     def delete_branch(self, branch: str) -> None:
         self.call("DELETE", f"/repository/branches/{quote(branch, safe='')}", accept=(204, 404))
+        if self.branch_head(branch) is not None:
+            raise RollbackIncomplete(f"{branch} still exists after it was deleted")
 
     def open_merge_requests(self, branch: str) -> list[dict[str, Any]]:
+        return self.merge_requests(branch, "opened")
+
+    def merge_requests(self, branch: str, state: str) -> list[dict[str, Any]]:
         _, found = self.call(
             "GET",
             "/merge_requests",
-            query={"state": "opened", "source_branch": branch, "per_page": "100"},
+            query={"state": state, "source_branch": branch, "per_page": "100"},
         )
         if not isinstance(found, list):
             raise ForgeError("the merge request list is malformed")
@@ -504,7 +523,14 @@ class GitLab:
         return merge
 
     def close_merge_request(self, iid: int) -> None:
-        self.call("PUT", f"/merge_requests/{int(iid)}", {"state_event": "close"})
+        _, merge = self.call("PUT", f"/merge_requests/{int(iid)}", {"state_event": "close"})
+        if not isinstance(merge, dict) or merge.get("state") != "closed":
+            raise RollbackIncomplete(f"merge request {int(iid)} was not closed")
+
+
+def _opened_number(applied: Any) -> int | None:
+    number = applied.get("number") if isinstance(applied, Mapping) else None
+    return number if isinstance(number, int) else None
 
 
 @dataclass(frozen=True)
@@ -524,7 +550,9 @@ class OpenPullRequest(Action):
         forge_hosts: str | Mapping[str, str] = "github.com=github",
         http_factory: HttpFactory | None = None,
         timeout: float = 20.0,
+        rollback_window: timedelta = ROLLBACK_WINDOW,
     ) -> None:
+        self.health_window = rollback_window
         self._hosts = (
             parse_forge_hosts(forge_hosts) if isinstance(forge_hosts, str) else dict(forge_hosts)
         )
@@ -680,20 +708,61 @@ class OpenPullRequest(Action):
                 return True
         return False
 
+    def reference(self, request: ActionRequest, plan: Any, applied: Any) -> dict[str, Any] | None:
+        """Name the pull request, so a later merge can be tied to this change and no other."""
+        if not isinstance(applied, Mapping):
+            applied = self._find_opened(request)
+        if applied is None or _opened_number(applied) is None:
+            return None
+        return {key: applied.get(key) for key in ("number", "url", "branch", "base", "commit")}
+
+    def _find_opened(self, request: ActionRequest) -> dict[str, Any] | None:
+        forge, parameters = self._client(request)
+        branch = parameters["branch"]
+        base = parameters["base"] or forge.default_branch()
+        found = {"branch": branch, "base": base}
+        if isinstance(forge, GitLab):
+            head = forge.branch_head(branch)
+            for merge in forge.open_merge_requests(branch):
+                if merge.get("sha") == head and merge.get("target_branch") == base:
+                    url = merge.get("web_url")
+                    return {**found, "commit": head, "number": merge.get("iid"), "url": url}
+            return None
+        head = forge.ref(branch)
+        for pull in forge.open_pulls(branch):
+            if (pull.get("head") or {}).get("sha") == head and (pull.get("base") or {}).get(
+                "ref"
+            ) == base:
+                url = pull.get("html_url")
+                return {**found, "commit": head, "number": pull.get("number"), "url": url}
+        return None
+
     def rollback(self, request: ActionRequest, plan: Any, applied: Any) -> None:
         forge, parameters = self._client(request)
         if isinstance(forge, GitLab):
-            self._gitlab_rollback(forge, parameters, plan)
+            self._gitlab_rollback(forge, parameters, plan, applied)
             return
         branch, base_commit = parameters["branch"], parameters["base_commit"]
         prepared = self._prepare(forge, parameters, plan)
-        head = forge.ref(branch)
-        if head is None or not self._owned(forge, head, prepared, base_commit):
-            return
-        for pull in forge.open_pulls(branch):
-            if (pull.get("head") or {}).get("sha") == head and isinstance(pull.get("number"), int):
+        opened = _opened_number(applied)
+        owned: dict[str, bool] = {}
+        for pull in forge.pulls(branch, "all"):
+            sha = str((pull.get("head") or {}).get("sha") or "")
+            if sha not in owned:
+                owned[sha] = self._owned(forge, sha, prepared, base_commit)
+            if not owned[sha] and pull.get("number") != opened:
+                continue
+            if pull.get("merged_at"):
+                raise RollbackIncomplete("the pull request was already merged; revert it instead")
+            if pull.get("state") == "open" and isinstance(pull.get("number"), int):
                 forge.close_pull(pull["number"])
-        forge.delete_ref(branch)
+        head = forge.ref(branch)
+        if head is None:
+            return
+        if self._owned(forge, head, prepared, base_commit):
+            forge.delete_ref(branch)
+        elif opened is not None:
+            raise RollbackIncomplete(f"{branch} now holds commits the change did not push")
 
     @staticmethod
     def _gitlab_prepare(forge: GitLab, parameters: dict[str, Any], plan: Any) -> GitLabPrepared:
@@ -804,16 +873,30 @@ class OpenPullRequest(Action):
             for r in forge.open_merge_requests(branch)
         )
 
-    def _gitlab_rollback(self, forge: GitLab, parameters: dict[str, Any], plan: Any) -> None:
+    def _gitlab_rollback(
+        self, forge: GitLab, parameters: dict[str, Any], plan: Any, applied: Any
+    ) -> None:
         branch, base_commit = parameters["branch"], parameters["base_commit"]
         prepared = self._gitlab_prepare(forge, parameters, plan)
-        head = forge.branch_head(branch)
-        if head is None or not self._gitlab_owned(forge, head, prepared, base_commit):
-            return
-        for merge in forge.open_merge_requests(branch):
-            if merge.get("sha") == head and isinstance(merge.get("iid"), int):
+        opened = _opened_number(applied)
+        owned: dict[str, bool] = {}
+        for merge in forge.merge_requests(branch, "all"):
+            sha = str(merge.get("sha") or "")
+            if sha not in owned:
+                owned[sha] = self._gitlab_owned(forge, sha, prepared, base_commit)
+            if not owned[sha] and merge.get("iid") != opened:
+                continue
+            if merge.get("state") == "merged":
+                raise RollbackIncomplete("the merge request was already merged; revert it instead")
+            if merge.get("state") != "closed" and isinstance(merge.get("iid"), int):
                 forge.close_merge_request(merge["iid"])
-        forge.delete_branch(branch)
+        head = forge.branch_head(branch)
+        if head is None:
+            return
+        if self._gitlab_owned(forge, head, prepared, base_commit):
+            forge.delete_branch(branch)
+        elif opened is not None:
+            raise RollbackIncomplete(f"{branch} now holds commits the change did not push")
 
 
 class ForgePullRequests:
@@ -841,3 +924,7 @@ class ForgePullRequests:
     def close(self, request: ActionRequest, opened: Any) -> None:
         forged = self._request(request)
         self._forge.rollback(forged, self._forge.plan(forged), opened)
+
+    def reference(self, request: ActionRequest, opened: Any) -> Mapping[str, Any] | None:
+        forged = self._request(request)
+        return self._forge.reference(forged, self._forge.plan(forged), opened)
