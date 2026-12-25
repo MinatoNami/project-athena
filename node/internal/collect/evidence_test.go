@@ -3,6 +3,7 @@ package collect
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -103,6 +104,7 @@ func TestEvidenceQueryNeverReportsAFailedOrOversizedRunAsEmpty(t *testing.T) {
 		{err: errors.New("exit status 1")},
 		{out: `[{"name":"x"`, truncated: true},
 		{out: "not json"},
+		{out: "null"},
 	}
 	for _, fake := range cases {
 		withFakeOsquery(t, true, fake)
@@ -161,6 +163,26 @@ func TestEvidenceQueryMarksAShortenedCellOrKeyAsTruncatedBelowTheRowCap(t *testi
 		if result.Status != "ok" || len(result.Rows) != 3 || result.Truncated != tc.truncated {
 			t.Fatalf("%s: status=%s rows=%d truncated=%v", name, result.Status, len(result.Rows), result.Truncated)
 		}
+	}
+}
+
+func TestEvidenceQueryWithNoMatchesSendsAnEmptyRowListToCore(t *testing.T) {
+	withFakeOsquery(t, true, &fakeOsquery{out: "[]"})
+	result, err := EvidenceQuery(map[string]any{"query_id": "loaded_kernel_modules"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// core/tests/test_evidence_requests.py feeds the same file to core.
+	want, err := os.ReadFile("../../../core/tests/fixtures/evidence_zero_rows.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(sent) != strings.TrimSpace(string(want)) {
+		t.Fatalf("sent %s, core expects %s", sent, want)
 	}
 }
 

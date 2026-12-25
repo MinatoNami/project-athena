@@ -10,7 +10,7 @@ import structlog
 from sqlalchemy.orm import Session
 
 from athena.audit import record_isolated
-from athena.investigation.evidence import file_evidence_request
+from athena.investigation.evidence import DeferredRequest, file_deferred, file_evidence_request
 from athena.investigation.tools import TOOL_DESCRIPTIONS, ToolError, call_tool
 from athena.investigation.verdict import (
     VERDICT_SCHEMA,
@@ -266,6 +266,7 @@ def _evidence_request(
     scope: InvestigationScope,
     ledger: CallLedger,
     guard: _Guard,
+    deferred: list[DeferredRequest],
 ) -> tuple[dict[str, Any], str]:
     raw = payload.get("evidence_request")
     query_id = raw.get("query_id") if isinstance(raw, dict) else None
@@ -292,6 +293,7 @@ def _evidence_request(
             scope=scope,
             ledger=ledger,
             step=step,
+            deferred=deferred,
         )
         entry.update(allowed=outcome.allowed, rule=outcome.rule, request_id=outcome.request_id)
         return _clip(entry), outcome.as_observation(query_id, asset_id)
@@ -329,6 +331,7 @@ def investigate(
     tools_called: set[str] = set()
     incomplete_evidence: set[str] = set()
     transcript: list[str] = []
+    deferred: list[DeferredRequest] = []
     if scope is None:
         scope = InvestigationScope.for_finding(
             asset_id=asset_id,
@@ -430,7 +433,7 @@ def investigate(
         if "evidence_request" in payload and "tool" not in payload and "verdict" not in payload:
             entry, observation = _evidence_request(
                 session, payload, step=step, finding_id=finding_id, scope=scope,
-                ledger=ledger, guard=guard,
+                ledger=ledger, guard=guard, deferred=deferred,
             )
             result.evidence_requests.append(entry)
             transcript.append(observation)
@@ -483,6 +486,8 @@ def investigate(
             if want_verdict and step >= MAX_TOOL_CALLS - 1:
                 result.stopped_because = f"malformed verdict: {exc}"
                 break
+
+    file_deferred(session, deferred)
 
     if result.verdict is None and not result.stopped_because:
         result.stopped_because = "tool budget exhausted without a verdict"

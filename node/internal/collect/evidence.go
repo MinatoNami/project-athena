@@ -44,7 +44,7 @@ var runOsquery = func(sql string) (string, bool, error) {
 type EvidenceResult struct {
 	Status    string              `json:"status"`
 	QueryID   string              `json:"query_id"`
-	Rows      []map[string]string `json:"rows,omitempty"`
+	Rows      []map[string]string `json:"rows"`
 	Truncated bool                `json:"truncated,omitempty"`
 	Reason    string              `json:"reason,omitempty"`
 }
@@ -107,6 +107,9 @@ func parseOsqueryRows(out string) (rows []map[string]string, shortened bool, err
 	var raw []map[string]any
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &raw); err != nil {
 		return nil, false, err
+	}
+	if raw == nil {
+		return nil, false, fmt.Errorf("osquery returned null, not a list of rows")
 	}
 	rows = make([]map[string]string, 0, len(raw))
 	for _, r := range raw {

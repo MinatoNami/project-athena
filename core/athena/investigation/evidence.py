@@ -130,6 +130,33 @@ def _outstanding_ledger(session: Session, finding_id: uuid.UUID) -> CallLedger:
     return CallLedger(evidence_requests=count)
 
 
+@dataclass(frozen=True)
+class DeferredRequest:
+    row: EvidenceRequestRecord
+    detail: dict[str, Any]
+
+
+def _file(session: Session, request: DeferredRequest) -> None:
+    row = request.row
+    session.add(row)
+    session.flush()
+    if row.status != "queued":
+        return
+    record(
+        session,
+        actor=row.requested_by,
+        action="EVIDENCE_REQUEST_FILED",
+        subject=f"finding:{row.finding_id}",
+        detail=request.detail,
+    )
+    dispatch(session, row)
+
+
+def file_deferred(session: Session, deferred: list[DeferredRequest]) -> None:
+    for request in deferred:
+        _file(session, request)
+
+
 def file_evidence_request(
     session: Session,
     *,
@@ -140,6 +167,7 @@ def file_evidence_request(
     scope: InvestigationScope,
     ledger: CallLedger | None = None,
     step: int | None = None,
+    deferred: list[DeferredRequest] | None = None,
 ) -> EvidenceRequestOutcome:
     finding_uuid = uuid.UUID(str(finding_id))
     ledger = ledger if ledger is not None else _outstanding_ledger(session, finding_uuid)
@@ -168,15 +196,21 @@ def file_evidence_request(
         "policy_sha256": decision.policy_sha256,
     }
 
+    request = DeferredRequest(row, detail)
+
     if not decision.allowed:
-        session.add(row)
-        session.flush()
-        record_isolated(
-            actor="system:policy",
-            action="EVIDENCE_REQUEST_DENIED",
-            subject=subject,
-            detail={**detail, "rule": decision.rule, "reason": decision.reason},
-        )
+        denial = {
+            "actor": "system:policy",
+            "action": "EVIDENCE_REQUEST_DENIED",
+            "subject": subject,
+            "detail": {**detail, "rule": decision.rule, "reason": decision.reason},
+        }
+        if deferred is None:
+            _file(session, request)
+            record(session, **denial)
+        else:
+            deferred.append(request)
+            record_isolated(**denial)
         log.info("evidence.request_denied", rule=decision.rule)
         return EvidenceRequestOutcome(
             request_id=str(row.id),
@@ -197,6 +231,14 @@ def file_evidence_request(
         )
         .scalars()
         .first()
+    ) or next(
+        (
+            d.row
+            for d in deferred or ()
+            if d.row.status == "queued"
+            and (d.row.asset_id, d.row.query_id) == (row.asset_id, row.query_id)
+        ),
+        None,
     )
     if existing is not None:
         return EvidenceRequestOutcome(
@@ -209,16 +251,10 @@ def file_evidence_request(
         )
 
     ledger.record_evidence_request()
-    session.add(row)
-    session.flush()
-    record(
-        session,
-        actor=requested_by,
-        action="EVIDENCE_REQUEST_FILED",
-        subject=subject,
-        detail=detail,
-    )
-    dispatch(session, row)
+    if deferred is None:
+        _file(session, request)
+    else:
+        deferred.append(request)
     return EvidenceRequestOutcome(
         request_id=str(row.id),
         allowed=True,
