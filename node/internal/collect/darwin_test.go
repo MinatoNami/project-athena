@@ -148,9 +148,15 @@ func TestParseUnifiedLogRejectsNonArraysAndAcceptsEmptyOutput(t *testing.T) {
 			t.Fatalf("%q: got %+v %v", out, report, err)
 		}
 	}
-	report, err := parseUnifiedLog(`[{"eventType":"logEvent","timestamp":"2026-12-20 10:32:03.802975+0800","processImagePath":"/usr/bin/su","eventMessage":"x"}, {`)
-	if err != nil || !report.Truncated || len(report.Events) != 1 {
-		t.Fatalf("cut-off output must be reported truncated: %+v %v", report, err)
+	event := `[{"eventType":"logEvent","timestamp":"2026-12-20 10:32:03.802975+0800","processImagePath":"/usr/bin/su","eventMessage":"x"}`
+	for _, cut := range []string{"", ",", ", {", "}"} {
+		report, err := parseUnifiedLog(event + cut)
+		if err != nil || !report.Truncated || len(report.Events) != 1 {
+			t.Fatalf("output cut off at %q must be reported truncated: %+v %v", cut, report, err)
+		}
+	}
+	if report, err := parseUnifiedLog(event + "]"); err != nil || report.Truncated {
+		t.Fatalf("a closed array is complete: %+v %v", report, err)
 	}
 }
 
@@ -170,8 +176,8 @@ func TestParseUnifiedLogKeepsTheNewestEventsWithinTheCap(t *testing.T) {
 	}
 	b.WriteString("]")
 	report, err := parseUnifiedLog(b.String())
-	if err != nil || len(report.Events) != MaxAuthEvents {
-		t.Fatalf("got %d events %v", len(report.Events), err)
+	if err != nil || len(report.Events) != MaxAuthEvents || !report.Truncated {
+		t.Fatalf("a capped report must be marked truncated: %d events truncated=%v %v", len(report.Events), report.Truncated, err)
 	}
 	if !strings.Contains(report.Events[len(report.Events)-1].Cursor, ":2004:") {
 		t.Fatalf("the newest events must be kept: %s", report.Events[len(report.Events)-1].Cursor)

@@ -546,8 +546,7 @@ func parseUnifiedLog(out string) (AuthReport, error) {
 	}
 	for dec.More() {
 		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			report.Truncated = true
+		if dec.Decode(&raw) != nil {
 			break
 		}
 		event, ok, relevant := unifiedLogEvent(raw)
@@ -560,7 +559,11 @@ func parseUnifiedLog(out string) (AuthReport, error) {
 		}
 		report.Events = append(report.Events, event)
 	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim(']') {
+		report.Truncated = true
+	}
 	if len(report.Events) > MaxAuthEvents {
+		report.Truncated = true
 		report.Events = report.Events[len(report.Events)-MaxAuthEvents:]
 	}
 	return report, nil
