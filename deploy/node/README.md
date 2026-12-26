@@ -128,9 +128,8 @@ sudo deploy/node/install-node-macos.sh --core https://athena.example --token <to
 
 The installer stages the binary and checks it against the same release identity as the Linux
 installer before it installs or runs it, so a rejected binary leaves an existing install as it
-was. It needs `cosign`, and trusts the one it finds: on a Mac where the Homebrew account should
-not be trusted, put `cosign` in a root-owned directory. Keep the bundle next to the binary, or
-pass `--bundle`. For a build of your own, skip the check with a reason, which is logged:
+was. It needs a `cosign` that only root can change; see [Installing cosign](#installing-cosign).
+Keep the bundle next to the binary, or pass `--bundle`. For a build of your own, skip the check with a reason, which is logged:
 
 ```bash
 (cd node && go build -o athena-node ./cmd/athena-node)
@@ -144,6 +143,10 @@ The agent is installed in `/Library/Athena/bin`, and how it was verified is reco
 installer refuses. Earlier versions used `/usr/local/bin`, which a Homebrew user may own:
 re-running the installer moves the daemon, keeps the identity and deletes the old copy without
 running it.
+
+The running daemon is stopped before any of its files is replaced or removed. If it does not stop
+within 30 seconds, an upgrade or uninstall ends with an error and leaves those files as they were.
+If a later step of an upgrade fails, the daemon is started again.
 
 The daemon runs as root so `lsof` and `launchctl` see every process and port. Its identity
 lives in `/Library/Application Support/athena-node` and its log in
@@ -163,3 +166,40 @@ sudo deploy/node/install-node-macos.sh --uninstall
 Running the core on the same Mac under Docker Desktop works with `deploy/compose.yaml`;
 `gen-secrets.sh` sets the Docker socket group to 0, which is what containers see there.
 Clone destinations must be public HTTPS hosts: the egress proxy refuses private addresses.
+
+## Installing cosign
+
+Both installers, and `deploy/deploy.sh --release` when it runs as root, run `cosign` as root to
+check signatures. They refuse one that another account could replace: the file, every directory
+above it, and every symbolic link on the way to it must be owned by root and not writable by group
+or others. `deploy.sh` checks `gh` in the same way. Run as an ordinary user, `deploy.sh` uses
+whichever `cosign` and `gh` are on your `PATH`.
+
+Homebrew's `cosign` belongs to the account that installed Homebrew, so on a Mac install a separate
+copy from the [cosign releases](https://github.com/sigstore/cosign/releases). The macOS installer
+looks in `/Library/Athena/tools`:
+
+```bash
+sudo -i
+set -e
+version=v3.1.7
+arch="$(uname -m)"; [ "$arch" = arm64 ] || arch=amd64
+work="$(mktemp -d /var/root/cosign.XXXXXX)"
+cd "$work"
+curl -fLO "https://github.com/sigstore/cosign/releases/download/$version/cosign-darwin-$arch"
+curl -fLO "https://github.com/sigstore/cosign/releases/download/$version/cosign_checksums.txt"
+grep " cosign-darwin-$arch\$" cosign_checksums.txt | shasum -a 256 -c -
+install -d -m 0755 -o root -g wheel /Library/Athena /Library/Athena/tools
+install -m 0755 -o root -g wheel "cosign-darwin-$arch" /Library/Athena/tools/cosign
+```
+
+The checksum file comes from the same place as the binary, so it catches a damaged download, not a
+tampered release. Uninstalling the agent leaves `/Library/Athena/tools` in place.
+
+On Linux, a distribution package or a root-owned `/usr/local/bin/cosign` is accepted. On systems
+where `/usr/local/bin` is writable by the `staff` group, use another directory on root's `PATH` or
+remove that permission.
+
+As root, `cosign` also runs with root's home directory and without `SIGSTORE_*`, `TUF_*` and
+`COSIGN_*` variables, so that a user's own trust settings are not used. Registry credentials for
+`deploy.sh` must then be root's own.
