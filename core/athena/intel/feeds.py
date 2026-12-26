@@ -431,7 +431,10 @@ def fetch_csaf_companion(client: httpx.Client, url: str) -> bytes | None:
 
 
 def fetch_csaf_key(client: httpx.Client, url: str) -> bytes | None:
-    """A provider key, which may be on any host but only over https. See the companion rules."""
+    """A provider key, which may be on any host but only over https. See the companion rules.
+
+    None means only that the server has no such file. The metadata still says there is one.
+    """
     return _csaf_optional(client, url, origin=False)
 
 
