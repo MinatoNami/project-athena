@@ -44,6 +44,7 @@ GO_MOD = "go.mod"
 GO_SUM = "go.sum"
 GO_WORK = "go.work"
 MAX_GO_WORK_MODULES = 100
+GO_VENDORED = "vendor/modules.txt"
 
 _REQUIREMENTS_FILE = re.compile(
     r"^(?:[A-Za-z0-9_.-]*[-_])?requirements(?:[-_.][A-Za-z0-9_.-]*)?\.txt$"
@@ -61,6 +62,7 @@ _GO_REQUIRE = re.compile(
     r"^(?P<lead>\s*(?:require\s+)?)(?P<module>[^\s()]+)(?P<gap>\s+)(?P<version>v[^\s/]+)"
     r"(?P<tail>\s*(?://.*)?)$"
 )
+_GO_VERSION = re.compile(r"v\d+\.\d+\.\d+[0-9A-Za-z.+-]*")
 _GO_TOKEN = re.compile(r'//.*|"[^"]*"|`[^`]*`|[()]|(?:(?!//)[^\s()"`])+')
 
 
@@ -608,8 +610,9 @@ def go_build_problem(
 
     Go works in workspace mode whenever a go.work lies in the project directory or above it. Its
     replacements, and the replacements, exclusions and requirements of every module it uses, then
-    decide the build. `read` returns a file of the same commit; it is never asked for a path
-    outside the repository.
+    decide the build. A vendor directory of the project or of the workspace is built instead of
+    the module go.mod requires. `read` returns a file of the same commit; it is never asked for a
+    path outside the repository.
     """
     package = upgrade.package
     versions = [version for module, version in _go_requirements(text) if module == package]
@@ -620,6 +623,13 @@ def go_build_problem(
             return f"{path} {override}"
 
     project = directory = _parent(path)
+    vendored = _join(project, GO_VENDORED)
+    listed = read(vendored) if _go_vendors_by_default(text) else None
+    if listed is not None:
+        problem = _go_vendor_problem(listed, upgrade, versions)
+        if problem:
+            return f"{vendored} {problem}"
+
     while (work := read(_join(directory, GO_WORK))) is None:
         if directory == ".":
             return None
@@ -640,10 +650,71 @@ def go_build_problem(
         members.add(member)
     if project not in members:
         return f"{work_path} does not use {project}, so Go does not build that project with it"
+    vendored = _join(directory, GO_VENDORED)
+    listed = read(vendored)
+    # Go ignores a vendor directory made for a single module here, but not because of the version
+    # in go.work: toolchains since 1.22 use a workspace's vendor directory below `go 1.22` too.
+    if listed is not None and _go_vendors_a_workspace(listed):
+        problem = _go_vendor_problem(listed, upgrade, versions)
+        if problem:
+            return f"{vendored} {problem}"
     for member in sorted(members - {project}):
         problem = _go_member_problem(_join(member, GO_MOD), package, versions, selected, read)
         if problem:
             return f"{work_path} uses {member}: {problem}"
+    return None
+
+
+def _go_vendors_by_default(text: str) -> bool:
+    """Go builds from vendor/ unless go.mod names a version before 1.14."""
+    named = [args for _, verb, args in _go_directives(text) if verb == "go"]
+    early = [args for args in named if args and re.fullmatch(r"1\.(\d|1[0-3])(\.\d+)?", args[0])]
+    return not named or len(early) < len(named)
+
+
+def _go_vendors_a_workspace(text: str) -> bool:
+    header = text.partition("\n")[0]
+    return header.startswith("## ") and "workspace" in [e.strip() for e in header[3:].split(";")]
+
+
+def _go_vendor_problem(text: str, upgrade: Upgrade, versions: list[str]) -> str | None:
+    """Why a vendor/modules.txt does not list the package at the fixed version, or None.
+
+    It proves what the vendor directory claims to hold, not that its source files match.
+    """
+    package = upgrade.package
+    found = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        words = line.split()
+        if not words or line.startswith("## ") or (len(words) == 1 and words[0][0] != "#"):
+            continue
+        old, arrow, new = " ".join(words[1:]).partition(" => ")
+        sides = [old.split(), new.split()] if arrow else [old.split()]
+        if (
+            not line.startswith("# ")
+            or any(len(side) not in (1, 2) for side in sides)
+            or any(len(side) == 2 and not _GO_VERSION.fullmatch(side[1]) for side in sides)
+            or (not arrow and len(sides[0]) != 2)
+        ):
+            return f"cannot be read (line {number} is not understood)"
+        if all(side[0] != package for side in sides):
+            continue
+        if arrow:
+            return f"lists {package} as replaced, so its vendored copy may be another one"
+        found.append(sides[0][1])
+    if not found and versions:
+        return f"does not list {package}, so the vendored copy was not refreshed"
+    for version in found:
+        for wanted in [upgrade.to_version, *versions]:
+            try:
+                older = compare(GOLANG, version.lstrip("v"), wanted.lstrip("v")) < 0
+            except UncomparableVersions:
+                older = True
+            if older:
+                return (
+                    f"lists {package} {version}, not {go_version(wanted)} or later; "
+                    "Go builds the vendored copy, which was not refreshed"
+                )
     return None
 
 
@@ -722,7 +793,14 @@ def _plan_go(
     relative = _join(project_dir, GO_MOD)
     before = read_text(root, relative) or ""
     after = go_mod_edit(before, upgrade, path=relative)
-    problem = go_build_problem(relative, after, upgrade, lambda path: read_text(root, path))
+
+    def read(path: str) -> str | None:
+        found = read_text(root, path)
+        if found is None and path.endswith(GO_VENDORED) and _inside(root, _parent(path)).is_dir():
+            return ""  # Go treats a vendor directory without the list as one that lists nothing.
+        return found
+
+    problem = go_build_problem(relative, after, upgrade, read)
     if problem:
         raise UpgradeRefused(problem)
     return EditPlan(

@@ -657,14 +657,30 @@ def _merged_and_scanned(engine, role_engines, forge, asset):
     return run_id
 
 
-def test_a_merged_go_upgrade_that_a_go_work_overrides_is_not_marked_fixed(
-    engine, role_engines, requester, repo, forge
+@pytest.mark.parametrize(
+    ("path", "content", "reason"),
+    [
+        (
+            "go.work",
+            "go 1.27\n\nuse ./svc\n\nreplace {} => ./old\n",
+            "go.work replaces {}",
+        ),
+        (
+            "svc/vendor/modules.txt",
+            "# {} v1.0.0\n## explicit\n",
+            "svc/vendor/modules.txt lists {} v1.0.0",
+        ),
+    ],
+    ids=["go-work", "vendor"],
+)
+def test_a_merged_go_upgrade_that_is_not_what_go_builds_is_not_marked_fixed(
+    engine, role_engines, requester, repo, forge, path, content, reason
 ):
     asset, _, finding = repo
     package = _go_change(engine, requester, finding)
     forge.files = {
         "svc/go.mod": f"module example.com/svc\n\nrequire {package} v2.0.0\n",
-        "go.work": f"go 1.27\n\nuse ./svc\n\nreplace {package} => ./old\n",
+        path: content.format(package),
     }
     run_id = _merged_and_scanned(engine, role_engines, forge, asset)
     assert _observe(engine, run_id) == [{"status": "not_covered", "commit": MERGE}]
@@ -674,7 +690,7 @@ def test_a_merged_go_upgrade_that_a_go_work_overrides_is_not_marked_fixed(
     _expire(engine, run_id)
     [finished] = _sweep(engine, role_engines)
     assert finished["state"] == "inconclusive"
-    assert f"go.work replaces {package}" in finished["reason"]
+    assert reason.format(package) in finished["reason"]
     assert _finding(engine, finding.id).state == "discovered"
 
 

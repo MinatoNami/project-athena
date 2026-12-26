@@ -343,6 +343,125 @@ def test_a_go_work_outside_the_repository_is_not_read(tmp_path):
     assert _workspace_result(tmp_path / "repo", {}) == (None, None)
 
 
+def _modules(version="v0.33.0", *, header="", net="# golang.org/x/net {}\n"):
+    return (
+        header + "# example.com/a v1.0.0\n## explicit; go 1.20\nexample.com/a\n"
+        + net.format(version) + "## explicit; go 1.25.0\ngolang.org/x/net/html\n"
+    )
+
+
+WORKSPACE = "## workspace\n"
+OWN_VENDOR = "svc/api/vendor/modules.txt"
+API = XNET_REPO["svc/api/go.mod"]
+
+
+@pytest.mark.parametrize(
+    ("files", "reason"),
+    [
+        pytest.param(
+            {OWN_VENDOR: _modules("v0.30.0")},
+            f"{OWN_VENDOR} lists golang.org/x/net v0.30.0, not v0.33.0 or later",
+            id="outdated",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules("v0.30.0"), "svc/api/go.mod": API.replace("1.27", "1.14")},
+            "lists golang.org/x/net v0.30.0",
+            id="outdated-at-the-first-version-that-vendors",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules("v0.30.0"), "svc/api/go.mod": API.replace("go 1.27\n", "")},
+            "lists golang.org/x/net v0.30.0",
+            id="outdated-without-a-go-version",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules("v0.30.0"), "go.work": USE_API},
+            f"{OWN_VENDOR} lists golang.org/x/net v0.30.0",
+            id="outdated-inside-a-workspace",
+        ),
+        pytest.param(
+            {"vendor/modules.txt": _modules("v0.30.0", header=WORKSPACE), "go.work": USE_API},
+            "vendor/modules.txt lists golang.org/x/net v0.30.0",
+            id="outdated-workspace",
+        ),
+        pytest.param(
+            {
+                "vendor/modules.txt": _modules("v0.30.0", header="## go 1.21; workspace\n"),
+                "go.work": USE_API.replace("1.27", "1.21"),
+            },
+            "vendor/modules.txt lists golang.org/x/net v0.30.0",
+            id="outdated-workspace-of-an-early-go-version",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules(net="# golang.org/x/net {} => ../old\n")},
+            "lists golang.org/x/net as replaced",
+            id="replaced",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules() + "# golang.org/x/net => example.com/fork v0.33.0\n"},
+            "lists golang.org/x/net as replaced",
+            id="replaced-whatever-the-version",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules() + _modules("v0.30.0")},
+            "lists golang.org/x/net v0.30.0",
+            id="listed-twice",
+        ),
+        pytest.param(
+            {OWN_VENDOR: "# example.com/a v1.0.0\nexample.com/a\n"},
+            "does not list golang.org/x/net",
+            id="not-listed",
+        ),
+        pytest.param({OWN_VENDOR: ""}, "does not list golang.org/x/net", id="empty"),
+        pytest.param(
+            {OWN_VENDOR: "<<<<<<< HEAD\n" + _modules()}, "line 1 is not understood", id="conflict"
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules() + "# golang.org/x/net\n"}, "is not understood", id="no-version"
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules("latest")}, "line 4 is not understood", id="not-a-version"
+        ),
+    ],
+)
+def test_a_vendor_directory_that_was_not_refreshed_is_neither_planned_nor_linked(
+    tmp_path, files, reason
+):
+    planned, linked = _workspace_result(tmp_path, files)
+    assert planned and reason in planned
+    assert linked == planned
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param({OWN_VENDOR: _modules()}, id="refreshed"),
+        pytest.param({OWN_VENDOR: _modules("v0.35.0")}, id="later"),
+        pytest.param(
+            {"vendor/modules.txt": _modules(header=WORKSPACE), "go.work": USE_API},
+            id="refreshed-workspace",
+        ),
+        pytest.param(
+            {"vendor/modules.txt": _modules("v0.30.0"), "go.work": USE_API},
+            id="vendor-of-another-module-at-the-workspace-root",
+        ),
+        pytest.param(
+            {"vendor/modules.txt": _modules("v0.30.0")}, id="vendor-above-the-project"
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules("v0.30.0"), "svc/api/go.mod": API.replace("1.27", "1.13")},
+            id="before-go-vendored-by-default",
+        ),
+    ],
+)
+def test_a_vendor_directory_that_go_ignores_or_that_was_refreshed_is_accepted(tmp_path, files):
+    assert _workspace_result(tmp_path, files) == (None, None)
+
+
+def test_a_vendor_directory_without_its_module_list_is_not_planned(tmp_path):
+    planned, _ = _workspace_result(tmp_path, {"svc/api/vendor/example.com/a/a.go": "package a\n"})
+    assert planned and "does not list golang.org/x/net" in planned
+
+
 def test_a_go_work_that_is_a_symlink_is_refused(tmp_path):
     _files(tmp_path, {**XNET_REPO, "real": USE_API})
     os.symlink("real", tmp_path / "go.work")
