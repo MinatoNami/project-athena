@@ -17,14 +17,20 @@ import (
 )
 
 type fakeCore struct {
-	revoked   []string
-	submitted []client.GrantResult
-	dropNext  int
+	revoked         []string
+	submitted       []client.GrantResult
+	dropNext        int
+	failRevocations int
 }
 
 func (f *fakeCore) handler(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/v1/nodes/grant-revocations":
+		if f.failRevocations > 0 {
+			f.failRevocations--
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": f.revoked})
 	case "/api/v1/nodes/grant-results":
 		var got client.GrantResult
@@ -64,6 +70,33 @@ func fakeHelper(t *testing.T, reply map[string]any, seen chan<- helperRequest) s
 			_ = json.NewDecoder(conn).Decode(&req)
 			seen <- req
 			_ = json.NewEncoder(conn).Encode(reply)
+			conn.Close()
+		}
+	}()
+	return path
+}
+
+func helperThatHangsUp(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "h.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			var req helperRequest
+			_ = json.NewDecoder(conn).Decode(&req)
 			conn.Close()
 		}
 	}()
@@ -142,21 +175,6 @@ func TestAGrantTaskIsRelayedVerbatimAndTheResultIsSigned(t *testing.T) {
 	}
 }
 
-func TestAMissingHelperIsReportedAsUnavailable(t *testing.T) {
-	core := &fakeCore{}
-	c, nodePub, corePriv := setup(t, core)
-	task := signedGrantTask(t, corePriv, map[string]any{
-		"op": "apply", "grant_id": "g-1", "grant_payload": "{}", "grant_signature": "c2ln",
-	})
-	if err := handleGrantTask(c, task, filepath.Join(t.TempDir(), "absent.sock"), noOutcomes(t)); err != nil {
-		t.Fatal(err)
-	}
-	body := decodeSubmitted(t, nodePub, core.submitted[0])
-	if body["helper"].(map[string]any)["status"] != "unavailable" {
-		t.Fatalf("%v", body)
-	}
-}
-
 func TestAnEnvelopeCoreDidNotSignNeverReachesTheHelper(t *testing.T) {
 	core := &fakeCore{}
 	c, nodePub, _ := setup(t, core)
@@ -225,24 +243,45 @@ func TestADroppedResultIsResentWithoutRunningTheTaskAgain(t *testing.T) {
 	}
 }
 
-func TestAnUnavailableHelperIsTriedAgainOnTheNextDelivery(t *testing.T) {
-	core := &fakeCore{dropNext: 1}
-	c, nodePub, corePriv := setup(t, core)
-	results := noOutcomes(t)
-	args := map[string]any{
-		"op": "rollback", "grant_id": "g-1", "grant_payload": "{}", "grant_signature": "c2ln",
+func TestAnUnavailableHelperReportsNothingUntilADeliveryReachesIt(t *testing.T) {
+	absent := func(t *testing.T) string { return filepath.Join(t.TempDir(), "absent.sock") }
+	cases := map[string]struct {
+		core  *fakeCore
+		first func(t *testing.T) string
+	}{
+		"helper down": {&fakeCore{}, absent},
+		"reply lost":  {&fakeCore{}, helperThatHangsUp},
+		"revocation list fetch failed": {&fakeCore{failRevocations: 1}, func(t *testing.T) string {
+			return fakeHelper(t, map[string]any{"status": "rolled_back"}, make(chan helperRequest, 1))
+		}},
 	}
-	absent := filepath.Join(t.TempDir(), "absent.sock")
-	_ = handleGrantTask(c, signedGrantTask(t, corePriv, args), absent, results)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c, nodePub, corePriv := setup(t, tc.core)
+			results := noOutcomes(t)
+			args := map[string]any{
+				"op": "rollback", "grant_id": "g-1", "grant_payload": "{}", "grant_signature": "c2ln",
+			}
+			if err := handleGrantTask(c, signedGrantTask(t, corePriv, args), tc.first(t), results); err != nil {
+				t.Fatal(err)
+			}
+			if len(tc.core.submitted) != 0 {
+				t.Fatalf("an unavailable helper ended the task: %s", tc.core.submitted[0].Payload)
+			}
 
-	seen := make(chan helperRequest, 1)
-	socket := fakeHelper(t, map[string]any{"status": "rolled_back"}, seen)
-	if err := handleGrantTask(c, signedGrantTask(t, corePriv, args), socket, results); err != nil {
-		t.Fatal(err)
-	}
-	body := decodeSubmitted(t, nodePub, core.submitted[0])
-	if body["helper"].(map[string]any)["status"] != "rolled_back" {
-		t.Fatalf("%v", body)
+			seen := make(chan helperRequest, 1)
+			socket := fakeHelper(t, map[string]any{"status": "rolled_back"}, seen)
+			if err := handleGrantTask(c, signedGrantTask(t, corePriv, args), socket, results); err != nil {
+				t.Fatal(err)
+			}
+			if len(seen) != 1 || len(tc.core.submitted) != 1 {
+				t.Fatalf("helper calls %d, results %d", len(seen), len(tc.core.submitted))
+			}
+			body := decodeSubmitted(t, nodePub, tc.core.submitted[0])
+			if body["helper"].(map[string]any)["status"] != "rolled_back" {
+				t.Fatalf("%v", body)
+			}
+		})
 	}
 }
 
