@@ -698,7 +698,7 @@ def system_facts(
         tool_call_key("get_reachability", {**finding, "component_id": component_id})
     ]
     if isinstance(reachability, ToolError):
-        raise reachability
+        reachability = {"status": UNKNOWN}
     return {
         "tool_text": snapshot_screening(answers, asset_id=asset_id),
         "reachability": reachability["status"],
