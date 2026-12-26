@@ -499,11 +499,95 @@ def test_parse_connect_and_absolute_requests():
         b"CONNECT bad host:443 HTTP/1.1",
         b"BREW coffee HTCPCP/1.0",
         b"CONNECT github.com:443 HTTP/1.1\r\nbroken header",
+        b" http://ok.test/ HTTP/1.1",
+        b"GET http://ok.test/ HTTP/1.1\r\nX: a\nHost: evil.test",
+        b"GET http://ok.test/ HTTP/1.1\r\nX: a\rHost: evil.test",
+        b"GET http://ok.test/ HTTP/1.1\r\nHost : evil.test",
+        b"GET\thttp://evil.test/ http://ok.test/ HTTP/1.1",
+        b"GET http://ok.test//evil.test/x HTTP/1.1",
+        b"POST http://ok.test/ HTTP/1.1\r\nTransfer-Encoding: chunked",
+        b"POST http://ok.test/ HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2",
+        b"POST http://ok.test/ HTTP/1.1\r\nContent-Length: +5",
     ],
 )
 def test_malformed_proxy_requests_are_rejected(head):
     with pytest.raises(ProxyRequestError):
         parse_request(head)
+
+
+@pytest.mark.parametrize(
+    ("target", "host_headers", "expected"),
+    [
+        ("http://ok.test/x", ["Host: evil.test"], "ok.test"),
+        ("http://ok.test/x", ["Host: ok.test", "hOsT: evil.test", "HOST:evil.test"], "ok.test"),
+        ("http://ok.test/x", [], "ok.test"),
+        ("http://user:pw@OK.test:80/x", ["Host: evil.test:80"], "ok.test"),
+        ("http://ok.test:8080/x", ["Host: ok.test"], "ok.test:8080"),
+        ("http://[2606:4700::1111]/x", ["Host: evil.test"], "[2606:4700::1111]"),
+        ("http://[2606:4700:0::1111]:8080/x", ["Host: evil.test"], "[2606:4700::1111]:8080"),
+    ],
+)
+def test_the_forwarded_host_is_the_checked_target(target, host_headers, expected):
+    head = "\r\n".join([f"GET {target} HTTP/1.1", "Accept: */*", *host_headers])
+    lines = parse_request(head.encode()).forward_head.decode().split("\r\n")
+    assert lines == [
+        "GET /x HTTP/1.1", f"Host: {expected}", "Accept: */*", "Connection: close", "", ""
+    ]
+
+
+@pytest.mark.parametrize("body", [b"", b"hello"])
+def test_a_second_request_on_the_connection_is_not_forwarded(body):
+    second = b"GET /admin HTTP/1.1\r\nHost: evil.test\r\n\r\n"
+    received = b""
+
+    async def upstream(reader, writer):
+        # Ignores `Connection: close` and keeps listening, as a careless server might.
+        nonlocal received
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.3):
+                while chunk := await reader.read(4096):
+                    received += chunk
+        writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    async def resolver(_host, _port):
+        return ["127.0.0.1"]
+
+    ledger = MemoryLedger()
+
+    async def scenario():
+        server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        run_id = ledger.open_run(
+            EgressAllowlist(purpose="t", destinations=(Destination("ok.test", port),)),
+            image="img",
+            timeout=60,
+        )
+        proxy = EgressProxy(ledger, resolver=resolver, address_check=lambda address, internal: True)
+        proxy_server = await proxy.start("127.0.0.1", 0)
+        head = (
+            f"POST http://ok.test:{port}/ HTTP/1.1\r\nHost: evil.test\r\n{_auth(run_id)}\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode()
+        async with server, proxy_server:
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", proxy_server.sockets[0].getsockname()[1]
+            )
+            writer.write(head + body + second)
+            await writer.drain()
+            await asyncio.sleep(0.05)
+            writer.write(second)
+            response = await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+        return port, response
+
+    port, response = asyncio.run(scenario())
+    assert response.startswith(b"HTTP/1.1 204")
+    assert received == (
+        f"POST / HTTP/1.1\r\nHost: ok.test:{port}\r\nContent-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode() + body
 
 
 def test_a_bad_token_is_treated_as_no_token():
