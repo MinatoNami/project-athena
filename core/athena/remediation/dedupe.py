@@ -44,6 +44,8 @@ class ForgeReader(Protocol):
 
     def read_file(self, repository: str, commit: str, path: str) -> str | None: ...
 
+    def path_kind(self, repository: str, commit: str, path: str) -> str | None: ...
+
 
 @dataclass(frozen=True)
 class EquivalentPullRequest:
@@ -105,7 +107,9 @@ def same_diff(
     return None
 
 
-def missing_from(plan: EditPlan, read: Callable[[str], str | None]) -> str | None:
+def missing_from(
+    plan: EditPlan, read: Callable[[str], str | None], kind: Callable[[str], str | None]
+) -> str | None:
     """Why the files `read` returns do not hold the planned upgrade, or None when they do."""
     for path in plan.version_files:
         text = read(path)
@@ -123,7 +127,7 @@ def missing_from(plan: EditPlan, read: Callable[[str], str | None]) -> str | Non
                     f"{plan.upgrade.to_version} or later"
                 )
         if path.rsplit("/", 1)[-1] == GO_MOD:
-            problem = go_build_problem(path, text, plan.upgrade, read)
+            problem = go_build_problem(path, text, plan.upgrade, read, kind)
             if problem:
                 return problem
     return None

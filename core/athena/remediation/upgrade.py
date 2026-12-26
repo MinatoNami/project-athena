@@ -8,6 +8,7 @@ import re
 import tomllib
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from athena.inventory.purl import normalise_name
@@ -45,6 +46,10 @@ GO_SUM = "go.sum"
 GO_WORK = "go.work"
 MAX_GO_WORK_MODULES = 100
 GO_VENDORED = "vendor/modules.txt"
+DIRECTORY = "directory"
+FILE = "file"
+LINK = "link"
+"""A symlink or a submodule: what lies behind it is not part of the commit that was read."""
 GO_VENDORS_SINCE = 14
 GO_REQUIRES_ALL_SINCE = 17
 
@@ -142,6 +147,13 @@ def read_text(root: pathlib.Path, relative: str) -> str | None:
         return path.read_bytes().decode("utf-8")
     except UnicodeDecodeError as exc:
         raise UpgradeRefused(f"{relative} is not UTF-8 text") from exc
+
+
+def path_kind(root: pathlib.Path, relative: str) -> str | None:
+    path = _inside(root, relative)
+    if not path.exists():
+        return None
+    return DIRECTORY if path.is_dir() else FILE
 
 
 def write_text(root: pathlib.Path, relative: str, text: str) -> None:
@@ -606,15 +618,20 @@ def _go_work_uses(text: str, package: str) -> list[str]:
 
 
 def go_build_problem(
-    path: str, text: str, upgrade: Upgrade, read: Callable[[str], str | None]
+    path: str,
+    text: str,
+    upgrade: Upgrade,
+    read: Callable[[str], str | None],
+    kind: Callable[[str], str | None],
 ) -> str | None:
     """Why the go.mod at `path` does not settle which copy of the package Go builds, or None.
 
     Go works in workspace mode whenever a go.work lies in the project directory or above it. Its
     replacements, and the replacements, exclusions and requirements of every module it uses, then
     decide the build. A vendor directory of the project or of the workspace is built instead of
-    the module go.mod requires. `read` returns a file of the same commit; it is never asked for a
-    path outside the repository.
+    the module go.mod requires. `read` returns a file of the same commit and `kind` says whether a
+    path in it is a DIRECTORY, a FILE or a LINK; neither is asked for a path outside the
+    repository, and both return None only for a path that does not exist.
     """
     package = upgrade.package
     versions = [version for module, version in _go_requirements(text) if module == package]
@@ -626,7 +643,12 @@ def go_build_problem(
 
     project = directory = _parent(path)
     vendored = _join(project, GO_VENDORED)
-    listed = None if _go_before(text, GO_VENDORS_SINCE) else read(vendored)
+    try:
+        listed = (
+            None if _go_before(text, GO_VENDORS_SINCE) else _go_vendor_list(vendored, read, kind)
+        )
+    except UpgradeRefused as exc:
+        return str(exc)
     # Outside a workspace, Go ignores a vendor directory that was made for one.
     if listed is not None and not _go_vendors_a_workspace(listed):
         problem = _go_vendor_problem(listed, upgrade, versions, {project: text})
@@ -662,14 +684,35 @@ def go_build_problem(
         modules[member] = found
 
     vendored = _join(directory, GO_VENDORED)
-    listed = read(vendored)
-    # Go ignores a vendor directory made for a single module here, but not because of the version
-    # in go.work: toolchains since 1.22 use a workspace's vendor directory below `go 1.22` too.
+    try:
+        listed = _go_vendor_list(vendored, read, kind)
+    except UpgradeRefused as exc:
+        return str(exc)
+    # Go ignores a vendor directory without a list or made for a single module here, but not
+    # because of the version in go.work: toolchains since 1.22 use a workspace's vendor directory
+    # below `go 1.22` too.
     if listed is not None and _go_vendors_a_workspace(listed):
         problem = _go_vendor_problem(listed, upgrade, versions, modules, (directory, work))
         if problem:
             return f"{vendored} {problem}"
     return None
+
+
+def _go_vendor_list(
+    path: str, read: Callable[[str], str | None], kind: Callable[[str], str | None]
+) -> str | None:
+    """The vendor/modules.txt at `path`, or None when there is no vendor directory.
+
+    Go treats a vendor directory without the file as one that lists nothing, so it reads as empty.
+    """
+    listed = read(path)
+    if listed is not None:
+        return listed
+    vendor = _parent(path)
+    found = kind(vendor)
+    if found == LINK:
+        raise UpgradeRefused(f"{vendor} is a link, so what Go builds from it cannot be checked")
+    return "" if found == DIRECTORY else None
 
 
 def _go_before(text: str, minor: int) -> bool:
@@ -936,13 +979,9 @@ def _plan_go(
     before = read_text(root, relative) or ""
     after = go_mod_edit(before, upgrade, path=relative)
 
-    def read(path: str) -> str | None:
-        found = read_text(root, path)
-        if found is None and path.endswith(GO_VENDORED) and _inside(root, _parent(path)).is_dir():
-            return ""  # Go treats a vendor directory without the list as one that lists nothing.
-        return found
-
-    problem = go_build_problem(relative, after, upgrade, read)
+    problem = go_build_problem(
+        relative, after, upgrade, partial(read_text, root), partial(path_kind, root)
+    )
     if problem:
         raise UpgradeRefused(problem)
     return EditPlan(

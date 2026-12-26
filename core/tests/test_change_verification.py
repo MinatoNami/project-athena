@@ -19,6 +19,8 @@ from athena.approvals.attention import (
 from athena.approvals.verification import complete_verifications, runs_for, start_verifications
 from athena.db.models import Finding, PatchWorkspace
 from athena.db.roles import API, SCHEDULER, WORKER
+from athena.remediation.dedupe import ForgeUnavailable
+from tests.forge_support import kind_in
 from tests.signer_support import make_change_record, make_user, wipe_signer_state
 from tests.test_inventory import _STEADY, _absence_scan, _vulnerable_repo
 
@@ -508,6 +510,10 @@ class Forge:
         self.asked.append((commit, path))
         return self.files.get(path)
 
+    def path_kind(self, repository, commit, path):
+        self.asked.append((commit, path))
+        return kind_in(self.files, path)
+
 
 @pytest.fixture
 def forge(monkeypatch, role_engines):
@@ -670,8 +676,13 @@ def _merged_and_scanned(engine, role_engines, forge, asset):
             "# {} v1.0.0\n## explicit\n",
             "svc/vendor/modules.txt lists {} v1.0.0",
         ),
+        (
+            "svc/vendor/example.com/a/a.go",
+            "package a\n",
+            "svc/vendor/modules.txt does not list {} v2.0.0",
+        ),
     ],
-    ids=["go-work", "vendor"],
+    ids=["go-work", "vendor", "vendor-without-its-list"],
 )
 def test_a_merged_go_upgrade_that_is_not_what_go_builds_is_not_marked_fixed(
     engine, role_engines, requester, repo, forge, path, content, reason
@@ -718,6 +729,24 @@ def test_a_merged_go_upgrade_of_an_unrecorded_project_is_not_marked_fixed(
     _observe(engine, run_id)
     assert _sweep(engine, role_engines) == []
     assert "not on record" in _run_row(engine, run_id).merge_note
+
+
+def test_a_merged_go_upgrade_is_not_marked_fixed_when_the_vendor_lookup_fails(
+    engine, role_engines, requester, repo, forge
+):
+    asset, _, finding = repo
+    package = _go_change(engine, requester, finding)
+    forge.files = {"svc/go.mod": f"module example.com/svc\n\nrequire {package} v2.0.0\n"}
+
+    def refuse(*_args):
+        raise ForgeUnavailable("api.github.com answered 502")
+
+    forge.path_kind = refuse
+    run_id = _merged_and_scanned(engine, role_engines, forge, asset)
+    _observe(engine, run_id)
+    assert _sweep(engine, role_engines) == []
+    assert "answered 502" in _run_row(engine, run_id).merge_note
+    assert _finding(engine, finding.id).state == "verifying"
 
 
 def test_a_rescan_without_the_merged_commit_does_not_count_either_way(

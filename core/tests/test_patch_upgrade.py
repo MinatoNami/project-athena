@@ -13,11 +13,13 @@ from athena.remediation.dedupe import (
     title_target,
 )
 from athena.remediation.upgrade import (
+    LINK,
     EditPlan,
     ManifestEdit,
     Upgrade,
     UpgradeRefused,
     declared_floors,
+    go_build_problem,
     go_mod_edit,
     npm_edit,
     plan_upgrade,
@@ -25,6 +27,7 @@ from athena.remediation.upgrade import (
     requirements_edit,
     rewrite_specifier,
 )
+from tests.forge_support import kind_in
 
 LODASH = Upgrade("npm", "lodash", "4.17.20", "4.17.21")
 REQUESTS = Upgrade("pypi", "requests", "2.31.0", "2.32.4")
@@ -147,6 +150,10 @@ GO_MOD_OVERRIDES = [
 ]
 
 
+def _nothing(_path):
+    return None
+
+
 @pytest.mark.parametrize("directive", GO_MOD_OVERRIDES)
 def test_a_go_mod_that_overrides_the_requirement_is_neither_planned_nor_linked(directive):
     planned = "module m\n\nrequire golang.org/x/net v0.30.0\n"
@@ -156,8 +163,8 @@ def test_a_go_mod_that_overrides_the_requirement_is_neither_planned_nor_linked(d
     with pytest.raises(UpgradeRefused, match="replaces|excludes"):
         go_mod_edit(planned + directive, XNET, path="go.mod")
     bumped = planned.replace("v0.30.0", "v0.33.0")
-    assert missing_from(plan, {"go.mod": bumped}.get) is None
-    assert missing_from(plan, {"go.mod": bumped + directive}.get) is not None
+    assert missing_from(plan, {"go.mod": bumped}.get, _nothing) is None
+    assert missing_from(plan, {"go.mod": bumped + directive}.get, _nothing) is not None
 
 
 @pytest.mark.parametrize(
@@ -213,7 +220,12 @@ def _workspace_result(tmp_path, files):
         asked.append(path)
         return bumped.get(path)
 
-    linked = missing_from(EditPlan(XNET, "svc/api", (edit,)), read)
+    def kind(path):
+        assert path.endswith("vendor") and f"{path}/modules.txt" in asked
+        asked.append(path)
+        return kind_in(bumped, path)
+
+    linked = missing_from(EditPlan(XNET, "svc/api", (edit,)), read, kind)
     assert not [p for p in asked if p.startswith("/") or ".." in p.split("/")]
     try:
         plan = plan_upgrade(tmp_path, XNET, hint="svc/api/go.mod")
@@ -559,6 +571,47 @@ def test_a_go_work_that_is_a_symlink_is_refused(tmp_path):
     os.symlink("real", tmp_path / "go.work")
     with pytest.raises(UpgradeRefused, match="symlink"):
         plan_upgrade(tmp_path, XNET)
+
+
+LISTLESS = {"svc/api/vendor/example.com/a/a.go": "package a\n"}
+
+
+@pytest.mark.parametrize("workspace", [{}, {"go.work": USE_API}], ids=["project", "in-workspace"])
+def test_a_vendor_directory_without_its_module_list_is_neither_planned_nor_linked(
+    tmp_path, workspace
+):
+    for found in _workspace_result(tmp_path, {**LISTLESS, **workspace}):
+        assert found and f"{OWN_VENDOR} does not list golang.org/x/net v0.33.0" in found
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param({"svc/api/vendor": "notes\n"}, id="a-file-named-vendor"),
+        pytest.param({**LISTLESS, "svc/api/go.mod": API.replace("1.27", "1.13")}, id="before-1.14"),
+        pytest.param(
+            {"go.work": USE_API, "vendor/example.com/a/a.go": "package a\n"},
+            id="beside-go-work-where-go-ignores-it",
+        ),
+    ],
+)
+def test_a_vendor_path_without_a_list_that_go_ignores_is_accepted(tmp_path, files):
+    assert _workspace_result(tmp_path, files) == (None, None)
+
+
+@pytest.mark.parametrize("vendor", ["svc/api/vendor", "vendor"])
+def test_a_linked_vendor_directory_is_neither_planned_nor_linked(tmp_path, vendor):
+    files = {**XNET_REPO, "go.work": USE_API, "elsewhere/a.go": "package a\n"}
+    _files(tmp_path, files)
+    os.symlink(tmp_path / "elsewhere", tmp_path / vendor)
+    with pytest.raises(UpgradeRefused, match="symlink"):
+        plan_upgrade(tmp_path, XNET, hint="svc/api/go.mod")
+
+    text = API.replace("v0.30.0", "v0.33.0")
+    reason = go_build_problem(
+        "svc/api/go.mod", text, XNET, files.get, {vendor: LINK}.get
+    )
+    assert reason and reason.startswith(f"{vendor} is a link")
 
 
 def test_plan_picks_the_only_project_that_declares_the_package(tmp_path):

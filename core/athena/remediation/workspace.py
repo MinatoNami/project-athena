@@ -7,6 +7,7 @@ import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import structlog
@@ -535,9 +536,8 @@ def _equivalent(
         open_prs, upgrade=target.upgrade, branch=outcome.branch, base=base
     ):
         pull = candidate.pull_request
-        problem = missing_from(
-            plan, lambda path, at=pull.head_commit: forge.read_file(target.repository, at, path)
-        )
+        at = (target.repository, pull.head_commit)
+        problem = missing_from(plan, partial(forge.read_file, *at), partial(forge.path_kind, *at))
         outcome.evidence.append(
             {
                 "step": "dedupe",

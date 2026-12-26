@@ -314,6 +314,9 @@ def test_the_job_links_an_equivalent_open_pr(engine, estate, repo_for, work, mon
             manifest = {"dependencies": {made["package"]: "^4.17.21"}}
             return json.dumps(lock if path.endswith("lock.json") else manifest)
 
+        def path_kind(self, repository, commit, path):
+            return None
+
     monkeypatch.setattr(patch_jobs, "forge_reader", Forge)
     assert patch_jobs.prepare_patch({"finding_id": str(made["finding_id"])})["status"] == "linked"
     [row] = _workspaces(engine, made["finding_id"])
