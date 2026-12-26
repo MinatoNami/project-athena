@@ -47,6 +47,7 @@ REVOCATION_LOOKBACK = timedelta(hours=1)
 # A poll response can be lost after core commits the dispatch, so an unfinished
 # delivery is leased, not final. The node answers a repeat without applying twice.
 GRANT_DELIVERY_LEASE = timedelta(seconds=60)
+HELPER_UNAVAILABLE = "unavailable"
 
 PENDING_GRANT_TASKS = text(
     "SELECT id, grant_id, op, grant_payload, grant_signature, nonce, dispatched_at "
@@ -447,6 +448,25 @@ def submit_grant_result(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "The grant result names another task"
         )
+    helper = result["helper"]
+    detail = {
+        "task_id": str(row.id),
+        "grant_id": str(row.grant_id),
+        "op": row.op,
+        "status": str(helper.get("status"))[:64],
+        "reason": str(helper.get("reason") or "")[:500] or None,
+    }
+    # Older agents submit this when they got no answer from the helper. It says
+    # nothing about the host, so the task stays open for the next delivery.
+    if helper.get("status") == HELPER_UNAVAILABLE:
+        record(
+            session,
+            actor=f"node:{node.id}",
+            action="NODE_GRANT_UNAVAILABLE",
+            subject=f"node:{node.id}",
+            detail=detail,
+        )
+        return {"accepted": False, "reason": "the helper gave no outcome; the task stays open"}
     session.execute(
         COMPLETE_GRANT_TASK,
         {
@@ -456,19 +476,12 @@ def submit_grant_result(
             "id": row.id,
         },
     )
-    helper = result["helper"]
     record(
         session,
         actor=f"node:{node.id}",
         action="NODE_GRANT_RESULT",
         subject=f"node:{node.id}",
-        detail={
-            "task_id": str(row.id),
-            "grant_id": str(row.grant_id),
-            "op": row.op,
-            "status": str(helper.get("status"))[:64],
-            "reason": str(helper.get("reason") or "")[:500] or None,
-        },
+        detail=detail,
     )
     return {"accepted": True}
 

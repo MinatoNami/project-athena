@@ -22,6 +22,7 @@ from athena.runtime.enforcement import (
 from athena.runtime.store import ENFORCING, OBSERVING, REMOVED, VALIDATED, settle_status
 
 DEPLOYMENT = "RUNTIME_POLICY_DEPLOYMENT"
+DEPLOYMENT_SKIPPED = "RUNTIME_POLICY_DEPLOYMENT_SKIPPED"
 DEPLOYMENT_REQUESTED = "RUNTIME_POLICY_DEPLOYMENT_REQUESTED"
 EXECUTOR_ACTOR = "executor"
 SWEEP_ACTOR = "system:worker"
@@ -35,12 +36,16 @@ BATCH = 500
 _STATES = text(
     "SELECT seq, detail FROM audit_event WHERE action = :action AND subject = :subject ORDER BY seq"
 )
+# Every event selected here must leave a marker carrying its audit_seq. One that did not
+# would be selected again by each sweep, and BATCH of them would hide all later events.
 _EXECUTOR_EVENTS = text(
     "SELECT seq, action, subject, detail FROM audit_event "
     "WHERE action IN ('CHANGE_APPLIED', 'CHANGE_ROLLED_BACK') AND actor = :actor "
     "AND at > now() - CAST(:window AS interval) AND detail ->> 'action' = ANY(:actions) "
+    "AND (action = 'CHANGE_ROLLED_BACK' OR (detail ->> 'result' = 'verified' "
+    "AND jsonb_typeof(detail -> 'observation') = 'object')) "
     "AND seq NOT IN (SELECT CAST(detail ->> 'audit_seq' AS bigint) FROM audit_event "
-    "WHERE action = :deployment AND at > now() - CAST(:seen AS interval) "
+    "WHERE action = ANY(:markers) AND at > now() - CAST(:seen AS interval) "
     "AND detail ? 'audit_seq') "
     "ORDER BY seq LIMIT :n"
 )
@@ -205,8 +210,6 @@ def _settle_other_versions(
 def _observation(session: Session, row: Any) -> Mapping[str, Any] | None:
     detail = row.detail if isinstance(row.detail, Mapping) else {}
     if row.action == "CHANGE_APPLIED":
-        if detail.get("result") != "verified":
-            return None
         observation = detail.get("observation")
         return observation if isinstance(observation, Mapping) else None
     applied = session.execute(
@@ -226,15 +229,13 @@ def record_deployments(session: Session) -> dict[str, int]:
             "actor": EXECUTOR_ACTOR,
             "window": WINDOW,
             "seen": SEEN_WINDOW,
-            "deployment": DEPLOYMENT,
+            "markers": [DEPLOYMENT, DEPLOYMENT_SKIPPED],
             "actions": sorted(SENSOR_ACTIONS),
             "n": BATCH,
         },
     ).all()
     for row in rows:
         observation = _observation(session, row)
-        if row.action == "CHANGE_APPLIED" and observation is None:
-            continue
         policy = None
         node_id = None
         if observation is not None:
@@ -244,6 +245,17 @@ def record_deployments(session: Session) -> dict[str, int]:
             except ValueError:
                 policy = None
         if policy is None or node_id is None:
+            record(
+                session,
+                actor=SWEEP_ACTOR,
+                action=DEPLOYMENT_SKIPPED,
+                subject=str(row.subject),
+                detail={
+                    "audit_seq": row.seq,
+                    "event": row.action,
+                    "reason": "the event names no known runtime policy and node",
+                },
+            )
             counts["skipped"] += 1
             continue
         change = str(row.subject)

@@ -26,6 +26,7 @@ from athena_executor.grants import VerifiedGrant
 from athena_executor.nodes import NodeUnavailable
 from athena_executor.registry import ActionRegistry, default_registry
 from athena_executor.runner import Runner, RunStatus, plan_digest
+from athena_executor.service import RECORD_STATE
 
 NOW = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
 NODE = "6f1c1d2e-0000-4000-8000-000000000001"
@@ -212,6 +213,23 @@ def test_a_helper_that_cannot_restore_needs_a_human():
     assert run(nodes).status is RunStatus.ROLLBACK_FAILED
     nodes = FakeNodes({"apply": [{"status": "drifted"}], "rollback": [{"status": "x"}]})
     assert run(nodes).status is RunStatus.ROLLBACK_FAILED
+
+
+def test_a_rollback_the_helper_refuses_is_not_recorded_as_rolled_back():
+    plan = sensor_plan(POLICY_APPLY, f"node:{NODE}", parameters())
+    refused = {"status": "refused", "reason": "a later grant changed the policy"}
+
+    def runner(nodes: FakeNodes) -> Runner:
+        registry = ActionRegistry([SensorPolicyAction(POLICY_APPLY)])
+        return Runner(registry, context_factory(nodes=nodes))
+
+    nodes = FakeNodes({"rollback": [refused]})
+    requested = runner(nodes).roll_back(grant(), plan, "a person requested a rollback")
+    nodes = FakeNodes({"verify": [{"status": "drifted"}], "rollback": [refused]})
+    recovered = runner(nodes).recover(grant(), plan)
+    for result in (requested, recovered):
+        assert result.status is RunStatus.ROLLBACK_FAILED
+        assert RECORD_STATE[result.status] == "needs_human"
 
 
 def test_recovery_verifies_then_rolls_back():

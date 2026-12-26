@@ -34,6 +34,13 @@ type Operation interface {
 	Rollback(snapshot json.RawMessage) error
 }
 
+// rollbackGuard is for an operation whose snapshot is of a slot that later grants
+// can fill. It refuses a rollback that would undo them. Only a rollback requested
+// afterwards asks: compensation for a failed apply runs before any other grant can.
+type rollbackGuard interface {
+	CheckRollback(entry *JournalEntry, later []*JournalEntry) error
+}
+
 func decodeParams(raw json.RawMessage, into any, keys ...string) error {
 	var present map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &present); err != nil {

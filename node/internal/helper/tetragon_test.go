@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -21,6 +22,8 @@ type fakeTetra struct {
 	loaded  map[string]string
 	missing bool
 	failOn  string
+	// failAdds fails that many adds and then lets them through.
+	failAdds int
 }
 
 func newFakeTetra() *fakeTetra { return &fakeTetra{loaded: map[string]string{}} }
@@ -51,6 +54,10 @@ func (f *fakeTetra) Run(name string, args ...string) (string, error) {
 		raw, _ := json.Marshal(list)
 		return string(raw), nil
 	case "add":
+		if f.failAdds > 0 {
+			f.failAdds--
+			return "", fmt.Errorf("injected failure: %s", call)
+		}
 		content, err := os.ReadFile(args[2])
 		if err != nil {
 			return "", err
@@ -362,4 +369,108 @@ func TestPolicyApplyReplacesOnlyTheHashTheGrantNames(t *testing.T) {
 	if resp := r.do(OpApply, payload, sig); resp.Status != StatusRefused || !strings.Contains(resp.Reason, "only an apply") {
 		t.Fatalf("remove with replaces: %+v", resp)
 	}
+}
+
+func TestPolicyRollbackIsRefusedOnceTheGrantNoLongerHoldsTheNode(t *testing.T) {
+	const name = "athena-block-exec"
+	a := func() map[string]any { return policyParamsFor(t, policyDocument("Post", "Sigkill"), "enforce") }
+	b := func(replaces any) map[string]any {
+		p := policyParamsFor(t, policyDocument(), "observe")
+		p["replaces"] = replaces
+		return p
+	}
+	type env struct {
+		r     *rig
+		tetra *fakeTetra
+		path  string
+	}
+	setup := func(t *testing.T) env {
+		r, tetra, dir := tetraRig(t)
+		return env{r, tetra, filepath.Join(dir, "athena-"+name+".yaml")}
+	}
+	apply := func(t *testing.T, e env, action string, params map[string]any) (string, string) {
+		t.Helper()
+		e.r.now = e.r.now.Add(time.Second)
+		payload, sig := e.r.grant(action, params, nil)
+		expectStatus(t, e.r.do(OpApply, payload, sig), StatusVerified, "")
+		return payload, sig
+	}
+	holds := func(t *testing.T, e env, want any) {
+		t.Helper()
+		content, err := os.ReadFile(e.path)
+		if want == nil {
+			if !os.IsNotExist(err) || len(e.tetra.loaded) != 0 {
+				t.Fatal("a policy is on the node")
+			}
+			return
+		}
+		if err != nil || digestOf(content) != want || e.tetra.loaded[name] != string(content) {
+			t.Fatalf("the node does not hold %v: %v", want, err)
+		}
+	}
+
+	t.Run("replaced", func(t *testing.T) {
+		e := setup(t)
+		payload, sig := apply(t, e, ActionSensorPolicyApply, a())
+		next, nextSig := apply(t, e, ActionSensorPolicyApply, b(a()["content_hash"]))
+		for range 2 {
+			expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRefused, "later grant")
+			holds(t, e, b(nil)["content_hash"])
+		}
+		expectStatus(t, e.r.do(OpVerify, payload, sig), StatusDrifted, "")
+		expectStatus(t, e.r.do(OpRollback, next, nextSig), StatusRolledBack, "")
+		holds(t, e, a()["content_hash"])
+		expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRolledBack, "")
+		holds(t, e, nil)
+	})
+	t.Run("same document put back by a later grant", func(t *testing.T) {
+		e := setup(t)
+		payload, sig := apply(t, e, ActionSensorPolicyApply, a())
+		apply(t, e, ActionSensorPolicyRemove, a())
+		apply(t, e, ActionSensorPolicyApply, a())
+		expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRefused, "later grant")
+		holds(t, e, a()["content_hash"])
+	})
+	t.Run("removal followed by another version", func(t *testing.T) {
+		e := setup(t)
+		apply(t, e, ActionSensorPolicyApply, a())
+		payload, sig := apply(t, e, ActionSensorPolicyRemove, a())
+		apply(t, e, ActionSensorPolicyApply, b(nil))
+		expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRefused, "later grant")
+		holds(t, e, b(nil)["content_hash"])
+	})
+	t.Run("changed outside Athena", func(t *testing.T) {
+		e := setup(t)
+		payload, sig := apply(t, e, ActionSensorPolicyApply, a())
+		if err := os.WriteFile(e.path, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRefused, "not the one this grant left")
+		if content, _ := os.ReadFile(e.path); string(content) != "{}" {
+			t.Fatal("the file was changed")
+		}
+	})
+	t.Run("interrupted apply", func(t *testing.T) {
+		e := setup(t)
+		apply(t, e, ActionSensorPolicyApply, a())
+		payload, sig := apply(t, e, ActionSensorPolicyApply, b(a()["content_hash"]))
+		var grant struct {
+			ID string `json:"grant_id"`
+		}
+		if err := json.Unmarshal([]byte(payload), &grant); err != nil {
+			t.Fatal(err)
+		}
+		e.r.helper.Store.Entry(grant.ID).State = JournalApplying
+		delete(e.tetra.loaded, name)
+		expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRolledBack, "")
+		holds(t, e, a()["content_hash"])
+	})
+	t.Run("failed replacement is still compensated", func(t *testing.T) {
+		e := setup(t)
+		apply(t, e, ActionSensorPolicyApply, a())
+		e.tetra.failAdds = 1
+		payload, sig := e.r.grant(ActionSensorPolicyApply, b(a()["content_hash"]), nil)
+		expectStatus(t, e.r.do(OpApply, payload, sig), StatusRolledBack, "apply failed")
+		holds(t, e, a()["content_hash"])
+	})
 }
