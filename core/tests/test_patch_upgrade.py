@@ -13,6 +13,7 @@ from athena.remediation.dedupe import (
     title_target,
 )
 from athena.remediation.upgrade import (
+    DIRECTORY,
     LINK,
     EditPlan,
     ManifestEdit,
@@ -600,8 +601,21 @@ def test_a_merged_go_pin_is_held_to_what_go_mod_requires_now(required, vendored,
     listed = f"# golang.org/x/net {vendored}\n"
     listed += "## explicit\n" if required else ""
     files = {OWN_VENDOR: listed + "golang.org/x/net/html\n"}
-    problem = go_build_problem("svc/api/go.mod", text, pin, files.get)
+    problem = go_build_problem("svc/api/go.mod", text, pin, files.get, _nothing)
     assert problem is None if reason is None else problem and reason in problem
+
+
+@pytest.mark.parametrize(
+    "required", ["v0.33.0", "v0.35.0", None], ids=["pin", "moved-on", "indirect"]
+)
+def test_a_go_pin_is_not_settled_by_a_vendor_directory_without_its_list(required):
+    pin = Upgrade("golang", "golang.org/x/net", "0.34.0", "0.33.0", exact=True)
+    text = "module example.com/api\n\ngo 1.24\n\nrequire example.com/a v1.0.0\n"
+    text += f"require golang.org/x/net {required}\n" if required else ""
+    vendor = {"svc/api/vendor": DIRECTORY}.get
+    problem = go_build_problem("svc/api/go.mod", text, pin, {}.get, vendor)
+    assert problem and problem.startswith(f"{OWN_VENDOR} does not list ")
+    assert go_build_problem("svc/api/go.mod", text, pin, {}.get, _nothing) is None
 
 
 def test_a_vendor_directory_without_its_module_list_is_not_planned(tmp_path):
@@ -780,9 +794,9 @@ def test_only_the_exact_version_is_equivalent_to_a_pin(tmp_path):
 
     _files(tmp_path, {"requirements.txt": "requests>=2.31\n"})
     plan = plan_upgrade(tmp_path, pin)
-    assert missing_from(plan, lambda _: "requests==2.32.3\n") is None
+    assert missing_from(plan, lambda _: "requests==2.32.3\n", _nothing) is None
     for other in ("requests==2.32.4\n", "requests>=2.32.3\n"):
-        assert missing_from(plan, lambda _, text=other: text) is not None
+        assert missing_from(plan, lambda _, text=other: text, _nothing) is not None
 
 
 def test_dedupe_normalises_python_names_and_go_modules():
