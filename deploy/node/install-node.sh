@@ -49,7 +49,8 @@ BUNDLE="${BUNDLE:-$BIN_SRC.sigstore.json}"
 . "$VERIFY_LIB"
 
 STAGED_BIN="$(mktemp)"
-trap 'rm -f "$STAGED_BIN"' EXIT
+STAGED_PROVENANCE=""
+trap 'rm -f "$STAGED_BIN" ${STAGED_PROVENANCE:+"$STAGED_PROVENANCE"}' EXIT
 cp "$BIN_SRC" "$STAGED_BIN"
 BIN_SHA256="$( (sha256sum "$STAGED_BIN" 2>/dev/null || shasum -a 256 "$STAGED_BIN") | cut -d' ' -f1)"
 if [[ -n "$SKIP_VERIFY_REASON" ]]; then
@@ -79,8 +80,17 @@ fi
 install -m 0755 "$STAGED_BIN" /usr/local/bin/athena-node
 install -m 0644 "$UNIT_SRC" /etc/systemd/system/athena-node.service
 install -d -m 0700 -o athena-node -g athena-node /var/lib/athena-node
-printf '%s\n' "$PROVENANCE" > /var/lib/athena-node/binary-provenance
-chmod 0644 /var/lib/athena-node/binary-provenance
+
+# The agent owns /var/lib/athena-node, so root must not write there: a planted symlink would be
+# followed. The provenance record lives where the agent cannot write or replace it.
+install -d -m 0755 -o root -g root /etc/athena-node
+STAGED_PROVENANCE="$(mktemp /etc/athena-node/.binary-provenance.XXXXXX)"
+printf '%s\n' "$PROVENANCE" > "$STAGED_PROVENANCE"
+chmod 0644 "$STAGED_PROVENANCE"
+mv -f "$STAGED_PROVENANCE" /etc/athena-node/binary-provenance
+# Earlier installs left a copy in the agent's directory. rm drops the name, never a link's target.
+rm -f /var/lib/athena-node/binary-provenance \
+    || echo "  could not remove the old /var/lib/athena-node/binary-provenance; ignore its contents" >&2
 
 if (( ALREADY_ENROLLED )) && [[ -z "$TOKEN" ]]; then
     echo "  already enrolled; keeping the existing identity"
