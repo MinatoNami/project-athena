@@ -128,6 +128,7 @@ def _investigate_once(payload: dict[str, Any]) -> dict[str, Any]:
             evidence_ids=context["evidence_ids"],
             max_evidence_requests=context["max_evidence_requests"],
             evidence_results=context["evidence_results"],
+            shown_evidence=context["shown_evidence"],
         )
 
     if not result.succeeded:
@@ -299,21 +300,47 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
         evidence_results = evidence_results_for(
             session, finding.id, request_id=evidence_request_id
         )
-        consumed_evidence_ids = [r["evidence_id"] for r in fit_evidence(evidence_results)]
+        shown_evidence = fit_evidence(evidence_results)
         evidence_fingerprint = (
             {
-                "evidence": sorted(r["content_hash"] for r in evidence_results),
-                "evidence_shown": sorted(consumed_evidence_ids),
+                "evidence_shown": shown_evidence,
+                "evidence_screened": sorted(r["content_hash"] for r in evidence_results),
             }
             if evidence_results else {}
         )
+        seed = {
+            "asset": {
+                "name": asset.display_name, "kind": asset.kind, "tier": asset.tier,
+                "exposure": asset.exposure,
+                "os": asset.attributes.get("os_version"),
+            },
+            "component": {
+                "name": component.name, "version": component.version,
+                "ecosystem": component.ecosystem,
+            },
+            "advisory": {
+                "id": vulnerability.id, "summary": vulnerability.summary,
+                "severity": vulnerability.severity, "cvss": vulnerability.cvss_score,
+                "known_exploited": vulnerability.kev,
+                "fixed_in": finding.fixed_version,
+                **({"malicious": True} if vulnerability.malicious else {}),
+            },
+            "match": {
+                "method": finding.match_method,
+                "confidence": finding.match_confidence,
+            },
+        }
+        shared_seed = {
+            **seed, "asset": {k: v for k, v in seed["asset"].items() if k != "name"}
+        }
 
         return {
             "return_state": return_state,
             "evidence_ids": sorted(evidence_ids),
             "max_evidence_requests": max_evidence_requests,
             "evidence_results": evidence_results,
-            "consumed_evidence_ids": consumed_evidence_ids,
+            "shown_evidence": shown_evidence,
+            "consumed_evidence_ids": [r["evidence_id"] for r in shown_evidence],
             "asset_id": str(asset.id),
             "component_id": str(component.id),
             "vulnerability_id": vulnerability.id,
@@ -325,28 +352,7 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
                 or vulnerability.cwe
                 or vulnerability.details
             ),
-            "seed": {
-                "asset": {
-                    "name": asset.display_name, "kind": asset.kind, "tier": asset.tier,
-                    "exposure": asset.exposure,
-                    "os": asset.attributes.get("os_version"),
-                },
-                "component": {
-                    "name": component.name, "version": component.version,
-                    "ecosystem": component.ecosystem,
-                },
-                "advisory": {
-                    "id": vulnerability.id, "summary": vulnerability.summary,
-                    "severity": vulnerability.severity, "cvss": vulnerability.cvss_score,
-                    "known_exploited": vulnerability.kev,
-                    "fixed_in": finding.fixed_version,
-                    **({"malicious": True} if vulnerability.malicious else {}),
-                },
-                "match": {
-                    "method": finding.match_method,
-                    "confidence": finding.match_confidence,
-                },
-            },
+            "seed": seed,
             "fingerprint": context_fingerprint(
                 {
                     "vulnerability": vulnerability.id,
@@ -356,6 +362,8 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
                     "exposure": asset.exposure,
                     "release": asset.attributes.get("distro_release"),
                     "fixed_in": finding.fixed_version,
+                    "seed": shared_seed,
+                    "evidence_menu": [sorted(evidence_ids), max_evidence_requests],
                     "established": sorted(established),
                     "system_facts": system,
                     "advisory_describes_flaw": bool(

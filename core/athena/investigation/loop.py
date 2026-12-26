@@ -382,6 +382,7 @@ def investigate(
     evidence_ids: Any = (),
     max_evidence_requests: int = 0,
     evidence_results: list[dict[str, Any]] | None = None,
+    shown_evidence: list[dict[str, Any]] | None = None,
     scope: InvestigationScope | None = None,
 ) -> Investigation:
     started = time.monotonic()
@@ -430,7 +431,9 @@ def investigate(
         + _evidence_menu(scope)
     )
     if evidence_results:
-        shown_results = fit_evidence(evidence_results)
+        shown_results = (
+            fit_evidence(evidence_results) if shown_evidence is None else shown_evidence
+        )
         question += (
             "\n\nResults of earlier evidence requests for this finding:\n"
             + guard.quote({"evidence_results": evidence_results},

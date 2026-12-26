@@ -703,6 +703,71 @@ def test_a_result_left_out_of_one_prompt_is_first_in_its_own_follow_up(
     assert len(prompts) == 2
 
 
+@pytestmark_db
+def test_a_cached_verdict_is_reused_only_for_the_same_fitted_evidence(ingest_session, monkeypatch):
+    from athena.workers.investigate import _load, investigate_finding
+
+    estate = ingest_session
+    small = _stored(
+        estate, [{"value": f"a{n}-".ljust(500, "x")} for n in range(3)], minutes=1
+    )
+    large = _stored(
+        estate, [{"value": f"large-{n}-".ljust(500, "y")} for n in range(6)], minutes=2
+    )
+    prompts = _answering(monkeypatch, lambda: None)
+
+    def ask(trigger) -> str:
+        estate.finding.investigation_id = None
+        estate.finding.state = "discovered"
+        estate.session.flush()
+        return investigate_finding(_follow_up(estate, trigger))["status"]
+
+    assert ask(small) == "investigated"
+    assert ask(large) == "investigated"
+    assert "large-5-" not in prompts[0] and "large-5-" in prompts[1]
+    assert ask(small) == "cached" and ask(large) == "cached"
+    assert len(prompts) == 2
+
+    estate.finding.investigation_id = None
+    estate.finding.state = "discovered"
+    estate.session.flush()
+    shown = _load(str(estate.finding.id), evidence_request_id=large.request_id)["shown_evidence"]
+    assert json.dumps({"evidence_results": shown}, indent=2) in prompts[1]
+
+
+@pytestmark_db
+def test_the_cache_key_covers_the_facts_the_prompt_states(ingest_session):
+    from athena.workers.investigate import _load
+
+    estate = ingest_session
+    session, finding = estate.session, estate.finding
+    vulnerability = session.get(Vulnerability, finding.vulnerability_id)
+
+    def key() -> str:
+        session.flush()
+        return _load(str(finding.id))["fingerprint"]
+
+    seen = {key()}
+    estate.asset.display_name = "the-same-kind-of-host"
+    assert key() in seen
+    for target, field, value in [
+        (vulnerability, "kev", True),
+        (vulnerability, "severity", "critical"),
+        (vulnerability, "summary", "a different flaw"),
+        (finding, "match_method", "distro_advisory"),
+        (finding, "match_confidence", 0.91),
+        (estate.component, "version", "1.1"),
+        (estate.asset, "kind", "vm"),
+        (estate.asset, "attributes", {"os_version": "24.04"}),
+        (estate.node, "revoked_at", datetime.now(UTC)),
+    ]:
+        setattr(target, field, value)
+        fresh = key()
+        assert fresh not in seen, field
+        assert key() == fresh
+        seen.add(fresh)
+
+
 def test_a_result_with_nothing_that_fits_is_left_out_rather_than_claimed():
     huge = {"query_id": "q", "status": "ok", "asset_id": "a" * 7000, "rows": [{"k": "v"}]}
     small = {"query_id": "r", "status": "ok", "rows": [{"k": "v"}]}
