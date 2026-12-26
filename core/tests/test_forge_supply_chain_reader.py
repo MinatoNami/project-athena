@@ -86,6 +86,43 @@ def test_github_workflow_runs_are_read_from_the_envelope_across_pages():
     assert check.observations[0].detail["after_run"] == 41
 
 
+@pytest.mark.parametrize("repository", ["github.com/acme/app", "gitlab.example.com/group/app"])
+@pytest.mark.parametrize(
+    "second", [Reply(500, b"{}"), Reply(200, b"{}"), Reply(200, b'{"workflow_runs": null}')]
+)
+def test_a_failure_on_a_later_page_lists_nothing(repository, second):
+    # Every item is a run with a gap after it, or a probe, so a partial list would be reported.
+    item = {
+        "id": 1, "iid": 5, "number": 5, "path": "ci.yml", "state": "closed", "head": {"ref": "x"},
+        "title": "docs: dependency audit notes", "source_branch": "x",
+    }
+
+    class LaterPageFails:
+        def __init__(self):
+            self.pages = []
+
+        def exchange(self, *, url, **_):
+            parts = urlsplit(url)
+            page = parse_qs(parts.query)["page"][0]
+            self.pages.append(page)
+            if page != "1":
+                return second
+            items = [{**item, "run_number": n * 2, "iid": n * 2} for n in range(1, 101)]
+            listed = {"workflow_runs": items} if parts.path.endswith("/runs") else items
+            return Reply(200, json.dumps(listed).encode())
+
+    transport = LaterPageFails()
+    client = ForgeClient(HOSTS, TOKEN, transport=transport, max_pages=10)
+    for read in (client.workflow_runs, client.pull_requests):
+        with pytest.raises(ForgeUnavailable):
+            read(repository)
+    assert transport.pages == ["1", "2", "1", "2"]
+
+    check = supply_forge.check(client, repository)
+    assert check.observations == [] and check.stats == {}
+    assert len(check.problems) == 2
+
+
 def test_github_pull_requests_include_closed_ones_and_find_the_probe():
     pulls = [
         {

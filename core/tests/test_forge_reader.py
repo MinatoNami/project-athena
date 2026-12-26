@@ -20,7 +20,7 @@ from athena.remediation.forge import (
     locate,
     parse_forge_hosts,
 )
-from athena.remediation.upgrade import Upgrade
+from athena.remediation.upgrade import DIRECTORY, FILE, LINK, Upgrade
 
 TOKEN = "read-only-token"  # noqa: S105
 PUBLIC = "140.82.112.6"
@@ -375,6 +375,76 @@ def test_a_file_is_read_at_one_commit(fake, repository, route):
         client.read_file(repository, HEAD, "apps/one/package.json")
     with pytest.raises(ForgeUnavailable, match="full commit"):
         client.read_file(repository, "", "apps/one/package.json")
+
+
+GITHUB_VENDOR = "/repos/acme/app/contents/svc/api/vendor"
+GITLAB_TREE = "/api/v4/projects/group%2Fapp/repository/tree"
+
+
+@pytest.mark.parametrize(
+    ("answer", "kind"),
+    [
+        ([{"name": "example.com", "type": "dir"}], DIRECTORY),
+        ([], DIRECTORY),
+        ({"name": "vendor", "type": "file"}, FILE),
+        ({"name": "vendor", "type": "symlink", "target": "../lib"}, LINK),
+        ({"name": "vendor", "type": "submodule"}, LINK),
+        (None, None),
+    ],
+)
+def test_github_says_what_a_path_is_at_one_commit(fake, answer, kind):
+    fake.routes[GITHUB_VENDOR] = answer
+    assert _reader(fake).path_kind("github.com/acme/app", HEAD, "svc/api/vendor") == kind
+    assert [(path, query) for _, path, query, _ in fake.seen] == [(GITHUB_VENDOR, {"ref": HEAD})]
+
+
+def _entry(name, type_="blob", mode="100644"):
+    return {"name": name, "type": type_, "mode": mode}
+
+
+@pytest.mark.parametrize(
+    ("entry", "kind"),
+    [
+        (_entry("vendor", "tree", "040000"), DIRECTORY),
+        (_entry("vendor"), FILE),
+        (_entry("vendor", mode="120000"), LINK),
+        (_entry("vendor", "commit", "160000"), LINK),
+        (_entry("vendored", "tree", "040000"), None),
+    ],
+)
+def test_gitlab_says_what_a_path_is_from_its_parent(fake, entry, kind):
+    client = _reader(fake)
+    fake.routes[GITLAB_TREE] = [_entry(f"f{n}") for n in range(120)] + [entry]
+    assert client.path_kind("gitlab.example.com/group/app", HEAD, "svc/api/vendor") == kind
+    assert [query["page"] for _, _, query, _ in fake.seen] == ["1", "2"]
+    assert {(query["ref"], query["path"]) for _, _, query, _ in fake.seen} == {(HEAD, "svc/api")}
+    assert client.path_kind("gitlab.example.com/group/app", HEAD, "vendor") == kind
+    assert "path" not in fake.seen[-1][2]
+
+
+def test_a_failed_or_cut_off_lookup_never_means_that_the_path_is_missing(fake):
+    client = _reader(fake)
+    gitlab, github = "gitlab.example.com/group/app", "github.com/acme/app"
+    with pytest.raises(ForgeUnavailable, match="answered 404"):
+        client.path_kind(gitlab, HEAD, "vendor")
+    for listing, reason in (
+        ([], "lists nothing"),
+        ({"message": "no"}, "not a list"),
+        ([{"type": "tree"}], "malformed"),
+        ([_entry(f"f{n}") for n in range(1001)], "incomplete"),
+    ):
+        fake.routes[GITLAB_TREE] = listing
+        with pytest.raises(ForgeUnavailable, match=reason):
+            client.path_kind(gitlab, HEAD, "vendor")
+    fake.routes[GITHUB_VENDOR] = {"message": "no"}
+    with pytest.raises(ForgeUnavailable, match="does not say"):
+        client.path_kind(github, HEAD, "svc/api/vendor")
+    fake.status = 502
+    for repository in (gitlab, github):
+        with pytest.raises(ForgeUnavailable, match="502"):
+            client.path_kind(repository, HEAD, "svc/api/vendor")
+        with pytest.raises(ForgeUnavailable, match="full commit"):
+            client.path_kind(repository, "main", "svc/api/vendor")
 
 
 def test_the_default_branch_is_read_from_the_repository(fake):

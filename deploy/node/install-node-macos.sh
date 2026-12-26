@@ -141,12 +141,74 @@ refuse_path() {
     exit 1
 }
 
+# Prints why someone other than root could change what is in this directory, or nothing.
+dir_problem() {
+    if [[ -L "$1" ]]; then echo "is a symbolic link"
+    elif [[ ! -d "$1" ]]; then echo "is not a directory"
+    else release_not_root_only "$1"
+    fi
+}
+
 require_root_only_dir() {
-    local dir="$1" problem
-    [[ ! -L "$dir" ]] || refuse_path "$dir" "is a symbolic link"
-    [[ -d "$dir" ]] || refuse_path "$dir" "is not a directory"
-    problem="$(release_not_root_only "$dir")"
-    [[ -z "$problem" ]] || refuse_path "$dir" "$problem"
+    local problem
+    problem="$(dir_problem "$1")"
+    [[ -z "$problem" ]] || refuse_path "$1" "$problem"
+}
+
+# The same rules for a directory and everything above it. Prints the first problem.
+# One that does not exist passes if only root could create it.
+path_problem() {
+    local path="" part parts problem
+    problem="$(dir_problem /)"
+    [[ -z "$problem" ]] || { echo "/ $problem"; return; }
+    IFS=/ read -r -a parts <<< "${1#/}"
+    for part in "${parts[@]}"; do
+        path="$path/$part"
+        [[ -e "$path" || -L "$path" ]] || return 0
+        problem="$(dir_problem "$path")"
+        [[ -z "$problem" ]] || { echo "$path $problem"; return; }
+    done
+}
+
+# The same rules for an executable. Prints the first problem.
+executable_problem() {
+    local target="$1" problem
+    [[ "$target" == /* ]] || { echo "'$target' is not an absolute path"; return; }
+    [[ "${target##*/}" == athena-node ]] || { echo "$target is not an athena-node, so what it runs is unknown"; return; }
+    problem="$(path_problem "$(dirname "$target")")"
+    [[ -z "$problem" ]] || { echo "$problem"; return; }
+    if [[ -L "$target" ]]; then problem="is a symbolic link"
+    elif [[ ! -f "$target" || ! -x "$target" ]]; then problem="is not an executable file"
+    else problem="$(release_not_root_only "$target")"
+    fi
+    [[ -z "$problem" ]] || echo "$target $problem"
+}
+
+# Prints why launchd must not be given this saved plist, or nothing. launchd runs Program, or the
+# first of ProgramArguments without it; every one that is there must pass. So must its PATH, where
+# the agent looks for docker and other tools: earlier plists also listed Homebrew's directories.
+plist_problem() {
+    local plist="$1" key program found=0 problem search dir dirs
+    [[ -f "$plist" && ! -L "$plist" ]] || { echo "its launch daemon file is not a regular file"; return; }
+    problem="$(release_not_root_only "$plist")"
+    [[ -z "$problem" ]] || { echo "its launch daemon file $problem"; return; }
+    for key in Program ProgramArguments:0; do
+        program="$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist" 2>/dev/null)" || continue
+        found=1
+        problem="$(executable_problem "$program")"
+        [[ -z "$problem" ]] || { echo "$problem"; return; }
+    done
+    (( found )) || { echo "its launch daemon file does not say what it runs"; return; }
+    search="$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:PATH" "$plist" 2>/dev/null)" || return 0
+    IFS=: read -r -a dirs <<< "$search"
+    for dir in "${dirs[@]}"; do
+        # macOS itself keeps these from being changed.
+        case "$dir" in /usr/bin|/bin|/usr/sbin|/sbin) continue ;; esac
+        if [[ "$dir" != /* ]]; then problem="'$dir' is not an absolute path"
+        else problem="$(path_problem "$dir")"
+        fi
+        [[ -z "$problem" ]] || { echo "$problem (the earlier daemon looks for tools in $dir)"; return; }
+    done
 }
 
 # Checks every directory from / down. With "create", missing ones are made root:wheel 0755.
@@ -179,6 +241,7 @@ BACKUP=""       # root-only copy of the files above, as they were before this ru
 HAD=" "         # which of them existed
 WAS_LOADED=0
 ROLL_BACK=0     # set from before the old daemon is stopped until the new one is confirmed
+UNSAFE=""       # why the earlier daemon must not be started again
 
 put_back() {
     local dst="$1" saved
@@ -193,16 +256,32 @@ put_back() {
 
 # Returns nonzero, having said why, unless everything is as it was before this run.
 roll_back() {
-    local dst ok=1
+    local dst saved ok=1
     echo "the install did not finish; restoring what was there before" >&2
     if daemon_loaded && ! stop_daemon; then
         echo "  could not stop the new daemon" >&2
         ok=0
     fi
-    for dst in "${INSTALLED[@]}"; do
+    for dst in "$BIN_DST" "$PROVENANCE_DST"; do
         put_back "$dst" || { echo "  could not restore $dst" >&2; ok=0; }
     done
-    if (( ok && WAS_LOADED )); then
+    # Judged once the binary is back and before the plist is: launchd also starts whatever is in
+    # /Library/LaunchDaemons when the Mac restarts, so an unsafe plist must not be there at all.
+    saved="$BACKUP/$(basename "$PLIST_DST")"
+    if [[ -e "$saved" || -L "$saved" ]]; then
+        UNSAFE="$(plist_problem "$saved")"
+    fi
+    if [[ -n "$UNSAFE" ]]; then
+        rm -f "$PLIST_DST" "$PLIST_DST.new" \
+            || { echo "  could not remove $PLIST_DST: delete it before this Mac restarts" >&2; ok=0; }
+    else
+        put_back "$PLIST_DST" || { echo "  could not restore $PLIST_DST" >&2; ok=0; }
+    fi
+    if [[ -n "$UNSAFE" ]]; then
+        echo "  the earlier daemon was NOT started again, and will not start when this Mac restarts:" >&2
+        echo "  $UNSAFE" >&2
+        echo "  someone other than root could have replaced what it runs as root" >&2
+    elif (( ok && WAS_LOADED )); then
         if launchctl bootstrap system "$PLIST_DST" && daemon_stays_up; then
             echo "  the earlier daemon is running again" >&2
         else
@@ -215,7 +294,7 @@ roll_back() {
     if [[ -s "$STATE_DIR/node.json" ]] && (( ! ENROLLED )); then
         echo "  this Mac is now enrolled and keeps its identity: run this again without --token" >&2
     fi
-    (( ok ))
+    [[ -z "$UNSAFE" ]] && (( ok ))
 }
 
 cleanup() {
@@ -225,9 +304,19 @@ cleanup() {
     set +e
     rm -rf "$STAGE"
     if (( ROLL_BACK )) && ! roll_back; then
-        echo "RESTORE FAILED: this Mac may have no working athena-node daemon." >&2
-        echo "  the earlier files are kept in $BACKUP; log: $LOG_FILE" >&2
-        echo "  once they are back in place: sudo launchctl bootstrap system $PLIST_DST" >&2
+        if [[ -n "$UNSAFE" ]]; then
+            echo "NOT RESTORED: this Mac has no working athena-node daemon." >&2
+            echo "  to repair it, run this installer again with a signed athena-node; it is installed" >&2
+            echo "  in $BIN_DIR, where only root can write, and the earlier copy is not used" >&2
+            [[ ! -s "$STATE_DIR/node.json" ]] \
+                || echo "  this Mac stays enrolled, so no --token is needed" >&2
+            echo "  the earlier launch daemon file is kept in $BACKUP for reference: do not put it back" >&2
+            echo "  log: $LOG_FILE" >&2
+        else
+            echo "RESTORE FAILED: this Mac may have no working athena-node daemon." >&2
+            echo "  the earlier files are kept in $BACKUP; log: $LOG_FILE" >&2
+            echo "  once they are back in place: sudo launchctl bootstrap system $PLIST_DST" >&2
+        fi
     elif [[ -n "$BACKUP" ]]; then
         rm -rf "$BACKUP"
         rmdir "$BIN_DIR" "$ROOT_DIR" "$STATE_DIR" 2>/dev/null
