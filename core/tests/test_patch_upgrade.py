@@ -156,8 +156,8 @@ def test_a_go_mod_that_overrides_the_requirement_is_neither_planned_nor_linked(d
     with pytest.raises(UpgradeRefused, match="replaces|excludes"):
         go_mod_edit(planned + directive, XNET, path="go.mod")
     bumped = planned.replace("v0.30.0", "v0.33.0")
-    assert missing_from(plan, lambda _: bumped) is None
-    assert missing_from(plan, lambda _: bumped + directive) is not None
+    assert missing_from(plan, {"go.mod": bumped}.get) is None
+    assert missing_from(plan, {"go.mod": bumped + directive}.get) is not None
 
 
 @pytest.mark.parametrize(
@@ -189,6 +189,165 @@ def _files(root, files):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
+
+
+XNET_REPO = {
+    "svc/api/go.mod": "module example.com/api\n\ngo 1.27\n\nrequire golang.org/x/net v0.30.0\n",
+    "svc/lib/go.mod": "module example.com/lib\n\ngo 1.27\n",
+}
+USE_API = "go 1.27\n\nuse ./svc/api\n"
+USE_BOTH = "go 1.27\n\nuse (\n\t./svc/api // the service\n\t./svc/lib\n)\n"
+LIB = XNET_REPO["svc/lib/go.mod"]
+
+
+def _workspace_result(tmp_path, files):
+    """The reasons planning and dedupe each refuse this repository; None where they accept it."""
+    files = {**XNET_REPO, **files}
+    _files(tmp_path, files)
+    before = files["svc/api/go.mod"]
+    bumped = {**files, "svc/api/go.mod": before.replace("v0.30.0", "v0.33.0")}
+    edit = ManifestEdit("svc/api/go.mod", before, bumped["svc/api/go.mod"])
+    asked = []
+
+    def read(path):
+        asked.append(path)
+        return bumped.get(path)
+
+    linked = missing_from(EditPlan(XNET, "svc/api", (edit,)), read)
+    assert not [p for p in asked if p.startswith("/") or ".." in p.split("/")]
+    try:
+        plan = plan_upgrade(tmp_path, XNET, hint="svc/api/go.mod")
+    except UpgradeRefused as exc:
+        return str(exc), linked
+    assert plan.edits == (edit,)
+    return None, linked
+
+
+@pytest.mark.parametrize(
+    ("files", "reason"),
+    [
+        pytest.param(
+            {"go.work": USE_API + "replace golang.org/x/net => ./old\n"},
+            "go.work replaces golang.org/x/net",
+            id="replace",
+        ),
+        pytest.param(
+            {"svc/go.work": "use ./api\nreplace (\n\tgolang.org/x/net => ../old // pin\n)\n"},
+            "svc/go.work replaces golang.org/x/net",
+            id="replace-block-in-a-middle-directory",
+        ),
+        pytest.param(
+            {"go.work": USE_API + "replace golang.org/x/net v0.33.0 => ./old\n"},
+            "go.work replaces golang.org/x/net",
+            id="replace-one-version",
+        ),
+        pytest.param(
+            {"go.work": USE_BOTH, "svc/lib/go.mod": LIB + "replace golang.org/x/net => ../old\n"},
+            "svc/lib/go.mod replaces golang.org/x/net",
+            id="used-module-replaces",
+        ),
+        pytest.param(
+            {"go.work": USE_BOTH, "svc/lib/go.mod": LIB + "exclude golang.org/x/net v0.33.0\n"},
+            "svc/lib/go.mod excludes golang.org/x/net v0.33.0",
+            id="used-module-excludes",
+        ),
+        pytest.param(
+            {"go.work": USE_BOTH, "svc/lib/go.mod": LIB + "require golang.org/x/net v0.35.0\n"},
+            "requires golang.org/x/net v0.35.0, which Go selects over v0.33.0",
+            id="used-module-requires-higher",
+        ),
+        pytest.param(
+            {"go.work": USE_BOTH, "svc/lib/go.mod": "module golang.org/x/net\n"},
+            "is a local copy of golang.org/x/net",
+            id="used-module-is-the-package",
+        ),
+        pytest.param(
+            {"go.work": "go 1.27\n\nuse ./svc/lib\n"},
+            "go.work does not use svc/api",
+            id="project-not-used",
+        ),
+        pytest.param({"go.work": "go 1.27\n"}, "does not use svc/api", id="nothing-used"),
+        pytest.param(
+            {"go.work": "go 1.27\nuse (\n\t./svc/api\n"}, "a block is not closed", id="unclosed"
+        ),
+        pytest.param(
+            {"go.work": USE_API + "replace golang.org/x/net ./old\n"},
+            "line 4 is not understood",
+            id="replace-without-arrow",
+        ),
+        pytest.param(
+            {"go.work": USE_API + "overlay ./x\n"}, "line 4 is not understood", id="unknown-verb"
+        ),
+        pytest.param(
+            {"go.work": USE_API + 'use "./svc/lib\n'}, "line 4 is not understood", id="open-quote"
+        ),
+        pytest.param(
+            {"go.work": USE_API + "use ./gone\n"}, "gone/go.mod is missing", id="missing-module"
+        ),
+        pytest.param(
+            {"go.work": USE_BOTH, "svc/lib/go.mod": LIB + "require (\n"},
+            "svc/lib/go.mod cannot be read",
+            id="malformed-module",
+        ),
+        pytest.param(
+            {"go.work": USE_API + "use ../other\n"}, "outside the repository", id="outside"
+        ),
+        pytest.param(
+            {"go.work": USE_API + "use /srv/other\n"}, "outside the repository", id="absolute"
+        ),
+        pytest.param(
+            {"go.work": USE_API + "".join(f"use ./m{n}\n" for n in range(100))},
+            "uses more than 100 modules",
+            id="too-many",
+        ),
+    ],
+)
+def test_a_go_work_that_leaves_the_build_unsettled_is_neither_planned_nor_linked(
+    tmp_path, files, reason
+):
+    planned, linked = _workspace_result(tmp_path, files)
+    assert planned and reason in planned
+    assert linked == planned
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param({"go.work": USE_API}, id="only-the-project"),
+        pytest.param(
+            {
+                "go.work": USE_BOTH + "replace example.com/a v1.0.0 => ./a\n",
+                "svc/lib/go.mod": LIB + "require golang.org/x/net v0.30.0\n",
+            },
+            id="lower-requirement-and-other-replacement",
+        ),
+        pytest.param(
+            {
+                "go.work": USE_API + "replace golang.org/x/net => ./old\n",
+                "svc/api/go.work": "go 1.27\n\nuse .\n",
+            },
+            id="the-nearest-go-work-wins",
+        ),
+        pytest.param(
+            {"svc/lib/go.work": "use .\nreplace golang.org/x/net => ../old\n"},
+            id="a-siblings-go-work-does-not-apply",
+        ),
+    ],
+)
+def test_a_go_work_that_keeps_the_upgrade_is_planned_and_linked(tmp_path, files):
+    assert _workspace_result(tmp_path, files) == (None, None)
+
+
+def test_a_go_work_outside_the_repository_is_not_read(tmp_path):
+    (tmp_path / "go.work").write_text("replace golang.org/x/net => ./old\n")
+    assert _workspace_result(tmp_path / "repo", {}) == (None, None)
+
+
+def test_a_go_work_that_is_a_symlink_is_refused(tmp_path):
+    _files(tmp_path, {**XNET_REPO, "real": USE_API})
+    os.symlink("real", tmp_path / "go.work")
+    with pytest.raises(UpgradeRefused, match="symlink"):
+        plan_upgrade(tmp_path, XNET)
 
 
 def test_plan_picks_the_only_project_that_declares_the_package(tmp_path):

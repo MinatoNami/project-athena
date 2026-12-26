@@ -33,6 +33,7 @@ def record_listing(
     Documents read before the ledger kept revisions have none, so what lies behind the cursor is
     taken as read, once: the whole listing when the ledger is empty, else the rows with a read on
     record. Any other row without a revision stays unread, whatever timestamp it is listed with.
+    Before the ledger only the first page of a feed was read, so a later page is never seeded.
     """
     rows = {
         row.url: row
@@ -45,7 +46,7 @@ def record_listing(
         behind = cursor is not None and not csaf.after_cursor(entry, cursor)
         row = rows.get(entry.url)
         if row is None:
-            seeded = entry.updated if behind and not rows else None
+            seeded = entry.updated if behind and not rows and not entry.later_page else None
             fresh.append({"provider": provider, "url": entry.url, "read_revision": seeded})
         elif (
             behind

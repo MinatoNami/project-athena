@@ -336,7 +336,7 @@ def test_an_image_that_cannot_be_extracted_records_failed_runs(shared, monkeypat
 def test_the_scan_image_job_runs_the_layer_scan(monkeypatch, session, shared):
     asset = _asset(session, "image")
     seen = []
-    monkeypatch.setattr(image, "_scan_layers", lambda a, r: seen.append((a, r)))
+    monkeypatch.setattr(image, "_scan_layers", lambda a, r, **_: seen.append((a, r)))
     monkeypatch.setattr(
         image.syft,
         "scan_image",
@@ -351,7 +351,7 @@ def test_the_layer_scan_can_be_switched_off(monkeypatch, session, shared):
     asset = _asset(session, "image")
     seen = []
     monkeypatch.setattr(get_settings(), "image_layer_scans_enabled", False, raising=False)
-    monkeypatch.setattr(image, "_scan_layers", lambda a, r: seen.append(a))
+    monkeypatch.setattr(image, "_scan_layers", lambda a, r, **_: seen.append(a))
     monkeypatch.setattr(
         image.syft,
         "scan_image",

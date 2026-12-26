@@ -133,7 +133,7 @@ sudo ./install-node.sh --core https://athena.example --token <token> \
 | `host.package_pin` | `apt-get install pkg=ver` and `apt-mark hold`, or `dnf -y install pkg-ver` | packages that are not installed | unhold, and reinstall the previous version only if the grant says `reinstall_previous` |
 | `sensor.policy_apply`, `sensor.policy_remove` | writes the grant's Tetragon TracingPolicy, after checking its SHA-256 content hash, to `/etc/tetragon/tetragon.tp.d/athena-<name>.yaml` (mode 0600) and loads it with `tetra tracingpolicy add <file>`; remove runs `tetra tracingpolicy delete <name>` and deletes the file | a hash that does not match the document, namespaced policies, enforcing actions in `observe` mode, uprobe `Override` always, actions Athena does not support, a loaded policy of the same name that Athena did not write, (apply) a file on disk whose hash is not the one the grant's `replaces` names, or any file when `replaces` is null, and (remove) a file on disk that is not the named version | restores the snapshot: the previous file and loaded state |
 
-Every grant is verified by the helper itself: signature against the pinned key, `key_id`, `target` equal to `node:<this node>`, a 15-minute maximum lifetime, expiry, a nonce cache persisted in `/var/lib/athena-helper/state.json`, and the revocation list the agent fetches from core just before each delivery. The helper snapshots before applying, verifies afterwards, and rolls back with the inverse when verification fails; its journal lets the executor ask for a verify or rollback later, even after the grant has expired. A sensor policy rollback is refused once a later grant has changed the same policy on the node, so an old rollback cannot remove its replacement. A grant that is delivered again is never applied twice: the helper reports its journaled and observed state, and the agent resends a result that core has not accepted yet. If the agent cannot reach the helper or fetch the revocation list, it reports nothing and core offers the grant again until it expires. Results travel back signed by the node's enrolment key.
+Every grant is verified by the helper itself: signature against the pinned key, `key_id`, `target` equal to `node:<this node>`, a 15-minute maximum lifetime, expiry, a nonce cache persisted in `/var/lib/athena-helper/state.json`, and the revocation list the agent fetches from core just before each delivery. The helper snapshots before applying, verifies afterwards, and rolls back with the inverse when verification fails; its journal lets the executor ask for a verify or rollback later, even after the grant has expired. A sensor policy rollback is refused once a later grant has changed the same policy on the node, so an old rollback cannot remove its replacement, and the older grant no longer verifies, even if the later one put the same document back. A grant that is delivered again is never applied twice: the helper reports its journaled and observed state, and the agent resends a result that core has not accepted yet. If the agent cannot reach the helper or fetch the revocation list, it reports nothing and core offers the grant again until it expires. Results travel back signed by the node's enrolment key.
 
 ## macOS
 
@@ -143,17 +143,42 @@ the Cellar and Caskroom, Python distributions and global npm packages, listening
 packages are matched against OSV; Homebrew has no OSV ecosystem, so those components are
 inventoried but not matched. There is no privileged helper on macOS.
 
-Build the agent and install it as a launch daemon, with an enrolment token minted on the core
-(`athena node-token`):
+Each release publishes `athena-node-darwin-arm64` and `athena-node-darwin-amd64` with their
+`.sigstore.json` bundles. Install one as a launch daemon from an Athena checkout, with an
+enrolment token minted on the core (`athena node-token`):
 
 ```bash
-cd node && go build -o athena-node ./cmd/athena-node
-sudo deploy/node/install-node-macos.sh --core https://athena.example --token <token> --binary node/athena-node
+sudo deploy/node/install-node-macos.sh --core https://athena.example --token <token> \
+    --binary ./athena-node-darwin-arm64 --release-tag v1.2.3
 ```
+
+The installer stages the binary and checks it against the same release identity as the Linux
+installer before it installs or runs it, so a rejected binary leaves an existing install as it
+was. It needs `cosign`, and trusts the one it finds: on a Mac where the Homebrew account should
+not be trusted, put `cosign` in a root-owned directory. Keep the bundle next to the binary, or
+pass `--bundle`. For a build of your own, skip the check with a reason, which is logged:
+
+```bash
+(cd node && go build -o athena-node ./cmd/athena-node)
+sudo deploy/node/install-node-macos.sh --core https://athena.example --token <token> \
+    --binary node/athena-node --skip-verify "local build"
+```
+
+The agent is installed in `/Library/Athena/bin`, and how it was verified is recorded in
+`/Library/Athena/binary-provenance`. Every directory on that path, and on the way to
+`/Library/LaunchDaemons`, must be a real directory that only root can change; otherwise the
+installer refuses. Earlier versions used `/usr/local/bin`, which a Homebrew user may own:
+re-running the installer moves the daemon, keeps the identity and deletes the old copy without
+running it.
 
 The daemon runs as root so `lsof` and `launchctl` see every process and port. Its identity
 lives in `/Library/Application Support/athena-node` and its log in
-`/Library/Logs/athena-node.log`. To remove it:
+`/Library/Logs/athena-node.log`. Its `PATH` holds only system directories, because anything it
+ran from Homebrew's would run as root. It therefore does not use a `docker` or `osqueryi` in
+`/usr/local/bin` or `/opt/homebrew/bin`: container inventory and osquery evidence are reported
+as unavailable on a Mac.
+
+To remove it:
 
 ```bash
 sudo deploy/node/install-node-macos.sh --uninstall

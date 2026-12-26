@@ -625,5 +625,206 @@ class InstallNodeAsRootTests(unittest.TestCase):
         self.assertIn("old path: gone", result.stdout)
 
 
+@unittest.skipUnless(docker_available(), "docker is not running")
+class InstallNodeMacAsRootTests(unittest.TestCase):
+    """Runs the macOS installer as root in a throwaway container, with the macOS tools stubbed."""
+
+    PREPARE = textwrap.dedent(
+        """\
+        set -eu
+        groupadd wheel
+        useradd --create-home brew
+        mkdir -p /Library/LaunchDaemons /Library/Logs "/Library/Application Support"
+        stub() { printf '#!/bin/bash\\n%s\\n' "$2" > "/tmp/stub"; install -m 0755 /tmp/stub "$1"; }
+        real_ls="$(command -v ls)"; cp "$real_ls" /usr/bin/ls.real
+        stub "$real_ls" '
+            [[ "$1" == -lde ]] || exec ls.real "$@"
+            ls.real -ld "$2"
+            if [[ "$2" == "$(cat /tmp/acl-dir 2>/dev/null)" ]]; then cat /tmp/acl-entry; fi'
+        stub "$(command -v uname)" 'echo Darwin'
+        stub /usr/bin/file 'printf "%s: " "$1"; grep -q MACHO "$1" && echo "Mach-O 64-bit" || echo data'
+        stub /usr/bin/plutil 'exit 0'
+        stub /usr/bin/logger 'echo "logger $*" >> /tmp/calls'
+        stub /usr/bin/cosign 'echo "cosign $*" >> /tmp/calls; [[ ! -e /tmp/reject ]]'
+        stub /usr/bin/launchctl '
+            echo "launchctl $*" >> /tmp/calls
+            case "$1" in
+                bootstrap) touch /tmp/loaded ;;
+                bootout) rm /tmp/loaded ;;
+                print) [[ -e /tmp/loaded ]] && echo "state = running" ;;
+            esac'
+        agent() { stub "$1" '# MACHO
+            name='"$2"'
+            echo "$name agent $*" >> /tmp/calls
+            [[ "$1" != enrol ]] || echo {} > "$ATHENA_NODE_STATE/node.json"'; }
+        agent /tmp/athena-node-darwin-arm64 new
+        chmod 0644 /tmp/athena-node-darwin-arm64
+        echo {} > /tmp/athena-node-darwin-arm64.sigstore.json
+        touch /tmp/calls
+        installer() {
+            local code=0
+            bash /deploy/node/install-node-macos.sh "$@" || code=$?
+            echo "exit: $code"
+        }
+        ENROL="--core https://core.example --token t"
+        BINARY="--binary /tmp/athena-node-darwin-arm64"
+        """
+    )
+    # A Homebrew user owns /usr/local/bin, the daemon runs the agent there and the Mac is enrolled.
+    LEGACY = textwrap.dedent(
+        """\
+        agent /usr/local/bin/athena-node old
+        chown brew /usr/local/bin /usr/local/bin/athena-node
+        install -d -m 0700 "/Library/Application Support/athena-node"
+        echo '{"id":"kept"}' > "/Library/Application Support/athena-node/node.json"
+        echo /usr/local/bin/athena-node > /Library/LaunchDaemons/com.athena.node.plist
+        touch /tmp/loaded
+        """
+    )
+    REPORT = textwrap.dedent(
+        """\
+
+        echo "calls:"; cat /tmp/calls
+        for path in /Library/Athena /Library/Athena/bin /Library/Athena/bin/athena-node \\
+                /Library/Athena/binary-provenance /Library/LaunchDaemons/com.athena.node.plist; do
+            [ -e "$path" ] && stat -c '%n %U:%G %a %F' "$path"
+        done
+        ls -A /Library/Athena/bin 2>/dev/null | sed 's/^/bin holds: /'
+        cat /Library/Athena/binary-provenance 2>/dev/null || true
+        grep -o '/[^<]*athena-node' /Library/LaunchDaemons/com.athena.node.plist | sed 's/^/plist: /'
+        sed 's/^/identity: /' "/Library/Application Support/athena-node/node.json" 2>/dev/null
+        [ -e /usr/local/bin/athena-node ] && echo "legacy: present" || echo "legacy: gone"
+        echo "staged: $(ls -d /tmp/athena-node.* 2>/dev/null)"
+        """
+    )
+
+    def run_mac(self, script, code=0):
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "docker", "run", "--rm", "--network", "none",
+                "-v", f"{REPO_ROOT / 'deploy'}:/deploy:ro", InstallNodeAsRootTests.IMAGE,
+                "bash", "-c", self.PREPARE + script + "\nset +e\n" + self.REPORT,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertIn(f"exit: {code}\n", result.stdout, result.stdout + result.stderr)
+        self.assertIn("staged: \n", result.stdout)
+        return result
+
+    def assert_installed(self, result):
+        for line in (
+            "/Library/Athena root:wheel 755 directory",
+            "/Library/Athena/bin root:wheel 755 directory",
+            "/Library/Athena/bin/athena-node root:wheel 755 regular file",
+            "/Library/Athena/binary-provenance root:wheel 644 regular file",
+            "/Library/LaunchDaemons/com.athena.node.plist root:wheel 644 regular file",
+            "bin holds: athena-node",
+            "plist: /Library/Athena/bin/athena-node",
+            "legacy: gone",
+        ):
+            self.assertIn(line + "\n", result.stdout, result.stdout + result.stderr)
+
+    def assert_legacy_untouched(self, result):
+        self.assertIn("plist: /usr/local/bin/athena-node\n", result.stdout)
+        self.assertIn("legacy: present", result.stdout)
+        self.assertIn('identity: {"id":"kept"}', result.stdout)
+        self.assertNotIn("launchctl", result.stdout)
+        self.assertNotIn("agent ", result.stdout.split("calls:")[1])
+
+    def test_a_signed_binary_is_verified_then_installed_and_enrolled(self):
+        result = self.run_mac("installer $ENROL $BINARY --release-tag v1.2.3")
+        self.assert_installed(result)
+        self.assertIn(f"--certificate-identity {SIGNER} ", result.stdout)
+        self.assertIn("VERIFIED sha256", result.stdout)
+        calls = result.stdout.split("calls:")[1]
+        self.assertLess(calls.index("cosign verify-blob"), calls.index("new agent enrol"))
+        self.assertRegex(calls, r"cosign verify-blob .* /tmp/athena-node\.\w+/athena-node\n")
+
+    def test_an_upgrade_moves_the_daemon_out_of_a_user_owned_directory(self):
+        result = self.run_mac(self.LEGACY + "installer $BINARY")
+        self.assert_installed(result)
+        self.assertIn('identity: {"id":"kept"}', result.stdout)
+        self.assertNotIn("old agent", result.stdout)
+        calls = result.stdout.split("calls:")[1]
+        self.assertLess(calls.index("launchctl bootout"), calls.index("launchctl bootstrap"))
+
+    def test_an_upgrade_does_not_follow_a_link_left_at_the_old_path(self):
+        link = "echo keep > /etc/victim; ln -sf /etc/victim /usr/local/bin/athena-node\n"
+        result = self.run_mac(self.LEGACY + link + "installer $BINARY; cat /etc/victim")
+        self.assert_installed(result)
+        self.assertIn("keep\n", result.stdout)
+
+    def test_a_rejected_bundle_leaves_an_earlier_install_intact(self):
+        result = self.run_mac(self.LEGACY + "touch /tmp/reject; installer $BINARY", code=1)
+        self.assertIn("refusing to install", result.stderr)
+        self.assert_legacy_untouched(result)
+        self.assertNotIn("/Library/Athena", result.stdout)
+
+    def test_a_rejected_bundle_leaves_a_current_install_intact(self):
+        first = "installer $ENROL $BINARY; sha256sum /Library/Athena/bin/* /Library/Athena/binary-*"
+        second = "; : > /tmp/calls; touch /tmp/reject; echo '# evil' >> /tmp/athena-node-darwin-arm64"
+        again = "; installer $BINARY; sha256sum /Library/Athena/bin/* /Library/Athena/binary-*"
+        result = self.run_mac(first + second + again, code=1)
+        self.assert_installed(result)
+        sums = re.findall(r"^[0-9a-f]{64}  /Library/.*$", result.stdout, re.M)
+        self.assertEqual(len(sums), 4)
+        self.assertEqual(sums[:2], sums[2:])
+        self.assertNotIn("launchctl", result.stdout.split("calls:")[1])
+
+    def test_a_missing_bundle_or_cosign_is_refused(self):
+        for missing in ("/tmp/athena-node-darwin-arm64.sigstore.json", "/usr/bin/cosign"):
+            with self.subTest(missing=missing):
+                result = self.run_mac(self.LEGACY + f"rm {missing}; installer $BINARY", code=1)
+                self.assertIn("refusing to install", result.stderr)
+                self.assert_legacy_untouched(result)
+
+    def test_a_local_build_needs_a_reason_and_is_logged(self):
+        result = self.run_mac("installer $ENROL $BINARY --skip-verify", code=2)
+        self.assertIn("needs a reason", result.stderr)
+        result = self.run_mac("installer $ENROL $BINARY --skip-verify 'local build'")
+        self.assert_installed(result)
+        self.assertIn("RELEASE VERIFICATION SKIPPED", result.stderr)
+        self.assertRegex(result.stdout, r"logger -t athena-release-verify .*local build")
+        self.assertRegex(result.stdout, r"UNVERIFIED sha256 [0-9a-f]{64} .*: local build")
+        self.assertNotIn("cosign", result.stdout)
+
+    def test_a_path_someone_else_can_change_is_refused(self):
+        acl = "echo /Library/Athena > /tmp/acl-dir; echo ' 0: user:brew allow list,add_file' > /tmp/acl-entry"
+        cases = {
+            "is owned by uid": "install -d -o brew /Library/Athena",
+            "is a symbolic link": "install -d -o brew /home/brew/a; ln -s /home/brew/a /Library/Athena",
+            "is writable by group or others": "install -d -m 0775 /Library/Athena",
+            "/Library is writable": "chmod 0777 /Library",
+            "/Library/LaunchDaemons is owned by uid": "chown brew /Library/LaunchDaemons",
+            "access control entry": f"install -d /Library/Athena; {acl}",
+        }
+        for reason, setup in cases.items():
+            with self.subTest(reason=reason):
+                result = self.run_mac(f"{self.LEGACY}{setup}; installer $BINARY", code=1)
+                self.assertIn(reason, result.stderr)
+                self.assert_legacy_untouched(result)
+                self.assertNotIn("bin holds", result.stdout)
+
+    def test_an_access_control_entry_that_only_reads_is_accepted(self):
+        acl = "echo /Library > /tmp/acl-dir; echo ' 0: group:staff allow list,search' > /tmp/acl-entry; "
+        self.assert_installed(self.run_mac(acl + "installer $ENROL $BINARY"))
+
+    def test_uninstall_removes_old_and_new_copies(self):
+        result = self.run_mac(self.LEGACY + "installer $BINARY\n"
+                              "agent /usr/local/bin/athena-node old\ninstaller --uninstall")
+        self.assertIn("legacy: gone", result.stdout)
+        self.assertNotIn("/Library/Athena root", result.stdout)
+        self.assertNotIn("plist:", result.stdout)
+        self.assertIn('identity: {"id":"kept"}', result.stdout)
+
+    def test_the_daemon_searches_only_system_directories(self):
+        plist = (REPO_ROOT / "deploy/node/com.athena.node.plist").read_text(encoding="utf-8")
+        path = re.search(r"<key>PATH</key>\s*<string>([^<]*)</string>", plist).group(1)
+        self.assertEqual(path, "/usr/bin:/bin:/usr/sbin:/sbin")
+
+
+
 if __name__ == "__main__":
     unittest.main()

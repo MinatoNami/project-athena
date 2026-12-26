@@ -893,3 +893,255 @@ def test_a_feed_that_drops_out_of_damaged_metadata_never_retracts(session, poll)
     }
     assert poll(site)["retracted"] == 0
     assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+
+FEED_URL = f"https://{PROVIDER}/rolie/white.json"
+PAGE_TWO = f"https://{PROVIDER}/rolie/page2.json"
+
+
+def _page(*names: str, following=None, **envelope) -> dict:
+    entry = [
+        {"updated": "2099-02-01T00:00:00Z", "content": {"src": f"/csaf/{name}"}} for name in names
+    ]
+    link = [{"rel": "self", "href": "ignored.json"}]
+    if following is not None:
+        link.append({"rel": "next", "href": following})
+    return {"feed": {"entry": entry, "link": link, **envelope}}
+
+
+class Pages:
+    """A server of ROLIE pages by full URL: a dict is a body, a string redirects, an int fails."""
+
+    def __init__(self, pages: dict[str, object]):
+        self.pages = pages
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        page = self.pages.get(str(request.url), 404)
+        if isinstance(page, Exception):
+            raise page
+        if isinstance(page, int):
+            return httpx.Response(page)
+        if isinstance(page, str):
+            return httpx.Response(302, headers={"Location": page})
+        if isinstance(page, bytes):
+            return httpx.Response(200, content=page)
+        return httpx.Response(200, json=page)
+
+    def listing(self) -> tuple[list[str], bool]:
+        # The real client follows redirects by default.
+        with httpx.Client(transport=httpx.MockTransport(self), follow_redirects=True) as client:
+            entries, complete = feeds.rolie_feed_listing(client, FEED_URL)
+        return [entry.url.rpartition("/")[2] for entry in entries], complete
+
+    @property
+    def asked(self) -> list[str]:
+        return [str(request.url) for request in self.requests]
+
+
+@pytest.mark.parametrize("following", ["page2.json", "/rolie/page2.json", PAGE_TWO])
+def test_rolie_pages_are_followed_and_combined(following):
+    third = f"https://{PROVIDER}/rolie/page3.json"
+    site = Pages(
+        {
+            FEED_URL: _page("a.json", following=following),
+            PAGE_TWO: _page("b.json", following="page3.json"),
+            third: _page("c.json"),
+        }
+    )
+    assert site.listing() == (["a.json", "b.json", "c.json"], True)
+    assert site.asked == [FEED_URL, PAGE_TWO, third]
+
+
+def test_same_origin_redirects_are_followed_and_set_the_base_of_the_next_link():
+    moved, last = f"https://{PROVIDER}/v2/two.json", f"https://{PROVIDER}/v2/three.json"
+    site = Pages(
+        {
+            FEED_URL: _page("a.json", following="page2.json"),
+            PAGE_TWO: moved,
+            moved: _page("b.json", following="three.json"),
+            last: _page("c.json"),
+        }
+    )
+    assert site.listing() == (["a.json", "b.json", "c.json"], True)
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        500,
+        404,
+        304,
+        httpx.ReadTimeout("slow"),
+        b"not json",
+        b"[]",
+        {},
+        {"feed": {"entry": "x"}},
+    ],
+)
+def test_a_failed_or_malformed_next_page_keeps_what_was_read_and_is_incomplete(second):
+    site = Pages({FEED_URL: _page("a.json", following="page2.json"), PAGE_TWO: second})
+    assert site.listing() == (["a.json"], False)
+
+
+@pytest.mark.parametrize(
+    "following",
+    [
+        "https://evil.test/page2.json",
+        "//evil.test/page2.json",
+        f"http://{PROVIDER}/rolie/page2.json",
+        f"https://{PROVIDER}:8443/rolie/page2.json",
+        f"https://{PROVIDER}@evil.test/page2.json",
+        "file:///etc/passwd",
+        "https://[x/page2.json",
+        f"https://{PROVIDER}:99999/page2.json",
+        "",
+        "   ",
+        7,
+    ],
+)
+def test_an_unusable_or_cross_origin_next_link_is_never_requested(following):
+    site = Pages({FEED_URL: _page("a.json", following=following)})
+    assert site.listing() == (["a.json"], False)
+    assert site.asked == [FEED_URL]
+
+
+@pytest.mark.parametrize(
+    "target", ["https://evil.test/page2.json", f"http://{PROVIDER}/rolie/page2.json"]
+)
+def test_a_next_page_redirect_to_another_origin_is_never_requested(target):
+    site = Pages(
+        {
+            FEED_URL: _page("a.json", following="page2.json"),
+            PAGE_TWO: target,
+            target: _page("b.json"),
+        }
+    )
+    assert site.listing() == (["a.json"], False)
+    assert site.asked == [FEED_URL, PAGE_TWO]
+
+
+@pytest.mark.parametrize("back", ["white.json", "page2.json", "white.json#again"])
+def test_a_cycle_of_rolie_pages_ends_the_walk_as_incomplete(back):
+    site = Pages(
+        {
+            FEED_URL: _page("a.json", following="page2.json"),
+            PAGE_TWO: _page("b.json", following=back),
+        }
+    )
+    assert site.listing() == (["a.json", "b.json"], False)
+    assert site.asked == [FEED_URL, PAGE_TWO]
+
+
+def test_a_redirect_loop_on_a_next_page_ends_the_walk():
+    site = Pages({FEED_URL: _page("a.json", following="page2.json"), PAGE_TWO: PAGE_TWO})
+    assert site.listing() == (["a.json"], False)
+    assert site.asked == [FEED_URL, PAGE_TWO]
+
+    hops = {f"https://{PROVIDER}/hop{i}": f"/hop{i + 1}" for i in range(50)}
+    site = Pages({FEED_URL: _page("a.json", following="/hop0"), **hops})
+    assert site.listing() == (["a.json"], False)
+    assert len(site.asked) == 2 + feeds.ROLIE_MAX_REDIRECTS
+
+
+@pytest.mark.parametrize(("limit", "complete"), [(3, True), (2, False)])
+def test_a_feed_longer_than_the_page_limit_is_incomplete(monkeypatch, limit, complete):
+    monkeypatch.setattr(feeds, "ROLIE_MAX_PAGES", limit)
+    site = Pages(
+        {
+            FEED_URL: _page("a.json", following="page2.json"),
+            PAGE_TWO: _page("b.json", following="page3.json"),
+            f"https://{PROVIDER}/rolie/page3.json": _page("c.json"),
+        }
+    )
+    names, whole = site.listing()
+    assert (len(names), whole, len(site.asked)) == (limit, complete, limit)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        {"rel": "next", "href": "page2.json"},
+        ["page2.json"],
+        [{"rel": "next", "href": "page2.json"}, {"rel": "next", "href": "page3.json"}],
+    ],
+)
+def test_links_that_may_hide_a_next_page_make_the_feed_incomplete(link):
+    site = Pages({FEED_URL: _page("a.json", link=link), PAGE_TWO: _page("b.json")})
+    assert site.listing() == (["a.json"], False)
+
+
+class PagedSite(Site):
+    """A provider with no directory whose feed has two pages, each a list of document names."""
+
+    def __init__(self, first: list[str], second: list[str]):
+        super().__init__({name: _raw(name) for name in first + second})
+        self.metadata_extra = {"distributions": [{"rolie": {"feeds": [FEED]}}]}
+        self.first, self.second = first, second
+        self.next_href = "page2.json"
+        self.second_status = 200
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rolie/white.json":
+            body = _page(*self.first, following=self.next_href)
+            return httpx.Response(200, json=body, headers={"ETag": '"same"'})
+        if request.url.path == "/rolie/page2.json":
+            return httpx.Response(self.second_status, json=_page(*self.second))
+        return super().__call__(request)
+
+
+@pytest.mark.usefixtures("engine")
+def test_an_advisory_only_on_page_two_is_ingested_and_can_be_retracted(session, poll):
+    site = PagedSite(["alsa-2099_0007.json"], ["rhsa-2099_0001.json"])
+    result = poll(site)
+    assert (result["status"], result["documents"], result["skipped"]) == ("ok", 2, 0)
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+    # The first page is unchanged, ETag included, and the second one is still looked at.
+    site.second = []
+    assert poll(site)["retracted"] == 1
+    assert _ranges(session, "csaf:RHSA-2099:0001") == 0
+    site.second = ["rhsa-2099_0001.json"]
+    assert poll(site)["documents"] == 1
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"second_status": 503},
+        {"next_href": "https://evil.test/page2.json"},
+        {"next_href": "white.json"},
+        {"next_href": 7},
+    ],
+)
+def test_an_unfinished_walk_ingests_what_it_read_and_never_retracts(session, poll, broken):
+    site = PagedSite(["alsa-2099_0007.json"], ["rhsa-2099_0001.json"])
+    poll(site)
+    for name, value in broken.items():
+        setattr(site, name, value)
+    site.first = ["rhsa-vex-2099_30001.json"]
+    site.documents["rhsa-vex-2099_30001.json"] = _raw("rhsa-vex-2099_30001.json")
+    result = poll(site)
+    assert (result["status"], result["documents"], result["retracted"]) == ("ok", 1, 0)
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _ranges(session, "csaf:ALSA-2099:0007") > 0
+
+
+@pytest.mark.usefixtures("engine")
+def test_page_two_is_read_after_an_upgrade_whose_cursor_is_already_past_it(session, poll):
+    session.add(IntelSource(name=poll.source, cursor=f"2099-06-01T00:00:00+00:00|{FEED_URL}"))
+    session.flush()
+    site = PagedSite(["alsa-2099_0007.json"], ["rhsa-2099_0001.json"])
+    assert poll(site)["documents"] == 1, "only the first page was read before the ledger"
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+
+def test_rolie_pages_are_never_requested_conditionally():
+    site = Pages({FEED_URL: _page("a.json", following="page2.json"), PAGE_TWO: _page("b.json")})
+    for _ in range(2):
+        site.listing()
+    sent = {name.lower() for request in site.requests for name in request.headers}
+    assert not sent & {"if-none-match", "if-modified-since"}

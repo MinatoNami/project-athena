@@ -14,6 +14,7 @@ from athena.inventory.service import SCAN_TAG
 from athena.queue.registry import handler
 from athena.remediation.dedupe import ForgeUnavailable
 from athena.remediation.forge import MERGED, OPEN, ForgeClient, forge_reader_from_settings
+from athena.remediation.upgrade import GO_MOD, GOLANG, Upgrade, go_build_problem
 
 log = structlog.get_logger(__name__)
 
@@ -22,8 +23,12 @@ NO_REFERENCE = "the change recorded no pull request, so its merge cannot be conf
 
 _RUN = text(
     "SELECT v.id, v.change_record_id, v.merge_commit, v.merge_observed_at, "
-    "c.target, c.applied_reference FROM verification_run v "
-    "JOIN change_record c ON c.id = v.change_record_id "
+    "c.target, c.applied_reference, lower(p.ecosystem) AS ecosystem, p.name AS package, "
+    "p.version, f.fixed_version, (SELECT w.project_dir FROM patch_workspace w "
+    "WHERE w.finding_id = v.finding_id AND w.branch = c.applied_reference ->> 'branch' "
+    "AND w.project_dir IS NOT NULL ORDER BY w.created_at DESC LIMIT 1) AS project_dir "
+    "FROM verification_run v JOIN change_record c ON c.id = v.change_record_id "
+    "JOIN finding f ON f.id = v.finding_id LEFT JOIN component p ON p.id = f.component_id "
     "WHERE v.id = :id AND v.state = 'scanning' AND v.awaits_merge"
 )
 _NOTE = text(
@@ -109,13 +114,33 @@ def _look_for_merge(client: ForgeClient, run: Any) -> dict[str, Any]:
     return {"status": "merged", "merge_commit": pull.merge_commit}
 
 
+def _build_problem(client: ForgeClient, run: Any, commit: str) -> str | None:
+    """Why the files at `commit` do not settle that a merged Go upgrade is what gets built."""
+    if run.ecosystem != GOLANG:
+        return None
+    upgrade = Upgrade(GOLANG, run.package, run.version, run.fixed_version or run.version)
+    if run.project_dir is None:
+        return "the changed project is not on record, so what Go builds cannot be checked"
+
+    def read(path: str) -> str | None:
+        return client.read_file(run.target, commit, path)
+
+    path = GO_MOD if run.project_dir in ("", ".") else f"{run.project_dir}/{GO_MOD}"
+    text = read(path)
+    return go_build_problem(path, text, upgrade, read) if text is not None else None
+
+
 def _check_scan(client: ForgeClient, run: Any, commit: Any) -> dict[str, Any]:
     if not commit:
         return {"status": "skipped", "reason": "no rescan to check"}
     covers = client.contains(run.target, run.merge_commit, str(commit))
     note = None if covers else f"the rescan read {str(commit)[:12]}, which lacks the merge"
+    if covers:
+        note = _build_problem(client, run, str(commit))
+        covers = note is None
     with session_scope() as session:
         session.execute(
-            _CHECKED, {"id": run.id, "commit": str(commit), "covers": covers, "note": note}
+            _CHECKED,
+            {"id": run.id, "commit": str(commit), "covers": covers, "note": note and note[:500]},
         )
     return {"status": "covered" if covers else "not_covered", "commit": str(commit)}

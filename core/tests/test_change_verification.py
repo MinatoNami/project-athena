@@ -17,7 +17,7 @@ from athena.approvals.attention import (
     stuck_applying,
 )
 from athena.approvals.verification import complete_verifications, runs_for, start_verifications
-from athena.db.models import Finding
+from athena.db.models import Finding, PatchWorkspace
 from athena.db.roles import API, SCHEDULER, WORKER
 from tests.signer_support import make_change_record, make_user, wipe_signer_state
 from tests.test_inventory import _STEADY, _absence_scan, _vulnerable_repo
@@ -485,6 +485,7 @@ class Forge:
         self.descendants = {MERGE, LATER}
         self.down = False
         self.asked: list[tuple] = []
+        self.files: dict[str, str] = {}
 
     def pull_request(self, repository, number):
         from athena.remediation.dedupe import ForgeUnavailable
@@ -502,6 +503,10 @@ class Forge:
     def contains(self, repository, ancestor, commit):
         self.asked.append((ancestor, commit))
         return commit in self.descendants
+
+    def read_file(self, repository, commit, path):
+        self.asked.append((commit, path))
+        return self.files.get(path)
 
 
 @pytest.fixture
@@ -619,6 +624,91 @@ def test_a_merged_pull_request_resolves_on_a_rescan_that_contains_the_merge(
     [(_, _, detail)] = _audit(engine, f"finding:{finding.id}", "FINDING_RESOLVED")
     assert detail["merge"]["commit"] == MERGE
     assert detail["scan_run"]["commit"] == commit
+
+
+def _go_change(engine, requester, finding, *, branch=BRANCH):
+    _pull_request_change(engine, requester, finding)
+    with engine.begin() as connection:
+        package = connection.execute(
+            text("UPDATE component SET ecosystem = 'golang' WHERE id = :id RETURNING name"),
+            {"id": finding.component_id},
+        ).scalar_one()
+    with Session(engine) as session:
+        session.add(
+            PatchWorkspace(
+                finding_id=finding.id,
+                asset_id=finding.asset_id,
+                requested_by="test",
+                status="linked",
+                linked_pr={"number": 7, "url": "https://forge/7"},
+                ecosystem="golang",
+                package=package,
+                from_version="1.0",
+                to_version="2.0",
+                repository="github.com/acme/app",
+                branch=branch,
+                project_dir="svc",
+            )
+        )
+        session.commit()
+    return package
+
+
+def _merged_and_scanned(engine, role_engines, forge, asset):
+    run_id = _as(role_engines, SCHEDULER, start_verifications)[0]["id"]
+    forge.state = "merged"
+    _observe(engine, run_id)
+    assert _sweep(engine, role_engines) == []
+    _rescan(engine, asset, [_STEADY], run_id=run_id, commit=MERGE)
+    assert _sweep(engine, role_engines) == [], "what Go builds was not checked yet"
+    return run_id
+
+
+def test_a_merged_go_upgrade_that_a_go_work_overrides_is_not_marked_fixed(
+    engine, role_engines, requester, repo, forge
+):
+    asset, _, finding = repo
+    package = _go_change(engine, requester, finding)
+    forge.files = {
+        "svc/go.mod": f"module example.com/svc\n\nrequire {package} v2.0.0\n",
+        "go.work": f"go 1.27\n\nuse ./svc\n\nreplace {package} => ./old\n",
+    }
+    run_id = _merged_and_scanned(engine, role_engines, forge, asset)
+    assert _observe(engine, run_id) == [{"status": "not_covered", "commit": MERGE}]
+    assert _sweep(engine, role_engines) == []
+    assert _finding(engine, finding.id).state == "verifying"
+
+    _expire(engine, run_id)
+    [finished] = _sweep(engine, role_engines)
+    assert finished["state"] == "inconclusive"
+    assert f"go.work replaces {package}" in finished["reason"]
+    assert _finding(engine, finding.id).state == "discovered"
+
+
+def test_a_merged_go_upgrade_is_fixed_once_its_workspace_is_checked(
+    engine, role_engines, requester, repo, forge
+):
+    asset, _, finding = repo
+    package = _go_change(engine, requester, finding)
+    forge.files = {
+        "svc/go.mod": f"module example.com/svc\n\nrequire {package} v2.0.0\n",
+        "go.work": "go 1.27\n\nuse ./svc\n",
+    }
+    run_id = _merged_and_scanned(engine, role_engines, forge, asset)
+    assert _observe(engine, run_id) == [{"status": "covered", "commit": MERGE}]
+    assert (MERGE, "go.work") in forge.asked
+    assert [r["state"] for r in _sweep(engine, role_engines)] == ["resolved"]
+
+
+def test_a_merged_go_upgrade_of_an_unrecorded_project_is_not_marked_fixed(
+    engine, role_engines, requester, repo, forge
+):
+    asset, _, finding = repo
+    _go_change(engine, requester, finding, branch="athena/other")
+    run_id = _merged_and_scanned(engine, role_engines, forge, asset)
+    _observe(engine, run_id)
+    assert _sweep(engine, role_engines) == []
+    assert "not on record" in _run_row(engine, run_id).merge_note
 
 
 def test_a_rescan_without_the_merged_commit_does_not_count_either_way(

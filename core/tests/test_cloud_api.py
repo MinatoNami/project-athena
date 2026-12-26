@@ -415,3 +415,144 @@ def test_an_azure_profile_for_another_subscription_fails_the_scan_and_ingests_no
     assert not session.execute(
         select(Finding.id).where(Finding.detail["cloud_account_id"].astext == account_id)
     ).all()
+
+
+def _reclaim_during_scan(monkeypatch, app, session, *, newer, stale):
+    """Worker A scans; while it does, its lease runs out and worker B runs the same job."""
+    from sqlalchemy import text
+
+    from athena.db.base import session_scope
+    from athena.queue import claim
+    from athena.workers import worker
+
+    account_id = _committed_account(app, session)
+    operator = _signed_in(app, session, "operator")
+    job_id = operator.post(f"{BASE}/{account_id}/scan").json()["job_id"]
+    calls = []
+
+    def scan(**_):
+        calls.append(None)
+        if len(calls) == 2:
+            return newer()
+        with session_scope() as other:
+            other.execute(
+                text("UPDATE job SET lease_until = now() - interval '1 hour' WHERE id = :id"),
+                {"id": job_id},
+            )
+        assert worker._run_one() is True
+        return stale()
+
+    monkeypatch.setattr(prowler, "scan", scan)
+    monkeypatch.setattr(worker, "claim", lambda s: claim(s, kinds=[cloud_worker.SCAN_CLOUD]))
+    assert worker._run_one() is True
+    assert len(calls) == 2
+    session.expire_all()
+    return session.get(CloudAccount, uuid.UUID(account_id)), session.get(Job, job_id)
+
+
+def _prowler_run(fixture=None, *, problem=None, account=None):
+    records = json.loads((FIXTURES / fixture).read_text()) if fixture else None
+    if account:
+        records = _as_account(records, account)
+    return ProwlerRun(
+        result=SandboxResult(exit_code=0, stdout="", stderr="", timed_out=False),
+        records=records,
+        version="5.53.0",
+        complete=problem is None,
+        problem=problem,
+    )
+
+
+def _cloud_findings(session, account):
+    return {
+        f.id: f.state
+        for f in session.execute(
+            select(Finding).where(Finding.detail["cloud_account_id"].astext == str(account.id))
+        ).scalars()
+    }
+
+
+def test_a_stale_pass_does_not_resolve_what_the_newer_claim_found(
+    app, session, cleanup, monkeypatch
+):
+    account, job = _reclaim_during_scan(
+        monkeypatch, app, session,
+        newer=lambda: _prowler_run("aws_scan.ocsf.json"),
+        stale=lambda: _prowler_run("aws_rescan.ocsf.json"),
+    )
+
+    states = _cloud_findings(session, account)
+    assert states and set(states.values()) == {"discovered"}
+    runs = session.execute(
+        select(ScanRun).where(ScanRun.stats["cloud_account_id"].astext == str(account.id))
+    ).scalars().all()
+    assert [run.id for run in runs] == [account.last_scan_run_id]
+    assert _audited(session, f"cloud_account:{account.id}").count("CLOUD_SCANNED") == 1
+    assert job.succeeded is True and job.claim_generation == 2
+    assert job.result["created"] == len(states) and job.result["resolved"] == 0
+
+
+def _sandbox_error():
+    raise SandboxError("docker is not available")
+
+
+@pytest.mark.parametrize(
+    "stale",
+    [
+        _sandbox_error,
+        lambda: _prowler_run(problem="no OCSF output"),
+        lambda: _prowler_run("aws_scan.ocsf.json", account="210987654321"),
+    ],
+    ids=["sandbox-error", "no-output", "wrong-account"],
+)
+def test_a_stale_failure_does_not_stamp_over_the_newer_scan(
+    app, session, cleanup, monkeypatch, stale
+):
+    account, job = _reclaim_during_scan(
+        monkeypatch, app, session,
+        newer=lambda: _prowler_run("aws_scan.ocsf.json"),
+        stale=stale,
+    )
+
+    assert account.last_scan_status == "succeeded"
+    assert session.get(ScanRun, account.last_scan_run_id).status == "succeeded"
+    assert "CLOUD_SCAN_FAILED" not in _audited(session, f"cloud_account:{account.id}")
+    assert job.succeeded is True
+
+
+def test_a_claim_cannot_move_while_cloud_results_are_being_committed(
+    app, session, cleanup, monkeypatch
+):
+    from sqlalchemy import text
+
+    from athena.db.base import session_scope
+    from athena.queue import claim
+    from athena.workers import worker
+
+    account_id = _committed_account(app, session)
+    operator = _signed_in(app, session, "operator")
+    job_id = operator.post(f"{BASE}/{account_id}/scan").json()["job_id"]
+    ingest = cloud_worker.ingest
+    reclaimed = []
+
+    def expired_scan(**_):
+        with session_scope() as other:
+            other.execute(
+                text("UPDATE job SET lease_until = now() - interval '1 hour' WHERE id = :id"),
+                {"id": job_id},
+            )
+        return _prowler_run("aws_scan.ocsf.json")
+
+    def ingest_while_another_worker_polls(*args, **kwargs):
+        with session_scope() as other:
+            reclaimed.append(claim(other, kinds=[cloud_worker.SCAN_CLOUD]))
+        return ingest(*args, **kwargs)
+
+    monkeypatch.setattr(prowler, "scan", expired_scan)
+    monkeypatch.setattr(cloud_worker, "ingest", ingest_while_another_worker_polls)
+    monkeypatch.setattr(worker, "claim", lambda s: claim(s, kinds=[cloud_worker.SCAN_CLOUD]))
+    worker._run_one()
+
+    assert reclaimed == [None]
+    session.expire_all()
+    assert session.get(Job, job_id).succeeded is True

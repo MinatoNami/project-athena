@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from athena.db.models import Asset, CodeFinding, Finding, ScanRun
+from athena.queue import UNCLAIMED
 from athena.scanners import git
 from athena.scanners.git import CheckoutError
 from athena.scanners.sandbox import SandboxResult
@@ -348,4 +349,9 @@ def test_a_repository_scan_runs_the_supply_chain_rules(session, monkeypatch, tmp
     session.add(asset)
     session.flush()
     repository.scan_repository({"asset_id": str(asset.id)})
-    assert calls == [{"url": "https://example.com/acme/api.git", "ref": "main", "commit": "a" * 40}]
+    assert calls == [
+        {
+            "url": "https://example.com/acme/api.git", "ref": "main", "commit": "a" * 40,
+            "claim": UNCLAIMED,
+        }
+    ]

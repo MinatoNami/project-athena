@@ -1,18 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# System tools first: this runs as root, and Homebrew's directories may belong to a user.
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LABEL="com.athena.node"
-BIN_DST="/usr/local/bin/athena-node"
+ROOT_DIR="/Library/Athena"
+BIN_DIR="$ROOT_DIR/bin"
+BIN_DST="$BIN_DIR/athena-node"
+PROVENANCE_DST="$ROOT_DIR/binary-provenance"
+LEGACY_BIN="/usr/local/bin/athena-node"
 STATE_DIR="/Library/Application Support/athena-node"
 LOG_FILE="/Library/Logs/athena-node.log"
 PLIST_DST="/Library/LaunchDaemons/${LABEL}.plist"
 PLIST_SRC="$HERE/${LABEL}.plist"
+IDENTITY_FILE="$HERE/../release-identity.env"
+VERIFY_LIB="$HERE/../scripts/release-verify.sh"
 
 CORE=""; TOKEN=""; BINARY=""; UNINSTALL=0
+BUNDLE=""; RELEASE_TAG=""; SKIP_VERIFY_REASON=""
 
 usage() {
-    echo "usage: sudo install-node-macos.sh --core URL --token TOKEN --binary PATH" >&2
+    echo "usage: sudo install-node-macos.sh --core URL --token TOKEN --binary PATH [--bundle PATH]" >&2
+    echo "                                  [--release-tag vX.Y.Z] [--skip-verify REASON]" >&2
     echo "       sudo install-node-macos.sh --uninstall [--purge]" >&2
     echo "       (a token is not needed when this Mac is already enrolled)" >&2
     exit 2
@@ -24,6 +35,15 @@ while [[ $# -gt 0 ]]; do
         --core)      CORE="$2"; shift 2 ;;
         --token)     TOKEN="$2"; shift 2 ;;
         --binary)    BINARY="$2"; shift 2 ;;
+        --bundle)    BUNDLE="$2"; shift 2 ;;
+        --release-tag) RELEASE_TAG="$2"; shift 2 ;;
+        --identity-file) IDENTITY_FILE="$2"; shift 2 ;;
+        --skip-verify)
+            SKIP_VERIFY_REASON="${2:-}"
+            if [[ -z "$SKIP_VERIFY_REASON" || "$SKIP_VERIFY_REASON" == -* ]]; then
+                echo "--skip-verify needs a reason, e.g. --skip-verify 'local build'" >&2; exit 2
+            fi
+            shift 2 ;;
         --uninstall) UNINSTALL=1; shift ;;
         --purge)     PURGE=1; shift ;;
         -h|--help)   usage ;;
@@ -34,9 +54,30 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || { echo "this installer is for macOS; use install-node.sh on Linux" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || { echo "run with sudo: the agent runs as root so it can see every process and port" >&2; exit 1; }
 
-if (( UNINSTALL )); then
+stop_daemon() {
     launchctl bootout "system/${LABEL}" 2>/dev/null || true
-    rm -f "$PLIST_DST" "$BIN_DST"
+    for _ in {1..20}; do
+        launchctl print "system/${LABEL}" >/dev/null 2>&1 || return 0
+        sleep 0.5
+    done
+}
+
+# Earlier installs put the agent here, where a Homebrew user may be able to replace it.
+# It is only ever deleted: never run, copied or trusted.
+remove_legacy_binary() {
+    [[ -e "$LEGACY_BIN" || -L "$LEGACY_BIN" ]] || return 0
+    if rm -f "$LEGACY_BIN"; then
+        echo "  removed the earlier agent at $LEGACY_BIN"
+    else
+        echo "  could not remove $LEGACY_BIN; nothing runs it any more, so delete it by hand" >&2
+    fi
+}
+
+if (( UNINSTALL )); then
+    stop_daemon
+    rm -f "$PLIST_DST" "$BIN_DST" "$PROVENANCE_DST"
+    remove_legacy_binary
+    rmdir "$BIN_DIR" "$ROOT_DIR" 2>/dev/null || true
     if (( PURGE )); then
         rm -rf "$STATE_DIR"
         echo "  removed the agent, its launch daemon and its identity"
@@ -46,28 +87,106 @@ if (( UNINSTALL )); then
     exit 0
 fi
 
-[[ -n "$BINARY" && -x "$BINARY" ]] || { echo "--binary must name a built athena-node for darwin" >&2; usage; }
-grep -q "Mach-O" <<< "$(file "$BINARY")" || { echo "$BINARY is not a macOS binary" >&2; exit 1; }
+[[ -n "$BINARY" && -f "$BINARY" ]] || { echo "--binary must name an athena-node for darwin" >&2; usage; }
+BUNDLE="${BUNDLE:-$BINARY.sigstore.json}"
+ENROLLED=0
+[[ -s "$STATE_DIR/node.json" ]] && ENROLLED=1
+(( ENROLLED )) || [[ -n "$CORE" && -n "$TOKEN" ]] \
+    || { echo "not enrolled yet: --core and --token are required" >&2; usage; }
 
-install -d -m 0755 /usr/local/bin
-install -m 0755 "$BINARY" "$BIN_DST"
+[[ -r "$VERIFY_LIB" ]] || {
+    echo "release verification library not found at $VERIFY_LIB; run this script from an Athena checkout's deploy/node" >&2
+    exit 1
+}
+# shellcheck source=/dev/null
+. "$VERIFY_LIB"
+
+refuse_path() {
+    echo "refusing to install: $1 $2, so someone other than root could replace what the root daemon runs" >&2
+    exit 1
+}
+
+require_root_only_dir() {
+    local dir="$1" mode owner acl
+    [[ ! -L "$dir" ]] || refuse_path "$dir" "is a symbolic link"
+    [[ -d "$dir" ]] || refuse_path "$dir" "is not a directory"
+    read -r mode _ owner _ <<< "$(ls -ldn "$dir")"
+    [[ "$owner" == 0 ]] || refuse_path "$dir" "is owned by uid $owner, not root"
+    [[ "${mode:5:1}" != w && "${mode:8:1}" != w ]] || refuse_path "$dir" "is writable by group or others ($mode)"
+    acl="$(ls -lde "$dir")"
+    [[ ! "$acl" =~ \ allow\ [a-z_,]*(write|append|delete|add_|chown) ]] \
+        || refuse_path "$dir" "has an access control entry that allows changes"
+}
+
+# Checks every directory from / down. With "create", missing ones are made root:wheel 0755.
+require_root_only_path() {
+    local target="$1" create="${2:-}" path="" part parts
+    require_root_only_dir /
+    IFS=/ read -r -a parts <<< "${target#/}"
+    for part in "${parts[@]}"; do
+        path="$path/$part"
+        if [[ -n "$create" && ! -e "$path" && ! -L "$path" ]]; then
+            mkdir -m 0755 "$path"
+            chown root:wheel "$path"
+        fi
+        require_root_only_dir "$path"
+    done
+}
+
+# Replaces a file by rename, so there is never a half-written one and a link is never followed.
+place() {
+    local mode="$1" src="$2" dst="$3"
+    [[ ! -d "$dst" ]] || { echo "$dst is a directory; remove it and run this again" >&2; exit 1; }
+    install -m "$mode" -o root -g wheel "$src" "$dst.new"
+    mv -f "$dst.new" "$dst"
+}
+
+# Everything is staged and checked here first; an existing install is untouched until it passes.
+# /tmp, not TMPDIR: under sudo TMPDIR can belong to the user, who could swap the staged copy.
+STAGE="$(mktemp -d /tmp/athena-node.XXXXXXXX)"
+trap 'rm -rf "$STAGE"' EXIT
+STAGED_BIN="$STAGE/athena-node"
+# cat, not cp: a browser's quarantine attribute must not follow the binary into the daemon.
+cat "$BINARY" > "$STAGED_BIN"
+grep -q "Mach-O" <<< "$(file "$STAGED_BIN")" || { echo "$BINARY is not a macOS binary" >&2; exit 1; }
+BIN_SHA256="$( (shasum -a 256 "$STAGED_BIN" 2>/dev/null || sha256sum "$STAGED_BIN") | cut -d' ' -f1)"
+if [[ -n "$SKIP_VERIFY_REASON" ]]; then
+    release_identity_load "$IDENTITY_FILE" 2>/dev/null || true
+    release_log_skip "athena-node binary $BINARY (sha256 $BIN_SHA256)" "$SKIP_VERIFY_REASON"
+    PROVENANCE="UNVERIFIED sha256 $BIN_SHA256 skipped by ${SUDO_USER:-${USER:-unknown}} at $(date -u +%Y-%m-%dT%H:%M:%SZ): $SKIP_VERIFY_REASON"
+else
+    release_identity_load "$IDENTITY_FILE" \
+        || { echo "refusing to install an unverified agent; pass --skip-verify REASON only for a build you made yourself" >&2; exit 1; }
+    if ! release_verify_blob "$STAGED_BIN" "$BUNDLE" "$RELEASE_TAG"; then
+        echo "refusing to install $BINARY: it is not a signed Athena release binary; nothing was changed." >&2
+        echo "  expected signer: $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW on a v* tag" >&2
+        echo "  pass --skip-verify REASON only for a build you made yourself; the skip is logged" >&2
+        exit 1
+    fi
+    echo "  verified $BINARY: signed by $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW (sha256 $BIN_SHA256)"
+    PROVENANCE="VERIFIED sha256 $BIN_SHA256 signer $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW${RELEASE_TAG:+@refs/tags/$RELEASE_TAG} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+fi
+printf '%s\n' "$PROVENANCE" > "$STAGE/provenance"
+sed -e "s#@BIN@#${BIN_DST}#" -e "s#@STATE@#${STATE_DIR}#" -e "s#@LOG@#${LOG_FILE}#" \
+    "$PLIST_SRC" > "$STAGE/daemon.plist"
+plutil -lint "$STAGE/daemon.plist" >/dev/null
+
+require_root_only_path "$(dirname "$PLIST_DST")"
+require_root_only_path "$BIN_DIR" create
+place 0755 "$STAGED_BIN" "$BIN_DST"
+place 0644 "$STAGE/provenance" "$PROVENANCE_DST"
 install -d -m 0700 -o root -g wheel "$STATE_DIR"
 
-if [[ -s "$STATE_DIR/node.json" ]]; then
+if (( ENROLLED )); then
     echo "  already enrolled; keeping the existing identity"
 else
-    [[ -n "$CORE" && -n "$TOKEN" ]] || { echo "not enrolled yet: --core and --token are required" >&2; usage; }
     echo "  enrolling with $CORE"
     ATHENA_NODE_STATE="$STATE_DIR" "$BIN_DST" enrol --core "$CORE" --token "$TOKEN"
 fi
 
-sed -e "s#@BIN@#${BIN_DST}#" -e "s#@STATE@#${STATE_DIR}#" -e "s#@LOG@#${LOG_FILE}#" \
-    "$PLIST_SRC" > "$PLIST_DST"
-chown root:wheel "$PLIST_DST"
-chmod 0644 "$PLIST_DST"
-plutil -lint "$PLIST_DST" >/dev/null
-
-launchctl bootout "system/${LABEL}" 2>/dev/null || true
+place 0644 "$STAGE/daemon.plist" "$PLIST_DST"
+stop_daemon
+remove_legacy_binary
 launchctl bootstrap system "$PLIST_DST"
 launchctl enable "system/${LABEL}"
 

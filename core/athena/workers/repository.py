@@ -19,7 +19,14 @@ from athena.inventory.service import (
     scan_tag,
     start_scan,
 )
-from athena.queue import enqueue, publish
+from athena.queue import (
+    UNCLAIMED,
+    Claim,
+    ClaimLost,
+    enqueue,
+    publish,
+    stop_when_claim_lost,
+)
 from athena.queue.registry import handler
 from athena.remediation.forge import forge_reader_from_settings, repository_on_forge
 from athena.scanners import manifests, misconfig, osv, secrets, startup_hooks, syft
@@ -39,12 +46,18 @@ from athena.workers.intel_jobs import correlate_one_asset
 log = structlog.get_logger(__name__)
 
 
-@handler("scan.repository")
+SCAN_REPOSITORY = "scan.repository"
+
+
+@handler(SCAN_REPOSITORY)
+@stop_when_claim_lost
 def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
     asset_id = payload["asset_id"]
+    claim = Claim.of(payload)
     work_volume = get_settings().work_volume
 
     with session_scope() as session:
+        claim.lock(session)
         asset = session.get(Asset, asset_id)
         if asset is None:
             raise LookupError(f"No such asset {asset_id}")
@@ -64,12 +77,18 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
             try:
                 _scan_code(
                     asset_id, checkout, work_volume=work_volume, commit=commit, url=url,
-                    tag=scan_tag(payload),
+                    tag=scan_tag(payload), claim=claim,
                 )
+            except ClaimLost:
+                raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("repository.code_scan_aborted", asset=asset_id, error=str(exc))
             try:
-                _scan_supply_chain(asset_id, checkout, url=url, ref=ref, commit=commit)
+                _scan_supply_chain(
+                    asset_id, checkout, url=url, ref=ref, commit=commit, claim=claim
+                )
+            except ClaimLost:
+                raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("repository.supply_chain_aborted", asset=asset_id, error=str(exc))
         if get_settings().reachability_scans_enabled:
@@ -78,7 +97,7 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
 
         if not result.ok:
             reason = result.diagnosis
-            _record_failure(asset_id, tool_version, f"syft failed: {reason}",
+            _record_failure(asset_id, claim, tool_version, f"syft failed: {reason}",
                             status="timeout" if result.timed_out else "failed",
                             detail=result.stderr[:400])
             return {"status": "failed", "reason": reason}
@@ -90,16 +109,17 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
         warnings = manifest_gaps + warnings
 
     except CheckoutError as exc:
-        _record_failure(asset_id, None, str(exc), status="failed")
+        _record_failure(asset_id, claim, None, str(exc), status="failed")
         return {"status": "failed", "reason": "clone failed"}
     except SandboxError as exc:
-        _record_failure(asset_id, None, str(exc), status="failed")
+        _record_failure(asset_id, claim, None, str(exc), status="failed")
         return {"status": "failed", "reason": "sandbox unavailable"}
     finally:
         if checkout:
             remove_checkout(checkout, work_volume=work_volume)
 
     with session_scope() as session:
+        claim.lock(session)
         asset = session.get(Asset, asset_id)
         run = start_scan(
             session, asset=asset, kind="repository", tool="syft", tool_version=tool_version
@@ -247,6 +267,7 @@ def _scan_code(
     commit: str,
     url: str | None = None,
     tag: dict[str, str] | None = None,
+    claim: Claim = UNCLAIMED,
 ) -> None:
     observed = {"commit": commit, **(tag or {})}
     settings = get_settings()
@@ -285,6 +306,7 @@ def _scan_code(
         kind = "secret" if scan_kind == "secrets" else "misconfiguration"
         try:
             with session_scope() as session:
+                claim.lock(session)
                 asset = session.get(Asset, asset_id)
                 if asset is None:
                     return
@@ -293,9 +315,12 @@ def _scan_code(
                     status=status, observations=observations, error=error, stats=stats,
                 )
                 publish(session, topic="assets", subject_id=str(asset_id))
+        except ClaimLost:
+            raise
         except Exception as exc:  # noqa: BLE001
             status = "failed"
             with session_scope() as session:
+                claim.lock(session)
                 asset = session.get(Asset, asset_id)
                 if asset is None:
                     return
@@ -306,21 +331,26 @@ def _scan_code(
                 )
         log.info("repository.code_scanned", asset=asset_id, tool=tool, status=status,
                  **counts)
-    _scan_startup_hooks(asset_id, checkout, observed=observed)
-    content_scans.scan_yara(asset_id, checkout, stats=dict(observed))
-    _scan_ai_assets(asset_id, checkout, commit=commit)
+    _scan_startup_hooks(asset_id, checkout, observed=observed, claim=claim)
+    content_scans.scan_yara(asset_id, checkout, stats=dict(observed), claim=claim)
+    _scan_ai_assets(asset_id, checkout, commit=commit, claim=claim)
 
 
-def _scan_ai_assets(asset_id: str, checkout: str, *, commit: str) -> None:
+def _scan_ai_assets(asset_id: str, checkout: str, *, commit: str, claim: Claim) -> None:
     try:
         ai_assets.scan_checkout(
-            asset_id, pathlib.Path(get_settings().work_dir) / checkout, commit=commit
+            asset_id, pathlib.Path(get_settings().work_dir) / checkout, commit=commit,
+            claim=claim,
         )
+    except ClaimLost:
+        raise
     except Exception as exc:  # noqa: BLE001
         log.warning("repository.ai_assets_failed", asset=asset_id, error=type(exc).__name__)
 
 
-def _scan_startup_hooks(asset_id: str, checkout: str, *, observed: dict[str, str]) -> None:
+def _scan_startup_hooks(
+    asset_id: str, checkout: str, *, observed: dict[str, str], claim: Claim
+) -> None:
     stats: dict[str, Any] = dict(observed)
     observations = None
     error = None
@@ -344,6 +374,7 @@ def _scan_startup_hooks(asset_id: str, checkout: str, *, observed: dict[str, str
         status, error = "failed", f"{startup_hooks.TOOL}: {type(exc).__name__}: {exc}"[:500]
         observations = None
     with session_scope() as session:
+        claim.lock(session)
         asset = session.get(Asset, asset_id)
         if asset is None:
             return
@@ -361,7 +392,8 @@ WORKFLOW_BASELINE = "workflow_files"
 
 
 def _scan_supply_chain(
-    asset_id: str, checkout: str, *, url: str, ref: str | None, commit: str
+    asset_id: str, checkout: str, *, url: str, ref: str | None, commit: str,
+    claim: Claim = UNCLAIMED,
 ) -> None:
     root = pathlib.Path(get_settings().work_dir) / checkout
     with session_scope() as session:
@@ -416,6 +448,7 @@ def _scan_supply_chain(
 
     status = "succeeded" if not problems else "partial"
     with session_scope() as session:
+        claim.lock(session)
         asset = session.get(Asset, asset_id)
         if asset is None:
             return
@@ -431,10 +464,10 @@ def _scan_supply_chain(
             }
         publish(session, topic="assets", subject_id=str(asset_id))
     log.info("repository.code_scanned", asset=asset_id, tool=wfx.TOOL, status=status, **counts)
-    _scan_forge(asset_id, url)
+    _scan_forge(asset_id, url, claim=claim)
 
 
-def _scan_forge(asset_id: str, url: str) -> None:
+def _scan_forge(asset_id: str, url: str, *, claim: Claim) -> None:
     repo = repository_on_forge(url)
     if repo is None:
         log.info("repository.forge_checks_skipped", asset=asset_id, reason="not a configured forge")
@@ -449,6 +482,7 @@ def _scan_forge(asset_id: str, url: str) -> None:
         result = supply_forge.ForgeCheck(problems=[f"forge: {type(exc).__name__}: {exc}"[:300]])
     status = "succeeded" if result.complete else "partial"
     with session_scope() as session:
+        claim.lock(session)
         asset = session.get(Asset, asset_id)
         if asset is None:
             return
@@ -476,9 +510,16 @@ def _gap_summary(warnings: list[str], *, gap_count: int) -> str | None:
 
 
 def _record_failure(
-    asset_id: str, tool_version: str | None, error: str, *, status: str, detail: str | None = None
+    asset_id: str,
+    claim: Claim,
+    tool_version: str | None,
+    error: str,
+    *,
+    status: str,
+    detail: str | None = None,
 ) -> None:
     with session_scope() as session:
+        claim.lock(session)
         asset = session.get(Asset, asset_id)
         run = start_scan(
             session, asset=asset, kind="repository", tool="syft", tool_version=tool_version

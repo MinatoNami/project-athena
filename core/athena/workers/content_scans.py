@@ -8,7 +8,7 @@ import structlog
 from athena.codefindings import record_code_scan
 from athena.db.base import session_scope
 from athena.db.models import Asset
-from athena.queue import publish
+from athena.queue import UNCLAIMED, Claim, publish
 from athena.scanners import startup_hooks, yarax
 from athena.scanners.sandbox import SandboxError
 
@@ -25,8 +25,10 @@ def _record(
     observations,
     error: str | None,
     stats: dict[str, Any],
+    claim: Claim,
 ) -> dict[str, int]:
     with session_scope() as session:
+        claim.lock(session)
         asset = session.get(Asset, asset_id)
         if asset is None:
             return {}
@@ -58,6 +60,7 @@ def scan_yara(
     *,
     stats: dict[str, Any],
     incomplete: str | None = None,
+    claim: Claim = UNCLAIMED,
 ) -> str:
     stats = dict(stats)
     observations = None
@@ -106,6 +109,7 @@ def scan_yara(
         observations=observations,
         error=error,
         stats=stats,
+        claim=claim,
     )
     return status
 
@@ -116,6 +120,7 @@ def scan_startup_hooks(
     *,
     stats: dict[str, Any],
     incomplete: str | None = None,
+    claim: Claim = UNCLAIMED,
 ) -> str:
     stats = dict(stats)
     observations = None
@@ -149,11 +154,14 @@ def scan_startup_hooks(
         observations=observations,
         error=error,
         stats=stats,
+        claim=claim,
     )
     return status
 
 
-def record_unscanned(asset_id: str, error: str, *, stats: dict[str, Any]) -> None:
+def record_unscanned(
+    asset_id: str, error: str, *, stats: dict[str, Any], claim: Claim = UNCLAIMED
+) -> None:
     for kind, tool, version in (
         (startup_hooks.KIND, startup_hooks.TOOL, startup_hooks.TOOL_VERSION),
         (yarax.KIND, yarax.TOOL, yarax.engine_version_of_settings()),
@@ -167,4 +175,5 @@ def record_unscanned(asset_id: str, error: str, *, stats: dict[str, Any]) -> Non
             observations=None,
             error=error[:500],
             stats=stats,
+            claim=claim,
         )
