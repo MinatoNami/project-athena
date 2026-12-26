@@ -23,7 +23,7 @@ from athena.inventory.service import (
     start_scan,
 )
 from athena.nodes import host_state
-from athena.nodes.fleet import INGEST_KIND, NODES_TOPIC
+from athena.nodes.fleet import INGEST_KIND, NODES_TOPIC, has_active_node
 from athena.nodes.protocol import EVIDENCE_CAPABILITY
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
@@ -82,6 +82,9 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             log.info("node.ingest_stale", capability=capability, task=str(task.id))
             return {"status": "skipped", "reason": "a newer observation was already applied"}
 
+        # The asset before the audit chain, which applying a result may write to: enrolment and
+        # revocation take them in that order.
+        session.refresh(asset, with_for_update={"key_share": True})
         run = start_scan(
             session,
             asset=asset,
@@ -110,6 +113,11 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             error=None if complete else "incomplete observation; previous state kept",
         )
         task.scan_run_id = run.id
+        if asset.tombstoned_at is not None and has_active_node(session, asset.id):
+            # Revoking one of a host's nodes used to hide the host while another still reported.
+            # A late result from the last, revoked node does not bring it back.
+            asset.tombstoned_at = None
+            stats = {**stats, "asset_restored": True}
 
         record(
             session,

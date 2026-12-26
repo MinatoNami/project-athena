@@ -26,8 +26,16 @@ from athena.api.deps import (
 from athena.api.idempotency import withhold_from_replay
 from athena.api.ratelimit import client_ip, node_enrol_rate_limit
 from athena.audit import record, record_isolated
-from athena.db.models import EvidenceRequestRecord, Node, NodeEnrolmentToken, NodeNonce, NodeTask
+from athena.db.models import (
+    Asset,
+    EvidenceRequestRecord,
+    Node,
+    NodeEnrolmentToken,
+    NodeNonce,
+    NodeTask,
+)
 from athena.nodes import fleet, health
+from athena.nodes.integrity import lock_asset
 from athena.nodes.keys import task_signing_key, task_signing_public_key
 from athena.nodes.paths import MAX_USER_PATHS, validate_user_paths
 from athena.nodes.protocol import (
@@ -159,6 +167,7 @@ def enrol_token_status(
 def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) -> dict[str, Any]:
     # Locked before any other row, so a second submission of the token waits here and then
     # sees it consumed. Nothing else locks token rows, so no lock cycle can include one.
+    # The order from here is the host's asset, then node rows, then the audit chain.
     row = session.execute(
         select(NodeEnrolmentToken)
         .where(NodeEnrolmentToken.token_hash == _hash(body.token))
@@ -205,6 +214,13 @@ def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) 
     except IdentityError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
+    # A revocation of the asset's last node decides under this lock whether to hide it. Taking
+    # it before reading the asset means a tombstone from that revocation is seen, and cleared.
+    session.execute(
+        select(Asset.id)
+        .where(Asset.kind == str(AssetKind.HOST), Asset.identity_key == identity)
+        .with_for_update(key_share=True)
+    )
     asset, created = register_asset(
         session,
         kind=AssetKind.HOST,
@@ -267,7 +283,6 @@ def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) 
 def _flag_possible_duplicates(
     session: Session, *, node: Node, asset, machine_id: str | None
 ) -> None:
-    from athena.db.models import Asset
     from athena.inventory.service import flag_merge_candidate
 
     others = session.execute(
@@ -700,25 +715,29 @@ def revoke_node(
     session: Session = Depends(db),
 ) -> dict:
     node = _node_or_404(session, node_id)
+    # Before the node changes: enrolment and ingestion take the asset first as well.
+    if node.asset_id is not None:
+        lock_asset(session, node.asset_id)
 
     node.revoked_at = datetime.now(UTC)
     fleet.set_status(
         session, node, health.REVOKED, actor=principal.actor, now=node.revoked_at, audit=False
     )
-    if node.asset_id:
-        from athena.db.models import Asset
+    hidden = False
+    if node.asset_id is not None and not fleet.has_active_node(session, node.asset_id):
         from athena.inventory.service import tombstone_asset
 
         asset = session.get(Asset, node.asset_id)
         if asset is not None:
             tombstone_asset(session, asset)
+            hidden = True
 
     record(
         session,
         actor=principal.actor,
         action="NODE_REVOKED",
         subject=f"node:{node.id}",
-        detail={"display_name": node.display_name},
+        detail={"display_name": node.display_name, "asset_tombstoned": hidden},
     )
     return {"revoked": True}
 

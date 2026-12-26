@@ -340,6 +340,69 @@ def _collector(client, hostname, capability):
 PACKAGES = [{"name": "bash", "version": "5.2", "source": "deb"}]
 
 
+def _hide(session, node_id):
+    _asset_of(session, node_id).tombstoned_at = datetime.now(UTC)
+    session.commit()
+
+
+def test_a_report_from_an_active_node_restores_a_wrongly_hidden_host(app, session, monkeypatch):
+    node_id, key, _hostname = _enrol(app, session)
+    _hide(session, node_id)
+    _run_ingest(session, monkeypatch, _upload(app, session, node_id, key, "list_packages", []))
+    assert not _hidden(session, node_id)
+    observed = session.execute(
+        select(AuditEvent.detail).where(
+            AuditEvent.action == "HOST_OBSERVED",
+            AuditEvent.subject == f"asset:{_asset_of(session, node_id).id}",
+        )
+    ).scalar_one()
+    assert observed["asset_restored"] is True
+
+
+def test_a_late_report_from_the_last_revoked_node_leaves_the_host_hidden(
+    app, session, monkeypatch
+):
+    node_id, key, _hostname = _enrol(app, session)
+    job = _upload(app, session, node_id, key, "list_packages", [])
+    admin = _signed_in(app, session, "admin", step_up=True)
+    assert admin.delete(f"/api/v1/nodes/{node_id}").status_code == 200
+    _run_ingest(session, monkeypatch, job)
+    assert session.get(NodeTask, uuid.UUID(job.key)).scan_run_id is not None
+    assert _hidden(session, node_id)
+
+
+def test_ingestion_that_audits_and_a_revocation_do_not_deadlock(app, session, monkeypatch):
+    """Applying packages can write to the audit chain before the asset row is updated."""
+    from athena.audit import record
+    from athena.workers import node_ingest
+
+    admin = _signed_in(app, session, "admin", step_up=True)
+    node_id, key, _hostname = _enrol(app, session)
+    job = _upload(app, session, node_id, key, "list_packages", [])
+    audited, proceed = threading.Event(), threading.Event()
+    evaluate = node_ingest.agent_framework.evaluate
+
+    def auditing(s, asset, **kwargs):
+        record(s, actor="system:test", action="TEST_AUDITED", subject=f"asset:{asset.id}")
+        audited.set()
+        assert proceed.wait(30)
+        return evaluate(s, asset, **kwargs)
+
+    monkeypatch.setattr(node_ingest.agent_framework, "evaluate", auditing)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            ingesting = pool.submit(node_ingest.ingest, dict(job.payload))
+            assert audited.wait(20)
+            revoking = pool.submit(admin.delete, f"/api/v1/nodes/{node_id}")
+            _wait_until_blocked(session)
+        finally:
+            proceed.set()
+        ingested, revoked = ingesting.result(30), revoking.result(30)
+
+    assert (ingested["status"], revoked.status_code) == ("succeeded", 200)
+    assert _hidden(session, node_id)
+
+
 def test_a_queued_upload_is_not_observed_until_it_is_ingested(app, session, monkeypatch):
     node_id, key, hostname = _enrol(app, session)
     viewer = _signed_in(app, session, "viewer")
@@ -486,6 +549,24 @@ def test_interleaved_enrolments_are_reported_against_their_own_token(app, sessio
     assert lookup(second)["consumed_by_node"]["id"] == str(second_node)
 
 
+def _somebody_is_blocked(session) -> bool:
+    blocked = session.execute(
+        text(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0"
+        )
+    ).scalar_one()
+    session.rollback()
+    return blocked > 0
+
+
+def _wait_until_blocked(session) -> None:
+    deadline = time.monotonic() + 20
+    while not _somebody_is_blocked(session):
+        assert time.monotonic() < deadline, "no transaction ever waited for another"
+        time.sleep(0.05)
+
+
 class _PausedEnrolments:
     """Holds every enrolment open after it has accepted its token and written its asset."""
 
@@ -511,14 +592,7 @@ class _PausedEnrolments:
         while time.monotonic() < deadline:
             if self.arrived.acquire(timeout=0.05):
                 return "arrived"
-            blocked = session.execute(
-                text(
-                    "SELECT count(*) FROM pg_stat_activity "
-                    "WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0"
-                )
-            ).scalar_one()
-            session.rollback()
-            if blocked:
+            if _somebody_is_blocked(session):
                 return "blocked"
         raise AssertionError("the request neither reached the open section nor blocked")
 
@@ -623,7 +697,119 @@ def test_re_enrolment_and_revocation_of_the_old_node_do_not_deadlock(app, sessio
         enrolled, revoked = enrolling.result(30), revoking.result(30)
 
     assert (enrolled.status_code, revoked.status_code) == (201, 200)
+    assert not _hidden(session, old_id)
     assert [str(n.id) for n in _nodes_named(session, [hostname])] == [enrolled.json()["node_id"]]
+
+
+def _asset_of(session, node_id):
+    session.rollback()
+    session.expire_all()
+    return session.get(Asset, session.get(Node, node_id).asset_id)
+
+
+def _hidden(session, node_id):
+    return _asset_of(session, node_id).tombstoned_at is not None
+
+
+def _in_inventory(client, session, node_id):
+    listed = client.get("/api/v1/assets", params={"kind": "host", "limit": 500})
+    assert listed.status_code == 200, listed.text
+    return str(_asset_of(session, node_id).id) in listed.text
+
+
+def _revocation(session, node_id):
+    session.rollback()
+    return session.execute(
+        select(AuditEvent.detail).where(
+            AuditEvent.action == "NODE_REVOKED", AuditEvent.subject == f"node:{node_id}"
+        )
+    ).scalar_one()
+
+
+def test_a_shared_host_is_hidden_only_when_its_last_active_node_is_revoked(app, session):
+    admin = _signed_in(app, session, "admin", step_up=True)
+    machine_id = uuid.uuid4().hex
+    first, _key, _host = _enrol(app, session, machine_id=machine_id)
+    last, _key, _host = _enrol(app, session, machine_id=machine_id)
+    assert _asset_of(session, first).id == _asset_of(session, last).id
+
+    assert admin.delete(f"/api/v1/nodes/{first}").status_code == 200
+    assert not _hidden(session, last)
+    assert _in_inventory(admin, session, last)
+    assert _revocation(session, first)["asset_tombstoned"] is False
+
+    assert admin.delete(f"/api/v1/nodes/{last}").status_code == 200
+    assert _hidden(session, last)
+    assert not _in_inventory(admin, session, last)
+    assert _revocation(session, last)["asset_tombstoned"] is True
+
+    again, _key, _host = _enrol(app, session, machine_id=machine_id)
+    assert _asset_of(session, again).id == _asset_of(session, last).id
+    assert _in_inventory(admin, session, again)
+
+
+class _PausedRevocations:
+    """Holds every revocation open after it has decided about the asset, before it commits."""
+
+    def __init__(self, monkeypatch):
+        self.arrived = threading.Semaphore(0)
+        self.release = threading.Event()
+        decide = fleet.has_active_node
+
+        def paused(session, asset_id):
+            result = decide(session, asset_id)
+            self.arrived.release()
+            assert self.release.wait(30)
+            return result
+
+        monkeypatch.setattr(fleet, "has_active_node", paused)
+
+    wait_for_arrival_or_block = _PausedEnrolments.wait_for_arrival_or_block
+
+
+def test_two_concurrent_revocations_of_a_hosts_last_nodes_hide_it(app, session, monkeypatch):
+    admins = [_signed_in(app, session, "admin", step_up=True) for _ in range(2)]
+    machine_id = uuid.uuid4().hex
+    nodes = [_enrol(app, session, machine_id=machine_id)[0] for _ in range(2)]
+    paused = _PausedRevocations(monkeypatch)
+
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            first = pool.submit(admins[0].delete, f"/api/v1/nodes/{nodes[0]}")
+            assert paused.arrived.acquire(timeout=20)
+            second = pool.submit(admins[1].delete, f"/api/v1/nodes/{nodes[1]}")
+            outcome = paused.wait_for_arrival_or_block(session)
+        finally:
+            paused.release.set()
+        codes = [first.result(30).status_code, second.result(30).status_code]
+
+    assert codes == [200, 200]
+    assert _hidden(session, nodes[0]), outcome
+    assert outcome == "blocked"
+
+
+def test_an_enrolment_during_the_last_revocation_keeps_the_host(app, session, monkeypatch):
+    admin = _signed_in(app, session, "admin", step_up=True)
+    machine_id = uuid.uuid4().hex
+    old_id, _key, _hostname = _enrol(app, session, machine_id=machine_id)
+    minted = _mint(admin)
+    paused = _PausedRevocations(monkeypatch)
+
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            revoking = pool.submit(admin.delete, f"/api/v1/nodes/{old_id}")
+            assert paused.arrived.acquire(timeout=20)
+            enrolling = pool.submit(
+                _submit, app, minted["token"], f"again-{uuid.uuid4().hex[:10]}", machine_id
+            )
+            assert paused.wait_for_arrival_or_block(session) == "blocked"
+        finally:
+            paused.release.set()
+        revoked, enrolled = revoking.result(30), enrolling.result(30)
+
+    assert (revoked.status_code, enrolled.status_code) == (200, 201)
+    assert _revocation(session, old_id)["asset_tombstoned"] is True
+    assert not _hidden(session, uuid.UUID(enrolled.json()["node_id"]))
 
 
 def test_enrol_token_status_is_for_admins_and_unknown_ids_are_404(app, session):

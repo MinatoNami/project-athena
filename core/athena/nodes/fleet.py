@@ -202,6 +202,14 @@ def thresholds_payload() -> dict[str, int]:
     }
 
 
+def has_active_node(session: Session, asset_id: uuid.UUID) -> bool:
+    """Whether any node that is not revoked reports for the asset. The answer holds until
+    commit only while the caller has the asset row locked."""
+    return session.execute(
+        select(Node.id).where(Node.asset_id == asset_id, Node.revoked_at.is_(None)).limit(1)
+    ).first() is not None
+
+
 def set_status(
     session: Session, node: Node, status: str, *, actor: str, now: datetime, audit: bool = True
 ) -> bool:
