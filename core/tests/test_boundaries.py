@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import re
 
 import pytest
 
@@ -288,3 +289,294 @@ def test_transitive_walk_sees_a_reach_into_the_ai_layer() -> None:
     reached = _transitive_core_imports([CORE_PACKAGE / "workers" / "investigate.py"])
     assert "athena.investigation" in reached
     assert "athena.llm" in reached
+
+
+SIGNER_PACKAGE = CORE_PACKAGE / "signer"
+MANDATE_PRIVATE_KEY_NAME = re.compile(
+    r"mandate[\W_]*(private|signing|secret)[\W_]*key", re.IGNORECASE
+)
+PRIVATE_KEY_LOADERS = frozenset(
+    {
+        "load_pem_private_key",
+        "load_der_private_key",
+        "load_ssh_private_key",
+        "Ed25519PrivateKey",
+        "from_private_bytes",
+        "private_bytes",
+        "task_signing_key",
+    }
+)
+
+
+def _outside_the_signer() -> list[pathlib.Path]:
+    return [
+        py
+        for py in _python_files(CORE_PACKAGE)
+        if SIGNER_PACKAGE not in py.parents and "__pycache__" not in py.parts
+    ]
+
+
+def _private_key_loads(source: str) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name) and node.id in PRIVATE_KEY_LOADERS:
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute) and node.attr in PRIVATE_KEY_LOADERS:
+            found.add(node.attr)
+        elif isinstance(node, ast.alias) and node.name.rpartition(".")[2] in PRIVATE_KEY_LOADERS:
+            found.add(node.name)
+    return found
+
+
+def _mandate_key_offences(source: str) -> set[str]:
+    offences = {match.group(0) for match in MANDATE_PRIVATE_KEY_NAME.finditer(source)}
+    if "mandate" in source.lower():
+        offences |= _private_key_loads(source)
+    return offences
+
+
+def test_no_core_module_outside_the_signer_touches_a_mandate_private_key() -> None:
+    offenders = {
+        str(py.relative_to(CORE_PACKAGE)): sorted(found)
+        for py in _outside_the_signer()
+        if (found := _mandate_key_offences(py.read_text(encoding="utf-8")))
+    }
+    assert not offenders, (
+        f"{offenders}: only the signer service holds the mandate private key; workers "
+        "verify mandates with the pinned public key"
+    )
+
+
+def test_the_mandate_module_is_checked() -> None:
+    assert CORE_PACKAGE / "investigation" / "mandate.py" in _outside_the_signer()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "MANDATE_PRIVATE_KEY_FILE = '/run/secrets/mandate'",
+        "path = settings.mandate_signing_key_file",
+        "key = os.environ['ATHENA_MANDATE_SECRET_KEY']",
+        "from cryptography.hazmat.primitives.serialization import load_pem_private_key\n"
+        "def sign_mandate(raw): return load_pem_private_key(raw, None)",
+        "from cryptography.hazmat.primitives.asymmetric import ed25519\n"
+        "mandate_key = ed25519.Ed25519PrivateKey.generate()",
+        "from athena.nodes.keys import task_signing_key\nmandate = task_signing_key().sign(b'')",
+    ],
+)
+def test_mandate_key_detector_catches_the_usual_routes(source: str) -> None:
+    assert _mandate_key_offences(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from cryptography.hazmat.primitives.serialization import load_pem_public_key\n"
+        "mandate_public_key_file = None\nkey = load_pem_public_key(b'')",
+        "from cryptography.hazmat.primitives.serialization import load_pem_private_key\n"
+        "node_key = load_pem_private_key(b'', None)",
+    ],
+)
+def test_mandate_key_detector_allows_public_keys_and_unrelated_private_keys(source: str) -> None:
+    assert not _mandate_key_offences(source)
+
+
+SIGNER_PACKAGE = REPO / "core" / "athena_signer"
+PRIVATE_KEY_MARKERS = ("grant_private_key", "mandate_private_key")
+KEY_SCANNED_ROOTS = (CORE_PACKAGE, EXECUTOR_PACKAGE, REPO / "core" / "evals", SIGNER_PACKAGE)
+
+
+def test_only_the_signer_references_the_private_key_paths() -> None:
+    offenders = []
+    for root in KEY_SCANNED_ROOTS:
+        for py in _python_files(root):
+            if SIGNER_PACKAGE in py.parents:
+                continue
+            source = py.read_text(encoding="utf-8")
+            offenders.extend(
+                f"{py.relative_to(REPO)}: {marker}"
+                for marker in PRIVATE_KEY_MARKERS
+                if marker in source
+            )
+    assert offenders == []
+    signer_files = _python_files(SIGNER_PACKAGE)
+    signer_sources = "".join(py.read_text(encoding="utf-8") for py in signer_files)
+    assert all(marker in signer_sources for marker in PRIVATE_KEY_MARKERS)
+
+
+def test_core_never_imports_the_signer() -> None:
+    reached = {
+        module
+        for py in _python_files(CORE_PACKAGE)
+        for module in _imports_of(py)
+        if module == "athena_signer" or module.startswith("athena_signer.")
+    }
+    assert reached == set()
+
+
+def test_only_the_signer_service_mounts_private_keys() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    holders = {
+        name: {
+            secret if isinstance(secret, str) else secret.get("source")
+            for secret in service.get("secrets", [])
+        }
+        & set(PRIVATE_KEY_MARKERS)
+        for name, service in compose["services"].items()
+    }
+    assert {name for name, keys in holders.items() if keys} == {"signer"}
+    assert holders["signer"] == set(PRIVATE_KEY_MARKERS)
+    signer = compose["services"]["signer"]
+    assert signer["networks"] == ["private"]
+    assert signer["environment"]["ATHENA_DB_USER"] == "athena_signer"
+    assert "ports" not in signer
+    assert "master_key" not in signer["secrets"]
+
+
+def test_each_signer_caller_holds_only_its_own_secret() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    callers = {"signer_api_secret": "api", "signer_worker_secret": "worker"}
+    holders = {
+        name: {
+            secret if isinstance(secret, str) else secret.get("source")
+            for secret in service.get("secrets", [])
+        }
+        & set(callers)
+        for name, service in compose["services"].items()
+    }
+    assert {name: keys for name, keys in holders.items() if keys} == {
+        "api": {"signer_api_secret"},
+        "worker": {"signer_worker_secret"},
+        "signer": set(callers),
+    }
+    for secret, caller in callers.items():
+        environment = compose["services"][caller]["environment"]
+        assert environment["ATHENA_SIGNER_CALLER"] == caller
+        assert environment["ATHENA_SIGNER_SECRET_FILE"] == f"/run/secrets/{secret}"
+
+
+def test_only_the_bootstrap_step_holds_the_superuser_password() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    holders = {
+        name
+        for name, service in services.items()
+        if "db_password"
+        in {s if isinstance(s, str) else s.get("source") for s in service.get("secrets", [])}
+    }
+    assert holders == {"db", "db-bootstrap"}
+    migrate = services["migrate"]
+    assert migrate["environment"]["ATHENA_DB_USER"] == "athena_migrate"
+    password_file = migrate["environment"]["ATHENA_DB_PASSWORD_FILE"]
+    assert password_file.endswith("/migrate_db_password")
+    assert migrate["depends_on"]["db-bootstrap"]["condition"] == "service_completed_successfully"
+    assert services["db-bootstrap"]["command"] == ["db-bootstrap"]
+
+
+EXECUTOR_KEY_MARKERS = ("executor_private_key", "EXECUTOR_PRIVATE_KEY")
+CORE_SEALING_MODULE = CORE_PACKAGE / "executor_credentials.py"
+OPENING_CALLS = {
+    "decrypt",
+    "exchange_and_open",
+    "from_private_bytes",
+    "load_pem_private_key",
+    "load_der_private_key",
+    "load_ssh_private_key",
+}
+
+
+def test_core_never_imports_the_executor() -> None:
+    reached = {
+        module
+        for root in (CORE_PACKAGE, SIGNER_PACKAGE)
+        for py in _python_files(root)
+        for module in _imports_of(py)
+        if module == "athena_executor" or module.startswith("athena_executor.")
+    }
+    assert reached == set()
+
+
+def test_only_the_executor_references_its_private_key_path() -> None:
+    offenders = [
+        f"{py.relative_to(REPO)}: {marker}"
+        for root in (CORE_PACKAGE, REPO / "core" / "evals", SIGNER_PACKAGE)
+        for py in _python_files(root)
+        for marker in EXECUTOR_KEY_MARKERS
+        if marker in py.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
+    executor_sources = "".join(
+        py.read_text(encoding="utf-8") for py in _python_files(EXECUTOR_PACKAGE)
+    )
+    assert "executor_private_key" in executor_sources
+
+
+def _x25519_misuse(source: str) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute):
+            if node.attr in OPENING_CALLS:
+                found.add(node.attr)
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "X25519PrivateKey"
+                and node.attr != "generate"
+            ):
+                found.add(f"X25519PrivateKey.{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in OPENING_CALLS:
+            found.add(node.id)
+        elif isinstance(node, ast.ImportFrom):
+            found.update(alias.name for alias in node.names if alias.name in OPENING_CALLS)
+    return found
+
+
+def test_core_can_seal_to_the_executor_but_has_no_code_path_to_open() -> None:
+    holders = [
+        py
+        for root in (CORE_PACKAGE, SIGNER_PACKAGE)
+        for py in _python_files(root)
+        if "X25519PrivateKey" in py.read_text(encoding="utf-8")
+    ]
+    assert holders == [CORE_SEALING_MODULE]
+    assert _x25519_misuse(CORE_SEALING_MODULE.read_text(encoding="utf-8")) == set()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "aead.decrypt(nonce, data, aad)",
+        "X25519PrivateKey.from_private_bytes(raw)",
+        "from cryptography.hazmat.primitives.serialization import load_pem_private_key",
+        "serialization.load_pem_private_key(pem, None)",
+    ],
+)
+def test_the_opening_detector_catches_the_usual_routes(source: str) -> None:
+    assert _x25519_misuse(source)
+
+
+def test_only_the_executor_mounts_its_private_key() -> None:
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    holders = {
+        name
+        for name, service in compose["services"].items()
+        for secret in service.get("secrets", [])
+        if (secret if isinstance(secret, str) else secret.get("source")) == "executor_private_key"
+    }
+    assert holders == {"executor"}
+    executor = compose["services"]["executor"]
+    assert executor["networks"] == ["private", "executoregress"]
+    assert "master_key" not in executor["secrets"]
+    egress = compose["services"]["executor-egress"]
+    assert egress["environment"]["ATHENA_DB_USER"] == "athena_executor_egress"
+    assert set(egress["networks"]) == {"executoregress", "executoruplink"}
+    assert compose["networks"]["executoregress"]["internal"] is True
+    sharing = {
+        name
+        for name, service in compose["services"].items()
+        if "executoregress" in service.get("networks", [])
+    }
+    assert sharing == {"db", "executor", "executor-egress"}

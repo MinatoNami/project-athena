@@ -13,6 +13,7 @@ from athena.db.models import (
     AssetComponent,
     AssetEdge,
     Component,
+    Evidence,
     Finding,
     ScanRun,
     Vulnerability,
@@ -100,27 +101,34 @@ def _seed_estate(session):
     )
     component = Component(ecosystem="deb", name=f"nginx-{tag}", version="1.0")
     vulnerability = Vulnerability(
-        id=f"CVE-RO-{tag}", summary="a flaw", cvss_score=7.0, kev=False, revision=1,
-        content_hash="h", published_at=now,
+        id=f"CVE-RO-{tag}", summary="a flaw", cvss_score=7.0, kev=True, revision=1,
+        content_hash="h", published_at=now, cwe=["CWE-78"],
     )
     session.add_all([host, service, component, vulnerability])
     session.flush()
     run = ScanRun(asset_id=host.id, kind="host", tool="t", status="succeeded", finished_at=now)
     session.add(run)
     session.flush()
+    finding = Finding(
+        group_key=vulnerability.id, vulnerability_id=vulnerability.id, asset_id=host.id,
+        component_id=component.id, state="discovered", match_method="distro_advisory",
+        match_confidence=0.95, fixed_version=None, advisory_revision=1,
+        first_seen=now, state_changed_at=now,
+    )
     session.add_all([
         AssetEdge(src_id=service.id, dst_id=host.id, relation="listens_on"),
         AssetComponent(
             asset_id=host.id, component_id=component.id, scope="os",
             install_path="/usr/sbin/nginx", is_running=True, scan_run_id=run.id,
         ),
-        Finding(
-            group_key=vulnerability.id, vulnerability_id=vulnerability.id, asset_id=host.id,
-            component_id=component.id, state="discovered", match_method="distro_advisory",
-            match_confidence=0.95, fixed_version=None, advisory_revision=1,
-            first_seen=now, state_changed_at=now,
-        ),
+        finding,
     ])
+    session.flush()
+    session.add(Evidence(
+        finding_id=finding.id, kind="reachability", claim="osv-scanner call analysis",
+        value={"status": "reachable", "source": "osv-scanner"}, source_ref="osv-scanner",
+        content_hash="h",
+    ))
     session.flush()
     return {
         "get_asset": {"asset_id": str(host.id)},
@@ -129,6 +137,14 @@ def _seed_estate(session):
         "get_advisory": {"vulnerability_id": vulnerability.id},
         "count_affected_assets": {"vulnerability_id": vulnerability.id},
         "get_related_findings": {"asset_id": str(host.id)},
+        "get_reachability": {
+            "asset_id": str(host.id),
+            "component_id": str(component.id),
+            "vulnerability_id": vulnerability.id,
+        },
+        "lookup_attack_technique": {"vulnerability_id": vulnerability.id},
+        "lookup_indicator": {"asset_id": str(host.id), "vulnerability_id": vulnerability.id},
+        "query_events": {"asset_id": str(host.id), "vulnerability_id": vulnerability.id},
     }
 
 
@@ -203,3 +219,19 @@ def test_the_read_only_guard_fails_a_tool_that_writes_or_connects_out(
     asset_id = read_only_call.arguments["get_asset"]["asset_id"]
     with pytest.raises(Exception, match=failure):
         read_only_call("misbehaving", {"asset_id": asset_id})
+
+
+@pytest.mark.usefixtures("engine")
+def test_the_new_registry_tools_answer_from_read_only_sources(read_only_call):
+    reach = read_only_call("get_reachability")
+    assert reach["status"] == "reachable"
+    attack = read_only_call("lookup_attack_technique")
+    assert attack["mapping"] == "mapped"
+    assert [t["id"] for t in attack["techniques"]] == ["T1190", "T1059"]
+    assert attack["known_exploited"] is True
+    assert "The MITRE Corporation" in attack["source"]["attribution"]
+    for name in ("lookup_indicator", "query_events"):
+        answer = read_only_call(name)
+        assert answer["source"] == "none"
+        assert answer["reason"]
+        assert "not evidence that there is nothing" in answer["meaning"]

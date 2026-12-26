@@ -709,6 +709,7 @@ class Notification(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     channel: Mapped[str | None] = mapped_column(String(32))
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    digest_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
 
 
 class NotificationChannel(Base):
@@ -753,6 +754,9 @@ class NotificationDelivery(Base):
     last_status: Mapped[int | None] = mapped_column(Integer)
     last_error: Mapped[str | None] = mapped_column(Text)
     payload_sha256: Mapped[str | None] = mapped_column(Text)
+    ticket_key: Mapped[str | None] = mapped_column(Text)
+    ticket_url: Mapped[str | None] = mapped_column(Text)
+    digest_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     undelivered_recipients: Mapped[list | None] = mapped_column(JSONB)
     refused_recipients: Mapped[list | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(
@@ -784,6 +788,7 @@ class InvestigationRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    consumed_evidence_ids: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
     reused: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
@@ -816,3 +821,143 @@ class CodeFinding(Base):
     __table_args__ = (
         UniqueConstraint("asset_id", "fingerprint", name="uq_code_finding_identity"),
     )
+
+
+class PatchWorkspace(Base):
+    __tablename__ = "patch_workspace"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    finding_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("finding.id", ondelete="CASCADE"), nullable=False
+    )
+    asset_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), nullable=False
+    )
+    job_id: Mapped[int | None] = mapped_column(BigInteger)
+    requested_by: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    reason: Mapped[str | None] = mapped_column(Text)
+    repository: Mapped[str] = mapped_column(Text, nullable=False)
+    base_branch: Mapped[str | None] = mapped_column(Text)
+    base_commit: Mapped[str | None] = mapped_column(Text)
+    branch: Mapped[str] = mapped_column(Text, nullable=False)
+    ecosystem: Mapped[str] = mapped_column(String(32), nullable=False)
+    package: Mapped[str] = mapped_column(Text, nullable=False)
+    from_version: Mapped[str] = mapped_column(Text, nullable=False)
+    to_version: Mapped[str] = mapped_column(Text, nullable=False)
+    advisory_revision: Mapped[int | None] = mapped_column(Integer)
+    project_dir: Mapped[str | None] = mapped_column(Text)
+    drafted_by: Mapped[str] = mapped_column(String(16), nullable=False, default="deterministic")
+    changed_files: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    scope_ok: Mapped[bool | None] = mapped_column(Boolean)
+    scope_problems: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    diff: Mapped[str | None] = mapped_column(Text)
+    diff_sha256: Mapped[str | None] = mapped_column(Text)
+    test_outcome: Mapped[str | None] = mapped_column(String(16))
+    test_exit_code: Mapped[int | None] = mapped_column(Integer)
+    test_log: Mapped[str | None] = mapped_column(Text)
+    dry_run: Mapped[dict | None] = mapped_column(JSONB)
+    digest: Mapped[str | None] = mapped_column(Text)
+    dedupe_checked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    linked_pr: Mapped[dict | None] = mapped_column(JSONB)
+    evidence: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class InvestigationMandate(Base):
+    __tablename__ = "investigation_mandate"
+
+    mandate_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    finding_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    parent_mandate_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("investigation_mandate.mandate_id")
+    )
+    key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_body: Mapped[str] = mapped_column(Text, nullable=False)
+    signature: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class EvidenceRequestRecord(Base):
+    __tablename__ = "evidence_request"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    finding_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("finding.id", ondelete="CASCADE"), nullable=False
+    )
+    asset_id: Mapped[str] = mapped_column(Text, nullable=False)
+    query_id: Mapped[str] = mapped_column(Text, nullable=False)
+    requested_by: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    rule: Mapped[str | None] = mapped_column(Text)
+    reason: Mapped[str | None] = mapped_column(Text)
+    policy_version: Mapped[str | None] = mapped_column(Text)
+    policy_sha256: Mapped[str | None] = mapped_column(Text)
+    mandate_id: Mapped[str | None] = mapped_column(Text)
+    node_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("node.id", ondelete="SET NULL")
+    )
+    node_task_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("node_task.id", ondelete="SET NULL")
+    )
+    outcome: Mapped[str | None] = mapped_column(String(16))
+    evidence_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("evidence.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RegulatoryEvent(Base):
+    __tablename__ = "regulatory_event"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    regime: Mapped[str] = mapped_column(String(8), nullable=False)
+    trigger_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    product_key: Mapped[str | None] = mapped_column(Text)
+    finding_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("finding.id", ondelete="SET NULL")
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    aware_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    corrective_measure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    destination: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_by: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class RegulatoryReport(Base):
+    __tablename__ = "regulatory_report"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("regulatory_event.id", ondelete="CASCADE"), nullable=False
+    )
+    stage: Mapped[str] = mapped_column(String(16), nullable=False)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
+    draft: Mapped[str] = mapped_column(Text, nullable=False)
+    drafted_by: Mapped[str] = mapped_column(Text, nullable=False)
+    drafted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ready_by: Mapped[str | None] = mapped_column(Text)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    submitted_by: Mapped[str | None] = mapped_column(Text)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    submission_reference: Mapped[str | None] = mapped_column(Text)
+    submission_recorded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reminders_sent: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+
+    __table_args__ = (UniqueConstraint("event_id", "stage", name="regulatory_report_stage_uniq"),)

@@ -433,6 +433,7 @@ def test_agent_endpoints_stay_outside_replay_and_human_node_mutations_are_inside
     for method, path in (
         ("POST", "/api/v1/nodes/enrol"),
         ("POST", "/api/v1/nodes/results"),
+        ("POST", "/api/v1/nodes/grant-results"),
         ("POST", "/api/v1/nodes/tasks"),
         ("POST", "/api/v1/auth/login"),
     ):

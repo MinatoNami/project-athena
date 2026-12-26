@@ -117,21 +117,23 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        binary: [athena-node, athena-helper]
         goarch: [amd64, arm64]
     env:
-      ARTIFACT: athena-node-linux-${{ matrix.goarch }}
+      BINARY: ${{ matrix.binary }}
+      ARTIFACT: ${{ matrix.binary }}-linux-${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: { persist-credentials: false }
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with: { go-version: "1.27.3", cache: false }
-      - name: Build the node agent
+      - name: Build the node binary
         working-directory: node
         env:
           CGO_ENABLED: "0"
           GOOS: linux
           GOARCH: ${{ matrix.goarch }}
-        run: go build -trimpath -ldflags "-s -w -buildid=" -o "../dist/$ARTIFACT" ./cmd/athena-node
+        run: go build -trimpath -ldflags "-s -w -buildid=" -o "../dist/$ARTIFACT" "./cmd/$BINARY"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: dist/${{ env.ARTIFACT }}
@@ -140,7 +142,7 @@ jobs:
       - name: Sign the binary with Sigstore (keyless)
         run: cosign sign-blob --yes --bundle "dist/$ARTIFACT.sigstore.json" "dist/$ARTIFACT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with: { name: "release-node-${{ matrix.goarch }}", path: "dist/", if-no-files-found: error }
+        with: { name: "release-${{ matrix.binary }}-${{ matrix.goarch }}", path: "dist/", if-no-files-found: error }
 
   publish:
     needs: [images, node]
@@ -167,7 +169,7 @@ jobs:
         working-directory: dist
         run: |
           cosign sign-blob --yes --bundle athena-images.txt.sigstore.json athena-images.txt
-          sha256sum athena-node-linux-* athena-images.txt | grep -v sigstore > SHA256SUMS
+          sha256sum athena-node-linux-* athena-helper-linux-* athena-images.txt | grep -v sigstore > SHA256SUMS
       - name: Publish the GitHub release
         working-directory: dist
         env:

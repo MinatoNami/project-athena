@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+
+from athena.llm.cel_policy import CompiledRule, Policy, Verdict, load_policy
 
 
 class DataClass(StrEnum):
@@ -63,13 +65,21 @@ def allowed_classes(
     return (base | (extra or set())) - NEVER_SEND
 
 
-ARGUMENT_SCOPE: dict[str, str] = {
-    "asset_id": "asset",
-    "component_id": "component",
-    "vulnerability_id": "vulnerability",
-}
+TOOL_CALL_POLICY = "tool_call"
+EVIDENCE_REQUEST_POLICY = "evidence_request"
 
-MAX_ARGUMENT_CHARS = 200
+
+def tool_call_policy() -> Policy:
+    return load_policy(TOOL_CALL_POLICY)
+
+
+def evidence_request_policy() -> Policy:
+    return load_policy(EVIDENCE_REQUEST_POLICY)
+
+
+ARGUMENT_SCOPE: dict[str, str] = dict(tool_call_policy().constants["argument_kinds"])
+
+MAX_ARGUMENT_CHARS: int = tool_call_policy().constants["max_argument_chars"]
 
 
 @dataclass(frozen=True)
@@ -80,6 +90,9 @@ class InvestigationScope:
     allowed_tools: frozenset[str]
     max_calls: int
     max_calls_per_tool: int
+    evidence_ids: frozenset[str] = frozenset()
+    max_evidence_requests: int = 0
+    mandate_id: str | None = None
 
     @classmethod
     def for_finding(
@@ -91,6 +104,9 @@ class InvestigationScope:
         allowed_tools: Iterable[str],
         max_calls: int,
         max_calls_per_tool: int = 3,
+        evidence_ids: Iterable[str] = (),
+        max_evidence_requests: int = 0,
+        mandate_id: str | None = None,
     ) -> InvestigationScope:
         return cls(
             asset_ids=frozenset({str(asset_id)}),
@@ -99,6 +115,9 @@ class InvestigationScope:
             allowed_tools=frozenset(allowed_tools),
             max_calls=max_calls,
             max_calls_per_tool=max_calls_per_tool,
+            evidence_ids=frozenset(str(i) for i in evidence_ids),
+            max_evidence_requests=max_evidence_requests,
+            mandate_id=None if mandate_id is None else str(mandate_id),
         )
 
     def ids_for(self, kind: str) -> frozenset[str]:
@@ -115,14 +134,24 @@ class ToolCallRequest:
     arguments: Any
 
 
+@dataclass(frozen=True)
+class EvidenceRequest:
+    query_id: Any
+    asset_id: Any
+
+
 @dataclass
 class CallLedger:
     total: int = 0
     per_tool: dict[str, int] = field(default_factory=dict)
+    evidence_requests: int = 0
 
     def record(self, name: str) -> None:
         self.total += 1
         self.per_tool[name] = self.per_tool.get(name, 0) + 1
+
+    def record_evidence_request(self) -> None:
+        self.evidence_requests += 1
 
 
 @dataclass(frozen=True)
@@ -130,6 +159,8 @@ class PolicyDecision:
     allowed: bool
     rule: str
     reason: str
+    policy_version: str = ""
+    policy_sha256: str = ""
 
     def as_refusal(self, name: Any) -> str:
         return (
@@ -137,91 +168,89 @@ class PolicyDecision:
             f"(rule {self.rule}): {self.reason}"
         )
 
-
-PolicyRule = Callable[[ToolCallRequest, InvestigationScope, CallLedger], str | None]
-
-
-def tool_is_allowed(
-    call: ToolCallRequest, scope: InvestigationScope, ledger: CallLedger
-) -> str | None:
-    if not isinstance(call.name, str) or call.name not in scope.allowed_tools:
-        return (
-            f"{call.name!r} is not a tool this investigation may use. "
-            f"Allowed: {', '.join(sorted(scope.allowed_tools))}"
-        )
-    return None
+    def audit_detail(self) -> dict[str, str]:
+        return {"policy_version": self.policy_version, "policy_sha256": self.policy_sha256}
 
 
-def arguments_are_well_formed(
-    call: ToolCallRequest, scope: InvestigationScope, ledger: CallLedger
-) -> str | None:
-    if not isinstance(call.arguments, dict):
-        return "arguments must be an object of named identifiers"
-    for key, value in call.arguments.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            return "every argument must be a named string identifier"
-        if len(value) > MAX_ARGUMENT_CHARS:
-            return f"argument {key} is longer than any identifier in scope"
-    return None
+TOOL_CALL_RULES: tuple[tuple[str, CompiledRule], ...] = tuple(
+    (rule.name, rule) for rule in tool_call_policy().rules
+)
 
-
-def arguments_are_known(
-    call: ToolCallRequest, scope: InvestigationScope, ledger: CallLedger
-) -> str | None:
-    unknown = sorted(set(call.arguments) - set(ARGUMENT_SCOPE))
-    if unknown:
-        return f"unknown argument(s) {', '.join(unknown)}"
-    return None
-
-
-def arguments_are_in_scope(
-    call: ToolCallRequest, scope: InvestigationScope, ledger: CallLedger
-) -> str | None:
-    for key, value in sorted(call.arguments.items()):
-        if value not in scope.ids_for(ARGUMENT_SCOPE[key]):
-            return (
-                f"{key}={value!r} is outside this investigation's scope; only the "
-                "identifiers given in the question may be passed"
-            )
-    return None
-
-
-def within_call_budget(
-    call: ToolCallRequest, scope: InvestigationScope, ledger: CallLedger
-) -> str | None:
-    if ledger.total >= scope.max_calls:
-        return f"the investigation has used all {scope.max_calls} tool calls"
-    return None
-
-
-def within_per_tool_budget(
-    call: ToolCallRequest, scope: InvestigationScope, ledger: CallLedger
-) -> str | None:
-    if ledger.per_tool.get(call.name, 0) >= scope.max_calls_per_tool:
-        return (
-            f"{call.name} has already been called {scope.max_calls_per_tool} times; "
-            "use the output you have"
-        )
-    return None
-
-
-TOOL_CALL_RULES: tuple[tuple[str, PolicyRule], ...] = (
-    ("tool_allowed", tool_is_allowed),
-    ("arguments_well_formed", arguments_are_well_formed),
-    ("arguments_known", arguments_are_known),
-    ("arguments_in_scope", arguments_are_in_scope),
-    ("call_budget", within_call_budget),
-    ("per_tool_budget", within_per_tool_budget),
+EVIDENCE_REQUEST_RULES: tuple[tuple[str, CompiledRule], ...] = tuple(
+    (rule.name, rule) for rule in evidence_request_policy().rules
 )
 
 ALLOWED = PolicyDecision(allowed=True, rule="", reason="")
 
 
-def check_tool_call(
+def _decide(policy: Policy, inputs: dict[str, Any]) -> PolicyDecision:
+    verdict: Verdict = policy.evaluate(inputs)
+    return PolicyDecision(
+        allowed=verdict.allowed,
+        rule=verdict.rule,
+        reason=verdict.reason,
+        policy_version=f"{policy.name}@{policy.version}",
+        policy_sha256=policy.sha256,
+    )
+
+
+def _repr(value: Any) -> str:
+    try:
+        return repr(value)[:MAX_ARGUMENT_CHARS]
+    except Exception:  # noqa: BLE001
+        return f"<{type(value).__name__}>"
+
+
+def tool_call_inputs(
     call: ToolCallRequest, scope: InvestigationScope, ledger: CallLedger
+) -> dict[str, Any]:
+    return {
+        "tool": call.name,
+        "tool_repr": _repr(call.name),
+        "arguments": call.arguments,
+        "allowed_tools": sorted(scope.allowed_tools),
+        "scope_ids": {
+            kind: sorted(scope.ids_for(kind)) for kind in ("asset", "component", "vulnerability")
+        },
+        "calls_total": ledger.total,
+        "tool_calls": dict(ledger.per_tool),
+        "max_calls": scope.max_calls,
+        "max_calls_per_tool": scope.max_calls_per_tool,
+        "mandate_id": scope.mandate_id,
+    }
+
+
+def evidence_request_inputs(
+    request: EvidenceRequest, scope: InvestigationScope, ledger: CallLedger
+) -> dict[str, Any]:
+    return {
+        "query_id": request.query_id,
+        "asset_id": request.asset_id,
+        "evidence_ids": sorted(scope.evidence_ids),
+        "asset_ids": sorted(scope.asset_ids),
+        "evidence_requests": ledger.evidence_requests,
+        "max_evidence_requests": scope.max_evidence_requests,
+        "mandate_id": scope.mandate_id,
+    }
+
+
+def check_tool_call(
+    call: ToolCallRequest,
+    scope: InvestigationScope,
+    ledger: CallLedger,
+    *,
+    policy: Policy | None = None,
 ) -> PolicyDecision:
-    for rule_name, rule in TOOL_CALL_RULES:
-        reason = rule(call, scope, ledger)
-        if reason is not None:
-            return PolicyDecision(allowed=False, rule=rule_name, reason=reason)
-    return ALLOWED
+    return _decide(policy or tool_call_policy(), tool_call_inputs(call, scope, ledger))
+
+
+def check_evidence_request(
+    request: EvidenceRequest,
+    scope: InvestigationScope,
+    ledger: CallLedger,
+    *,
+    policy: Policy | None = None,
+) -> PolicyDecision:
+    return _decide(
+        policy or evidence_request_policy(), evidence_request_inputs(request, scope, ledger)
+    )

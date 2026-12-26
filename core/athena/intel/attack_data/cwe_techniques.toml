@@ -1,0 +1,125 @@
+mapping = "athena-cwe-attack"
+version = 1
+curated_by = "Athena maintainers"
+method = "Hand-curated. Each row links a CWE weakness class to the ATT&CK techniques an attacker most plausibly uses to exploit it. It is Athena's own judgement, not a MITRE CAPEC or ATT&CK mapping, and it is deliberately small: a CWE absent here has no mapping."
+technique_catalogue = "techniques.toml"
+
+[[weakness]]
+cwe = "CWE-77"
+name = "Command Injection"
+techniques = ["T1190", "T1059"]
+
+[[weakness]]
+cwe = "CWE-78"
+name = "OS Command Injection"
+techniques = ["T1190", "T1059"]
+
+[[weakness]]
+cwe = "CWE-94"
+name = "Code Injection"
+techniques = ["T1190", "T1059"]
+
+[[weakness]]
+cwe = "CWE-917"
+name = "Expression Language Injection"
+techniques = ["T1190", "T1059"]
+
+[[weakness]]
+cwe = "CWE-89"
+name = "SQL Injection"
+techniques = ["T1190"]
+
+[[weakness]]
+cwe = "CWE-22"
+name = "Path Traversal"
+techniques = ["T1190", "T1005"]
+
+[[weakness]]
+cwe = "CWE-434"
+name = "Unrestricted Upload of File with Dangerous Type"
+techniques = ["T1190", "T1505.003"]
+
+[[weakness]]
+cwe = "CWE-502"
+name = "Deserialization of Untrusted Data"
+techniques = ["T1190", "T1203"]
+
+[[weakness]]
+cwe = "CWE-918"
+name = "Server-Side Request Forgery"
+techniques = ["T1190"]
+
+[[weakness]]
+cwe = "CWE-287"
+name = "Improper Authentication"
+techniques = ["T1190", "T1078"]
+
+[[weakness]]
+cwe = "CWE-306"
+name = "Missing Authentication for Critical Function"
+techniques = ["T1190", "T1078"]
+
+[[weakness]]
+cwe = "CWE-798"
+name = "Use of Hard-coded Credentials"
+techniques = ["T1078", "T1552"]
+
+[[weakness]]
+cwe = "CWE-307"
+name = "Improper Restriction of Excessive Authentication Attempts"
+techniques = ["T1110"]
+
+[[weakness]]
+cwe = "CWE-295"
+name = "Improper Certificate Validation"
+techniques = ["T1557"]
+
+[[weakness]]
+cwe = "CWE-79"
+name = "Cross-site Scripting"
+techniques = ["T1189"]
+
+[[weakness]]
+cwe = "CWE-269"
+name = "Improper Privilege Management"
+techniques = ["T1068"]
+
+[[weakness]]
+cwe = "CWE-119"
+name = "Improper Restriction of Operations within the Bounds of a Memory Buffer"
+techniques = ["T1203", "T1210", "T1068"]
+
+[[weakness]]
+cwe = "CWE-120"
+name = "Classic Buffer Overflow"
+techniques = ["T1203", "T1210", "T1068"]
+
+[[weakness]]
+cwe = "CWE-122"
+name = "Heap-based Buffer Overflow"
+techniques = ["T1203", "T1210", "T1068"]
+
+[[weakness]]
+cwe = "CWE-416"
+name = "Use After Free"
+techniques = ["T1203", "T1210", "T1068"]
+
+[[weakness]]
+cwe = "CWE-787"
+name = "Out-of-bounds Write"
+techniques = ["T1203", "T1210", "T1068"]
+
+[[weakness]]
+cwe = "CWE-400"
+name = "Uncontrolled Resource Consumption"
+techniques = ["T1499.004"]
+
+[[weakness]]
+cwe = "CWE-770"
+name = "Allocation of Resources Without Limits or Throttling"
+techniques = ["T1499.004"]
+
+[[weakness]]
+cwe = "CWE-506"
+name = "Embedded Malicious Code"
+techniques = ["T1195.002"]

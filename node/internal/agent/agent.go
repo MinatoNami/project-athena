@@ -126,10 +126,14 @@ func (s *State) client() (*client.Client, error) {
 	return client.New(s.CoreURL, s.NodeID, priv, corePub, Version), nil
 }
 
-func Run(state *State, stop <-chan struct{}) error {
+func Run(state *State, dir string, stop <-chan struct{}) error {
 	c, err := state.client()
 	if err != nil {
 		return err
+	}
+	results, err := openOutcomes(dir)
+	if err != nil {
+		slog.Warn("cannot read saved grant results", "error", err)
 	}
 	slog.Info("agent started", "core", state.CoreURL, "node_id", state.NodeID, "version", Version)
 
@@ -154,13 +158,19 @@ func Run(state *State, stop <-chan struct{}) error {
 		backoff = pollInterval
 
 		for _, task := range tasks {
-			executeAndReport(c, task)
+			executeAndReport(c, task, results)
 		}
 		sleep(pollInterval, stop)
 	}
 }
 
-func executeAndReport(c *client.Client, task client.Task) {
+func executeAndReport(c *client.Client, task client.Task, results *outcomes) {
+	if task.Capability == HelperCapability {
+		if err := handleGrantTask(c, task, helperSocket(), results); err != nil {
+			slog.Error("could not report grant result", "task", task.TaskID, "error", err)
+		}
+		return
+	}
 	if err := task.Verify(c.CorePublicKey); err != nil {
 		slog.Error("refusing task", "task", task.TaskID, "error", err)
 		_ = c.SubmitResult(client.Result{

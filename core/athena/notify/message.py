@@ -10,13 +10,25 @@ from athena.config import get_settings
 GENERIC_KIND = "notification"
 TEST_KIND = "channel.test"
 TICKET_KIND = "finding.ticket"
+DIGEST_KIND = "notification.digest"
+APPROVAL_KIND = "change.pending_approval"
+NEEDS_HUMAN_KIND = "change.needs_human"
+VERIFY_FAILED_KIND = "change.verify_failed"
+STUCK_KIND = "change.stuck_applying"
 
 KIND_HEADLINES: dict[str, str] = {
     "finding.assessed": "A finding was assessed and needs attention",
     "finding.compromise_assessment": "A possible compromise needs assessing",
+    "finding.compromise_evidence": "Evidence of compromise was found",
     "suppression.invalidated": "A finding you set aside is back",
+    "selfwatch.drift": "Athena's own agents behaved unusually",
     TEST_KIND: "Test message: this channel is connected to Athena",
     TICKET_KIND: "Athena asks for a ticket for a finding",
+    DIGEST_KIND: "Athena held routine notifications for a digest",
+    APPROVAL_KIND: "A change is waiting for an approver",
+    NEEDS_HUMAN_KIND: "A change needs a person to reconcile it",
+    VERIFY_FAILED_KIND: "A change did not fix its finding",
+    STUCK_KIND: "A change is stuck applying with no executor working on it",
     GENERIC_KIND: "Athena has a new notification",
 }
 
@@ -115,6 +127,17 @@ def facts_for_test(delivery_id) -> MessageFacts:
         kind=TEST_KIND,
         severity="routine",
         occurrences=0,
+        link=_dashboard_base(),
+    )
+
+
+def facts_for_digest(digest_id, count: int) -> MessageFacts:
+    reference = str(uuid.UUID(str(digest_id)))
+    return MessageFacts(
+        reference=reference,
+        kind=DIGEST_KIND,
+        severity="routine",
+        occurrences=count if type(count) is int and count >= 0 else 0,
         link=_dashboard_base(),
     )
 

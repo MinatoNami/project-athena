@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -8,25 +10,31 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from athena.api.deps import OPERATE_ROLES, Principal, can_operate, can_read, db
+from athena.api.deps import OPERATE_ROLES, OPERATOR, Principal, can_operate, can_read, db
 from athena.api.routers.assets import SCAN_JOBS, _scan_offer, scan_job_key
 from athena.audit import record, record_isolated
-from athena.db.models import Asset, Job
+from athena.db.models import Asset, Finding, Job
 from athena.queue import (
     enqueue,
     handlers,  # noqa: F401
     known_kinds,
 )
+from athena.remediation.workspace import NotPatchable, patch_target, pin_target
 from athena.workers import (
+    compromise_jobs,  # noqa: F401
+    connector_jobs,  # noqa: F401
     image,  # noqa: F401
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
     node_ingest,  # noqa: F401
     notify_jobs,  # noqa: F401
+    reporting_jobs,  # noqa: F401
     repository,  # noqa: F401
     rescore,  # noqa: F401
+    selfwatch_jobs,  # noqa: F401
     suppression_jobs,  # noqa: F401
 )
+from athena.workers.patch_jobs import PREPARE_JOB, prepare_job_key
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -37,16 +45,21 @@ class AssetScanPayload(BaseModel):
     asset_id: UUID
 
 
+class PatchPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: UUID
+    clean_version: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+Admission = Callable[[Session, Principal, str, Any], tuple[str, dict]]
+
+
 @dataclass(frozen=True)
 class Enqueueable:
     payload: type[BaseModel]
     roles: tuple[str, ...]
-
-
-USER_ENQUEUEABLE: dict[str, Enqueueable] = {
-    kind: Enqueueable(payload=AssetScanPayload, roles=OPERATE_ROLES)
-    for kind in sorted(SCAN_JOBS.values())
-}
+    admit: Admission
 
 
 class EnqueueRequest(BaseModel):
@@ -78,6 +91,68 @@ def _refuse(principal: Principal, kind: str, reason: str, code: int, detail) -> 
         detail={"kind": kind, "reason": reason},
     )
     return HTTPException(code, detail)
+
+
+def _admit_scan(
+    session: Session, principal: Principal, kind: str, payload: AssetScanPayload
+) -> tuple[str, dict]:
+    asset = session.get(Asset, payload.asset_id)
+    if asset is None:
+        raise _refuse(
+            principal, kind, "no such asset", status.HTTP_404_NOT_FOUND, "No such asset"
+        )
+    if asset.tombstoned_at is not None:
+        raise _refuse(
+            principal,
+            kind,
+            "asset tombstoned",
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "This asset is tombstoned, so it is not scanned",
+        )
+    offer = _scan_offer(session, asset)
+    if offer.action != kind:
+        raise _refuse(
+            principal,
+            kind,
+            "kind does not fit the asset",
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            offer.reason or f"Job kind {kind!r} does not scan a {asset.kind} asset",
+        )
+
+    return scan_job_key(asset), payload.model_dump(mode="json")
+
+
+def _admit_patch(
+    session: Session, principal: Principal, kind: str, payload: PatchPayload
+) -> tuple[str, dict]:
+    finding = session.get(Finding, payload.finding_id)
+    if finding is None:
+        raise _refuse(
+            principal, kind, "no such finding", status.HTTP_404_NOT_FOUND, "No such finding"
+        )
+    try:
+        if payload.clean_version is not None:
+            pin_target(session, finding, payload.clean_version)
+        else:
+            patch_target(session, finding)
+    except NotPatchable as exc:
+        raise _refuse(
+            principal, kind, "finding is not patchable",
+            status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc),
+        ) from None
+    admitted = {"finding_id": str(finding.id), "requested_by": principal.actor}
+    if payload.clean_version is not None:
+        admitted["clean_version"] = payload.clean_version
+    return prepare_job_key(finding.id), admitted
+
+
+USER_ENQUEUEABLE: dict[str, Enqueueable] = {
+    **{
+        kind: Enqueueable(payload=AssetScanPayload, roles=OPERATE_ROLES, admit=_admit_scan)
+        for kind in sorted(SCAN_JOBS.values())
+    },
+    PREPARE_JOB: Enqueueable(payload=PatchPayload, roles=(OPERATOR,), admit=_admit_patch),
+}
 
 
 @router.get("")
@@ -128,35 +203,12 @@ def create_job(
             exc.errors(include_url=False, include_context=False, include_input=False),
         ) from None
 
-    asset = session.get(Asset, payload.asset_id)
-    if asset is None:
-        raise _refuse(
-            principal, body.kind, "no such asset", status.HTTP_404_NOT_FOUND, "No such asset"
-        )
-    if asset.tombstoned_at is not None:
-        raise _refuse(
-            principal,
-            body.kind,
-            "asset tombstoned",
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "This asset is tombstoned, so it is not scanned",
-        )
-    offer = _scan_offer(session, asset)
-    if offer.action != body.kind:
-        raise _refuse(
-            principal,
-            body.kind,
-            "kind does not fit the asset",
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            offer.reason or f"Job kind {body.kind!r} does not scan a {asset.kind} asset",
-        )
-
-    key = scan_job_key(asset)
+    key, job_payload = allowed.admit(session, principal, body.kind, payload)
     job = enqueue(
         session,
         kind=body.kind,
         key=key,
-        payload=payload.model_dump(mode="json"),
+        payload=job_payload,
         priority=body.priority,
     )
     if job is None:

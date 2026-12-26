@@ -20,14 +20,20 @@ from athena.queue import (
     publish,
 )
 from athena.workers import (
+    compromise_jobs,  # noqa: F401
+    connector_jobs,  # noqa: F401
     image,  # noqa: F401
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
     node_ingest,  # noqa: F401
     notify_jobs,  # noqa: F401
+    patch_jobs,
+    reporting_jobs,  # noqa: F401
     repository,  # noqa: F401
     rescore,  # noqa: F401
+    selfwatch_jobs,  # noqa: F401
     suppression_jobs,  # noqa: F401
+    verify_jobs,  # noqa: F401
 )
 
 log = structlog.get_logger(__name__)
@@ -52,7 +58,7 @@ def _run_one() -> bool:
         if job is None:
             return False
         job_id, kind, payload = job.id, job.kind, dict(job.payload)
-        if kind == "triage.finding":
+        if kind in ("triage.finding", patch_jobs.PREPARE_JOB):
             payload["job_id"] = str(job_id)
 
     log.info("job.start", job_id=job_id, kind=kind)
