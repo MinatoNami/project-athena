@@ -1396,3 +1396,189 @@ def test_a_provider_key_may_redirect_to_another_host_only_over_https(
     poll(site)
     assert _row(session, poll, RHSA).integrity == status
     assert site.strayed == ([target] if status == "signed" else [])
+
+
+class Failing(Site):
+    """Answers some paths with a status, a body or a transport error instead of the real file."""
+
+    def __init__(self, documents: dict[str, bytes]):
+        super().__init__(documents)
+        self.failures: dict[str, int | bytes | type[Exception]] = {}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        failure = self.failures.get(request.url.path)
+        if failure is None:
+            return super().__call__(request)
+        self.requested.append(request.url.path)
+        if isinstance(failure, int):
+            return httpx.Response(failure)
+        if isinstance(failure, bytes):
+            return httpx.Response(200, content=failure)
+        raise failure("no answer")
+
+
+UNAVAILABLE = [500, 503, 429, 401, 403, httpx.ReadTimeout, httpx.ConnectError]
+OVERSIZED = b"0" * 20000
+
+
+def _failing(*names: str) -> Failing:
+    return Failing(_site(*names).documents)
+
+
+@pytest.fixture
+def small_limit(monkeypatch):
+    monkeypatch.setattr(feeds, "CSAF_MAX_DOCUMENT_BYTES", 10000)
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_hash_that_recovers_with_a_mismatch_was_never_ingested_unverified(session, poll):
+    site = _failing(RHSA)
+    companion = f"/csaf/{RHSA}.sha256"
+    site.files[companion] = _sha(b"tampered")
+    site.failures[companion] = 503
+
+    first = poll(site)
+    assert (first["status"], first["new"], first["integrity"]) == ("ok", 0, {})
+    row = _row(session, poll, RHSA)
+    assert row.integrity == "unreadable" and "503" in row.integrity_detail
+    assert row.source_record is None
+    assert _ranges(session, "csaf:RHSA-2099:0001") == 0
+    assert "503" in session.get(IntelSource, poll.source).last_error
+
+    site.failures.clear()
+    second = poll(site)
+    assert (second["rejected"], second["new"]) == (1, 0)
+    row = _row(session, poll, RHSA)
+    assert row.integrity == "rejected" and "sha256 mismatch" in row.integrity_detail
+    assert _ranges(session, "csaf:RHSA-2099:0001") == 0
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("failure", UNAVAILABLE)
+@pytest.mark.parametrize("suffix", [".sha256", ".sha512", ".asc"])
+def test_an_unavailable_companion_leaves_the_document_for_a_later_poll(
+    session, poll, suffix, failure
+):
+    site = _failing(RHSA, ALSA)
+    site.failures[f"/csaf/{RHSA}{suffix}"] = failure
+    result = poll(site)
+    assert (result["status"], result["rejected"], result["skipped"]) == ("ok", 0, 1)
+    assert _row(session, poll, RHSA).integrity == "unreadable"
+    assert _ranges(session, "csaf:RHSA-2099:0001") == 0
+    assert _ranges(session, "csaf:ALSA-2099:0007") > 0, "the other document is still read"
+
+    site.failures.clear()
+    assert poll(site)["integrity"] == {"unverified": 1}
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+
+@pytest.mark.usefixtures("engine")
+def test_an_unavailable_companion_keeps_what_an_earlier_revision_said(session, poll):
+    site = _failing(RHSA)
+    poll(site)
+    site.stamps[RHSA] = "2099-04-01T00:00:00Z"
+    site.failures[f"/csaf/{RHSA}.sha256"] = 503
+    assert poll(site)["retracted"] == 0
+    row = _row(session, poll, RHSA)
+    assert (row.integrity, row.retracted_at) == ("unreadable", None)
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+
+@pytest.mark.usefixtures("engine", "small_limit")
+@pytest.mark.parametrize("body", [OVERSIZED, b"", b" \n"])
+@pytest.mark.parametrize("suffix", [".sha256", ".asc"])
+def test_an_unusable_companion_rejects_the_document(session, poll, suffix, body):
+    site = Failing({RHSA: _raw(RHSA[5:])})
+    site.failures[f"/csaf/{RHSA}{suffix}"] = body
+    assert poll(site)["rejected"] == 1
+    assert _row(session, poll, RHSA).integrity == "rejected"
+    assert _ranges(session, "csaf:RHSA-2099:0001") == 0
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_companion_confirmed_absent_leaves_the_document_unverified(session, poll, status):
+    site = _failing(RHSA)
+    for suffix in (".sha256", ".sha512", ".asc"):
+        site.failures[f"/csaf/{RHSA}{suffix}"] = status
+    assert poll(site)["integrity"] == {"unverified": 1}
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_companion_that_never_recovers_does_not_starve_the_others(session, poll):
+    first = "2099/aaa-stuck.json"
+    site = _failing(ALSA, RHSA, VEX)
+    site.documents[first] = _raw("rhsa-2099_0001.json")
+    site.failures[f"/csaf/{first}.sha256"] = 503
+    assert [poll(site, limit=1)["status"] for _ in range(5)] == ["ok"] * 5
+    for name in (ALSA, RHSA, VEX):
+        assert _row(session, poll, name).integrity == "unverified", name
+    assert site.requested.count(f"/csaf/{first}") == 2, "once, then once nothing was unread"
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize(
+    ("failure", "status", "tried"), [(httpx.ReadTimeout, "failed", 5), (503, "ok", 8)]
+)
+def test_only_a_run_of_unanswered_integrity_requests_ends_the_poll(
+    session, poll, failure, status, tried
+):
+    names = [f"2099/doc-{n}.json" for n in range(8)]
+    site = Failing({name: _raw("rhsa-2099_0001.json") for name in names})
+    site.failures = {f"/csaf/{name}.sha256": failure for name in names}
+    result = poll(site)
+    assert (result["status"], result["documents"]) == (status, tried)
+    assert [_row(session, poll, n).last_read_at is not None for n in names].count(True) == tried
+
+    site.requested.clear()
+    poll(site, limit=1)
+    if tried < len(names):
+        assert f"/csaf/{names[tried]}" in site.requested, "an unread document goes first"
+
+
+OTHER_KEY_URL = f"https://{PROVIDER}/keys/other.asc"
+
+
+@pytest.mark.usefixtures("engine", "small_limit")
+@pytest.mark.parametrize("other_key_verifies", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [
+        *[(failure, "unreadable") for failure in UNAVAILABLE],
+        (OVERSIZED, "rejected"),
+        (b"", "rejected"),
+        (404, "unverified"),
+    ],
+)
+def test_an_unread_key_matters_only_when_no_other_key_verifies(
+    session, poll, monkeypatch, failure, status, other_key_verifies
+):
+    signer = b"other key" if other_key_verifies else b"signing key"
+
+    def verify(doc, signature, keys, pins, **kwargs):
+        if signer in list(keys):
+            return openpgp.Verdict(openpgp.VERIFIED, "ok", PIN)
+        return openpgp.Verdict(openpgp.UNVERIFIED, "no fetched provider key matches")
+
+    monkeypatch.setattr(openpgp, "verify_detached", verify)
+    site = Failing({RHSA: _raw(RHSA[5:])})
+    site.files |= {
+        f"/csaf/{RHSA}.asc": b"signature",
+        "/keys/signing.asc": b"signing key",
+        "/keys/other.asc": b"other key",
+    }
+    site.metadata_extra = {
+        "public_openpgp_keys": [
+            {"url": KEY_URL, "fingerprint": PIN},
+            {"url": OTHER_KEY_URL, "fingerprint": "B" * 40},
+        ]
+    }
+    site.failures["/keys/signing.asc"] = failure
+    poll(site)
+    expected = "signed" if other_key_verifies else status
+    assert _row(session, poll, RHSA).integrity == expected
+    assert (_ranges(session, "csaf:RHSA-2099:0001") > 0) == (expected in ("signed", "unverified"))
+
+    if expected in ("unreadable", "rejected"):
+        site.failures.clear()
+        assert poll(site)["integrity"] == {"signed": 1}

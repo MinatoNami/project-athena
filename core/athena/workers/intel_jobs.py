@@ -92,6 +92,10 @@ def poll_osv(payload: dict[str, Any]) -> dict[str, Any]:
     return {"status": "ok", "ecosystem": ecosystem, "skipped": skipped, **counts}
 
 
+# Each request without an answer can take a minute, so a run of them ends a CSAF poll.
+CSAF_MAX_NO_ANSWER = 5
+
+
 @handler("intel.poll.csaf")
 def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
     settings = get_settings()
@@ -150,8 +154,10 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
                         session, name, entry, integrity=integrity, reason=reason
                     )
 
+            no_answer = 0
             for entry in csaf_ledger.select_for_poll(fresh, failed, limit):
                 outcomes: dict[str, str] = {}
+                unanswered = False
                 try:
                     raw = feeds.fetch_csaf_raw(client, entry.url)
                     integrity = csaf_integrity.check(
@@ -175,7 +181,10 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
                 except feeds.RedirectRefused as exc:
                     rejected.append(f"{entry.url}: {exc}")
                     fail(entry, csaf_ledger.REJECTED, str(exc))
-                except (csaf.CsafError, feeds.DocumentError) as exc:
+                except (
+                    csaf.CsafError, feeds.DocumentError, feeds.IntegrityFileUnavailable
+                ) as exc:
+                    unanswered = getattr(exc, "no_answer", False)
                     skipped.append(f"{entry.url}: {exc}")
                     fail(entry, csaf_ledger.UNREADABLE, str(exc))
                 except feeds.FeedError as exc:
@@ -185,6 +194,12 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
                 tally(outcomes)
                 documents += 1
                 cursor = csaf.later_cursor(cursor, entry)
+                no_answer = no_answer + 1 if unanswered else 0
+                if no_answer >= CSAF_MAX_NO_ANSWER:
+                    raise feeds.FeedError(
+                        f"CSAF provider {provider}: no answer for the integrity files of"
+                        f" {no_answer} documents in a row; {skipped[-1]}"
+                    )
     except feeds.FeedError as exc:
         error = str(exc)
 
