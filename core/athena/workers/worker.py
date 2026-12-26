@@ -46,21 +46,21 @@ _stop = threading.Event()
 HALT_RETRY_SECONDS = 30
 
 
-def _heartbeat(job_id: int, attempt: int, done: threading.Event) -> None:
+def _heartbeat(job_id: int, generation: int, done: threading.Event) -> None:
     interval = max(1.0, get_settings().job_lease_seconds / 3)
     while not done.wait(interval):
         try:
             with session_scope() as session:
-                if not renew(session, job_id=job_id, attempt=attempt):
-                    log.warning("job.lease_lost", job_id=job_id, attempt=attempt)
+                if not renew(session, job_id=job_id, generation=generation):
+                    log.warning("job.lease_lost", job_id=job_id, generation=generation)
                     return
         except Exception as exc:  # noqa: BLE001
             log.warning("job.lease_renew_failed", job_id=job_id, error=str(exc))
 
 
-def _execute(kind: str, payload: dict, job_id: int, attempt: int):
+def _execute(kind: str, payload: dict, job_id: int, generation: int):
     done = threading.Event()
-    beat = threading.Thread(target=_heartbeat, args=(job_id, attempt, done), daemon=True)
+    beat = threading.Thread(target=_heartbeat, args=(job_id, generation, done), daemon=True)
     beat.start()
     try:
         return get_handler(kind)(payload)
@@ -85,30 +85,36 @@ def _run_one() -> bool:
         job = claim(session)
         if job is None:
             return False
-        job_id, kind, payload, attempt = job.id, job.kind, dict(job.payload), job.attempts
+        job_id, kind, payload = job.id, job.kind, dict(job.payload)
+        generation = job.claim_generation
         if kind in ("triage.finding", patch_jobs.PREPARE_JOB):
             payload["job_id"] = str(job_id)
+            payload["claim_generation"] = generation
 
     log.info("job.start", job_id=job_id, kind=kind)
     started = time.monotonic()
 
     try:
-        result = _execute(kind, payload, job_id, attempt)
+        result = _execute(kind, payload, job_id, generation)
     except Halted as exc:
         with session_scope() as session:
             released = release(
-                session, job_id=job_id, attempt=attempt, delay_seconds=HALT_RETRY_SECONDS
+                session, job_id=job_id, generation=generation, delay_seconds=HALT_RETRY_SECONDS
             )
         if released:
             log.info("job.held_by_halt", job_id=job_id, kind=kind, reason=str(exc))
         else:
-            log.warning("job.lease_lost", job_id=job_id, attempt=attempt)
+            log.warning("job.lease_lost", job_id=job_id, generation=generation)
         return True
     except Exception as exc:  # noqa: BLE001
         with session_scope() as session:
             j = session.get(Job, job_id)
             if j is not None and finish(
-                session, j, succeeded=False, error=f"{type(exc).__name__}: {exc}", attempt=attempt
+                session,
+                j,
+                succeeded=False,
+                error=f"{type(exc).__name__}: {exc}",
+                generation=generation,
             ):
                 record(
                     session,
@@ -123,7 +129,9 @@ def _run_one() -> bool:
 
     with session_scope() as session:
         j = session.get(Job, job_id)
-        if j is not None and finish(session, j, succeeded=True, result=result, attempt=attempt):
+        if j is not None and finish(
+            session, j, succeeded=True, result=result, generation=generation
+        ):
             publish(session, topic="jobs", subject_id=str(job_id))
     log.info("job.done", job_id=job_id, kind=kind, ms=round((time.monotonic() - started) * 1000))
     return True

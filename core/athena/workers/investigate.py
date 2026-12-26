@@ -729,8 +729,11 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
         job_id = payload.get("job_id")
         if job_id is not None:
             still_open = session.execute(
-                text("SELECT 1 FROM job WHERE id = :id AND finished_at IS NULL"),
-                {"id": job_id},
+                text(
+                    "SELECT 1 FROM job WHERE id = :id AND finished_at IS NULL"
+                    " AND claim_generation = :generation FOR SHARE"
+                ),
+                {"id": job_id, "generation": payload["claim_generation"]},
             ).first()
             if still_open is None:
                 return {"status": "cancelled"}
