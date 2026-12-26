@@ -77,6 +77,14 @@ def _is_malware(session: Any, finding: Finding) -> bool:
 
 @handler("investigate.finding")
 def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
+    result = _investigate_once(payload)
+    if result["status"] == "discarded" and payload.get("evidence_request_id"):
+        log.info("investigation.evidence_retry", finding=payload["finding_id"])
+        result = _investigate_once(payload)
+    return result
+
+
+def _investigate_once(payload: dict[str, Any]) -> dict[str, Any]:
     finding_id = payload["finding_id"]
     evidence_request_id = payload.get("evidence_request_id")
     context = (
@@ -87,7 +95,7 @@ def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
     if context is None:
         return {"status": "skipped"}
 
-    if (cached := _lookup_cache(context["fingerprint"])) is not None:
+    if (cached := _lookup_cache(context)) is not None:
         verdict, investigation_id, model = cached
         outcome = _apply(
             finding_id, verdict, model=model, investigation_id=investigation_id,
@@ -156,7 +164,9 @@ def _evidence_is_new(session, finding: Finding, evidence_request_id: Any) -> boo
     if finding.investigation_id is None:
         return True
     answered = session.get(InvestigationRecord, finding.investigation_id)
-    return answered is None or answered.created_at < request.completed_at
+    if answered is None or answered.consumed_evidence_ids is None:
+        return True
+    return str(request.evidence_id) not in answered.consumed_evidence_ids
 
 
 def mandate_signer() -> MandateSigner:
@@ -297,6 +307,7 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
             "evidence_ids": sorted(evidence_ids),
             "max_evidence_requests": max_evidence_requests,
             "evidence_results": evidence_results,
+            "consumed_evidence_ids": [r["evidence_id"] for r in evidence_results],
             "asset_id": str(asset.id),
             "component_id": str(component.id),
             "vulnerability_id": vulnerability.id,
@@ -361,14 +372,18 @@ def _reset(finding_id: str, *, to: str = "discovered") -> None:
             finding.state_changed_at = datetime.now(UTC)
 
 
-def _lookup_cache(fingerprint: str) -> tuple[Verdict, Any, str] | None:
+def _lookup_cache(context: dict[str, Any]) -> tuple[Verdict, Any, str] | None:
     with session_scope() as session:
         cached = session.execute(
-            select(InvestigationRecord).where(InvestigationRecord.fingerprint == fingerprint)
+            select(InvestigationRecord).where(
+                InvestigationRecord.fingerprint == context["fingerprint"]
+            )
         ).scalar_one_or_none()
         if cached is None:
             return None
         cached.reused += 1
+        if cached.consumed_evidence_ids is None:
+            cached.consumed_evidence_ids = context["consumed_evidence_ids"]
         return _verdict_of(cached), cached.id, cached.model
 
 
@@ -412,6 +427,7 @@ def _store(context: dict[str, Any], result) -> Any:
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
             duration_ms=result.duration_ms,
+            consumed_evidence_ids=context["consumed_evidence_ids"],
         )
         session.add(stored)
         session.flush()

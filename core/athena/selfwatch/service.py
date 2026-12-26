@@ -439,33 +439,26 @@ def run(session: Session, *, now: datetime, config: WatchConfig) -> dict[str, An
     hours = int(config.window / BUCKET)
     pending = [b for b in (start + i * BUCKET for i in range(hours)) if b not in stored]
     observed = collect(session, start, end)
-    changed = sorted(
+    changed = [
         bucket
         for bucket, (_, seen) in stored.items()
         if seen is not None and seen != (observed.get(bucket) or Observation()).as_dict()
-    )
+    ]
     raised: list[Drift] = []
     evaluated = 0
     evaluate_from = end - config.lookback
-    for bucket in pending:
+    for bucket in sorted([*pending, *changed]):
         observation = observed.get(bucket) or Observation()
-        if seeded and bucket >= evaluate_from:
-            raised.extend(evaluate_bucket(session, bucket, observation, config))
+        seen = None
+        if bucket in stored:
+            was_evaluated, before = stored[bucket]
+            seen = None if was_evaluated else Observation.from_dict(before)
+        elif seeded and bucket >= evaluate_from:
             evaluated += 1
         else:
             seed_bucket(session, bucket, observation)
-    for bucket in changed:
-        observation = observed.get(bucket) or Observation()
-        was_evaluated, seen = stored[bucket]
-        raised.extend(
-            evaluate_bucket(
-                session,
-                bucket,
-                observation,
-                config,
-                seen=None if was_evaluated else Observation.from_dict(seen),
-            )
-        )
+            continue
+        raised.extend(evaluate_bucket(session, bucket, observation, config, seen=seen))
     store_baselines(
         session, learn_baselines(session, until=end, config=config), until=end, config=config
     )
