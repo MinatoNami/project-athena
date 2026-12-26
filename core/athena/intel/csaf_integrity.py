@@ -66,7 +66,8 @@ class ProviderKeys:
         self._client = client
         self._pins = csaf.pinned_keys(metadata)
         self._keys: list[bytes] | None = None
-        self._refused: str | None = None
+        self._unusable: str | None = None
+        self._unavailable: str | None = None
 
     @property
     def fingerprints(self) -> set[str]:
@@ -78,21 +79,31 @@ class ProviderKeys:
             for url, _ in self._pins:
                 try:
                     key = feeds.fetch_csaf_key(self._client, url)
-                except feeds.RedirectRefused as exc:
-                    self._refused = str(exc)
+                except (feeds.RedirectRefused, feeds.DocumentError) as exc:
+                    self._unusable = str(exc)
                     continue
-                if key:
+                except feeds.IntegrityFileUnavailable as exc:
+                    self._unavailable = str(exc)
+                    continue
+                if key is not None:
                     self._keys.append(key)
         return self._keys
 
     def verify(self, document: bytes, signature: bytes) -> openpgp.Verdict:
+        """A key that could not be read matters only when no other key settles the signature."""
         if not self._pins:
             return openpgp.Verdict(
                 openpgp.UNVERIFIED, "the provider publishes no pinned key fingerprint"
             )
         verdict = openpgp.verify_detached(document, signature, self.keys(), self.fingerprints)
-        if verdict.status == openpgp.UNVERIFIED and self._refused:
-            return openpgp.Verdict(openpgp.BAD, f"a provider key was refused: {self._refused}")
+        if verdict.status != openpgp.UNVERIFIED:
+            return verdict
+        if self._unavailable:
+            raise feeds.IntegrityFileUnavailable(
+                f"a provider key could not be fetched: {self._unavailable}"
+            )
+        if self._unusable:
+            return openpgp.Verdict(openpgp.BAD, f"a provider key is unusable: {self._unusable}")
         return verdict
 
 
@@ -104,12 +115,13 @@ def check(
     *,
     require_signature: bool,
 ) -> Integrity:
+    """Raises `IntegrityFileUnavailable` when a file needed to decide could not be fetched."""
     try:
         hashes = [
             (algorithm, feeds.fetch_csaf_companion(client, url))
             for algorithm, url in csaf.hash_urls(entry)
         ]
         signature = feeds.fetch_csaf_companion(client, csaf.signature_url(entry))
-    except feeds.RedirectRefused as exc:
-        return Integrity(REJECTED, f"a hash or signature redirect was refused: {exc}")
+    except (feeds.RedirectRefused, feeds.DocumentError) as exc:
+        return Integrity(REJECTED, f"a hash or signature file is unusable: {exc}")
     return assess(document, hashes, signature, keys.verify, require_signature=require_signature)

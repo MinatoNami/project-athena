@@ -206,13 +206,29 @@ class DocumentError(FeedError):
     """One document is missing or unusable, which says nothing about the rest of the provider."""
 
 
+class DocumentMissing(DocumentError):
+    """The server confirmed that there is no such file (404 or 410)."""
+
+
+class NoAnswer(FeedError):
+    """The request got no usable HTTP response, such as a timeout or a refused connection."""
+
+
+class IntegrityFileUnavailable(FeedError):
+    """A hash, signature or key could not be fetched, so whether it is published is unknown."""
+
+    def __init__(self, message: str, *, no_answer: bool = False) -> None:
+        super().__init__(message)
+        self.no_answer = no_answer
+
+
 class RedirectRefused(FeedError):
     """A redirect led somewhere a CSAF request must not go, or nowhere. It was not followed."""
 
 
 def _csaf_checked(response: httpx.Response, url: str) -> httpx.Response:
     if response.status_code != 200:
-        kind = DocumentError if response.status_code in (404, 410) else FeedError
+        kind = DocumentMissing if response.status_code in (404, 410) else FeedError
         raise kind(f"CSAF {url}: HTTP {response.status_code}")
     if len(response.content) > CSAF_MAX_DOCUMENT_BYTES:
         raise DocumentError(f"CSAF {url}: larger than {CSAF_MAX_DOCUMENT_BYTES} bytes")
@@ -264,7 +280,7 @@ def _csaf_follow(
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         if str(exc).startswith(INVALID_LOCATION):
             raise RedirectRefused(f"CSAF {url}: redirect to an invalid URL") from exc
-        raise FeedError(f"CSAF {url}: {exc}") from exc
+        raise NoAnswer(f"CSAF {url}: {exc}") from exc
     raise RedirectRefused(f"CSAF {url}: more than {CSAF_MAX_REDIRECTS} redirects")
 
 
@@ -405,10 +421,11 @@ def fetch_csaf_raw(client: httpx.Client, url: str) -> bytes:
 
 
 def fetch_csaf_companion(client: httpx.Client, url: str) -> bytes | None:
-    """A hash or signature file, or None when there is none to read.
+    """A hash or signature file, or None when the server confirms there is none.
 
-    It may redirect only within its own origin. A refused redirect raises, because it does not
-    show that the file is absent.
+    It may redirect only within its own origin. Anything else raises, because it does not show
+    that the file is absent: `RedirectRefused` or `DocumentError` when what was published cannot
+    be used, and `IntegrityFileUnavailable` when it could not be fetched.
     """
     return _csaf_optional(client, url, origin=True)
 
@@ -421,11 +438,16 @@ def fetch_csaf_key(client: httpx.Client, url: str) -> bytes | None:
 def _csaf_optional(client: httpx.Client, url: str, *, origin: bool) -> bytes | None:
     try:
         within = _https_url(url) if origin else None
-        return _csaf_follow(client, url, origin=within)[0].content
-    except RedirectRefused:
-        raise
-    except FeedError:
+        content = _csaf_follow(client, url, origin=within)[0].content
+    except DocumentMissing:
         return None
+    except (RedirectRefused, DocumentError):
+        raise
+    except FeedError as exc:
+        raise IntegrityFileUnavailable(str(exc), no_answer=isinstance(exc, NoAnswer)) from exc
+    if not content.strip():
+        raise DocumentError(f"CSAF {url}: empty")
+    return content
 
 
 def fetch_eol_product(client: httpx.Client, product: str) -> dict[str, Any]:
