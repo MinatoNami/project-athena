@@ -756,11 +756,32 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         stub /usr/bin/cosign 'echo "cosign $*" >> /tmp/calls; [[ ! -e /tmp/reject ]]'
         stub /usr/bin/sleep 'exit 0'
         stub /usr/bin/launchctl '
-            echo "launchctl $*" >> /tmp/calls
+            [[ "$1" == print ]] || echo "launchctl $*" >> /tmp/calls
             case "$1" in
-                bootstrap) touch /tmp/loaded ;;
+                bootstrap)
+                    program="$(grep -o "/[^<]*athena-node" "$3" | head -n 1)"
+                    name="$(grep -o "name=[a-z]*" "$program")"
+                    fault="$(grep -o "FAULT-[a-z]*" "$program")"
+                    echo "starting $name" >> /tmp/calls
+                    [[ "$fault" != FAULT-bootstrap ]] || exit 5
+                    [[ "$fault" != FAULT-nobackup ]] || { rm /Library/Athena/previous-install.*/*; exit 5; }
+                    echo "$fault" > /tmp/loaded; echo 0 > /tmp/prints
+                    case "$fault" in FAULT-term) kill -TERM $PPID ;; FAULT-int) kill -INT $PPID ;; esac
+                    [[ "$fault" != FAULT-jam ]] || touch /tmp/stuck ;;
                 bootout) [[ -e /tmp/stuck ]] || rm /tmp/loaded ;;
-                print) [[ -e /tmp/loaded ]] && echo "state = running" ;;
+                print)
+                    [[ -e /tmp/loaded ]] || exit 113
+                    n=$(( $(cat /tmp/prints 2>/dev/null || echo 0) + 1 )); echo $n > /tmp/prints
+                    state=running; pid=100
+                    case "$(cat /tmp/loaded)" in
+                        FAULT-exits|FAULT-jam) (( n < 6 )) || state="spawn scheduled" ;;
+                        FAULT-loops) pid=$(( 100 + n / 6 )) ;;
+                        FAULT-never) state="not running" ;;
+                    esac
+                    printf "system/x = {\\n\\tstate = %s\\n" "$state"
+                    [[ "$state" != running ]] || printf "\\tpid = %s\\n" "$pid"
+                    # An endpoint inside the service has a state of its own.
+                    printf "\\tendpoints = {\\n\\t\\tstate = running\\n\\t\\tpid = 7\\n\\t}\\n}\\n" ;;
             esac'
         agent() { stub "$1" '# MACHO
             name='"$2"'
@@ -804,6 +825,8 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         sed 's/^/identity: /' "/Library/Application Support/athena-node/node.json" 2>/dev/null
         [ -e /usr/local/bin/athena-node ] && echo "legacy: present" || echo "legacy: gone"
         echo "staged: $(ls -d /tmp/athena-node.* 2>/dev/null)"
+        echo "backup: $(cd /Library/Athena 2>/dev/null && ls -d previous-install.* 2>/dev/null)"
+        echo "backup holds: $(ls /Library/Athena/previous-install.* 2>/dev/null | tr '\\n' ' ')"
         """
     )
 
@@ -820,6 +843,8 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         )
         self.assertIn(f"exit: {code}\n", result.stdout, result.stdout + result.stderr)
         self.assertIn("staged: \n", result.stdout)
+        if "RESTORE FAILED" not in result.stderr:
+            self.assertIn("backup: \n", result.stdout)
         return result
 
     def assert_installed(self, result):
@@ -952,14 +977,117 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
                     self.assert_nothing_replaced(result)
                     self.assertNotIn("removed the agent", result.stdout)
 
-    def test_an_upgrade_that_fails_after_the_stop_starts_the_old_daemon_again(self):
+    def test_a_directory_in_the_way_is_refused_before_the_daemon_is_stopped(self):
         blocked = "mkdir -p /Library/Athena/bin/athena-node\n"
         result = self.run_mac(self.LEGACY + blocked + "installer $BINARY", code=1)
-        self.assertIn("starting the daemon again", result.stderr)
-        self.assertIn("plist: /usr/local/bin/athena-node\n", result.stdout)
-        self.assertIn("legacy: present", result.stdout)
-        calls = result.stdout.split("calls:")[1]
-        self.assertLess(calls.index("launchctl bootout"), calls.index("launchctl bootstrap"))
+        self.assertIn("is a directory", result.stderr)
+        self.assert_legacy_untouched(result)
+
+    # The Mac is enrolled and runs the current layout; the plist differs from the one placed next.
+    CURRENT = textwrap.dedent(
+        """\
+        agent /tmp/athena-node-darwin-arm64 old
+        installer $ENROL $BINARY > /dev/null
+        echo '<!-- earlier -->' >> /Library/LaunchDaemons/com.athena.node.plist
+        : > /tmp/calls
+        agent /tmp/athena-node-darwin-arm64 new
+        """
+    )
+    FAULTS = {"bootstrap": 5, "exits": 1, "loops": 1, "never": 1, "term": 143, "int": 130}
+
+    @staticmethod
+    def fault(name):
+        return f"echo '# FAULT-{name}' >> /tmp/athena-node-darwin-arm64\n"
+
+    def assert_restored(self, result):
+        self.assertIn("the earlier daemon is running again", result.stderr, result.stdout)
+        sums = re.findall(r"^sum: (.*)$", result.stdout, re.M)
+        self.assertEqual(len(sums), 2, result.stdout)
+        self.assertEqual(sums[0], sums[1])
+        started = re.findall(r"^starting name=(\w+)$", result.stdout, re.M)
+        self.assertEqual(started[-1], "old")
+        self.assertNotIn(".new", result.stdout)
+        self.assertNotIn("is running as a launch daemon", result.stdout.split("sum:")[1])
+
+    def test_an_upgrade_whose_daemon_does_not_stay_up_is_rolled_back(self):
+        for layout, install in (("legacy", self.LEGACY), ("current", self.CURRENT)):
+            for name, code in self.FAULTS.items():
+                with self.subTest(layout=layout, fault=name):
+                    result = self.run_mac(
+                        self.SUMS + install + self.fault(name) + "sums; installer $BINARY; sums", code
+                    )
+                    self.assert_restored(result)
+                    if layout == "legacy":
+                        self.assertIn("legacy: present", result.stdout)
+                        self.assertNotIn("/Library/Athena root", result.stdout)
+
+    def test_a_failure_after_the_binary_is_placed_is_rolled_back(self):
+        for target in ("binary-provenance", "com.athena.node.plist"):
+            with self.subTest(target=target):
+                broken = (
+                    "real=$(command -v install); mv $real /usr/bin/install.real\n"
+                    "printf '#!/bin/bash\\n[[ \"$*\" != *" + target + ".new ]] || exit 1\\n"
+                    "exec install.real \"$@\"\\n' > $real; chmod 0755 $real\n"
+                )
+                result = self.run_mac(
+                    self.SUMS + self.CURRENT + broken + "sums; installer $BINARY; sums", code=1
+                )
+                self.assert_restored(result)
+                self.assertNotIn("starting name=new", result.stdout)
+
+    def test_a_failed_first_install_leaves_only_the_identity(self):
+        for name, code in self.FAULTS.items():
+            with self.subTest(fault=name):
+                result = self.run_mac(self.fault(name) + "installer $ENROL $BINARY", code)
+                self.assertNotIn("/Library/Athena root", result.stdout)
+                self.assertNotIn("plist:", result.stdout)
+                self.assertIn("identity: {}", result.stdout)
+                self.assertIn("run this again without --token", result.stderr)
+                self.assertEqual(result.stdout.count("launchctl bootstrap"), 1)
+
+    def test_a_first_install_that_cannot_enrol_leaves_nothing(self):
+        fails = "sed -i 's/^ *echo .*agent.*/[[ $1 != enrol ]] || exit 1/' /tmp/athena-node-darwin-arm64\n"
+        result = self.run_mac(fails + "installer $ENROL $BINARY; ls -A '/Library/Application Support'", 1)
+        self.assertNotIn("/Library/Athena root", result.stdout)
+        self.assertNotIn("identity:", result.stdout)
+        self.assertNotIn("without --token", result.stderr)
+        self.assertNotRegex(result.stdout, r"(?m)^athena-node$")
+
+    def test_a_failed_install_can_be_run_again_without_a_token(self):
+        good = "agent /tmp/athena-node-darwin-arm64 new\n"
+        result = self.run_mac(self.fault("exits") + "installer $ENROL $BINARY\n" + good
+                              + "installer $BINARY")
+        self.assert_installed(result)
+        self.assertEqual(result.stdout.count("agent enrol"), 1)
+
+    def test_a_restore_that_fails_says_so_and_keeps_the_backup(self):
+        old = "echo '# FAULT-{}' >> /Library/Athena/bin/athena-node\n"
+        cases = {
+            "but the earlier daemon is not running": old.format("bootstrap") + self.fault("exits"),
+            "the earlier daemon is not running": old.format("exits") + self.fault("exits"),
+            "could not restore /Library/Athena/bin/athena-node": self.fault("nobackup"),
+            "could not stop the new daemon": self.fault("jam"),
+        }
+        for reason, setup in cases.items():
+            with self.subTest(reason=reason):
+                code = 5 if "nobackup" in setup else 1
+                result = self.run_mac(self.CURRENT + setup + "installer $BINARY", code)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("RESTORE FAILED", result.stderr)
+                self.assertNotIn("running again", result.stderr)
+                self.assertRegex(result.stdout, r"backup: previous-install\.\w+\n")
+                if "could not restore" not in reason:
+                    self.assertIn(
+                        "backup holds: athena-node binary-provenance com.athena.node.plist",
+                        result.stdout,
+                    )
+
+    def test_uninstall_deletes_a_kept_backup(self):
+        jam = self.fault("jam") + "installer $BINARY > /dev/null; rm /tmp/stuck; installer --uninstall"
+        result = self.run_mac(self.CURRENT + jam)
+        self.assertRegex(result.stderr, "RESTORE FAILED")
+        self.assertIn("backup: \n", result.stdout)
+        self.assertNotIn("/Library/Athena root", result.stdout)
 
     def test_cosign_from_a_homebrew_directory_is_never_run(self):
         brew = "install -d -o brew /opt/homebrew/bin; mv /usr/bin/cosign /opt/homebrew/bin/cosign\n"

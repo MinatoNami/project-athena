@@ -146,7 +146,13 @@ running it.
 
 The running daemon is stopped before any of its files is replaced or removed. If it does not stop
 within 30 seconds, an upgrade or uninstall ends with an error and leaves those files as they were.
-If a later step of an upgrade fails, the daemon is started again.
+
+An upgrade counts as done only once the new daemon has kept the same process for 15 seconds. If
+anything fails or is interrupted before that, the earlier binary, provenance record and plist are
+restored together and the earlier daemon is started again. A first install that fails is removed,
+except for an identity that was already enrolled: run the installer again without `--token`. If the
+restore itself fails, the installer says so and keeps the earlier files in
+`/Library/Athena/previous-install.*`. `--uninstall` deletes them.
 
 The daemon runs as root so `lsof` and `launchctl` see every process and port. Its identity
 lives in `/Library/Application Support/athena-node` and its log in
