@@ -457,6 +457,28 @@ def test_a_vendor_directory_that_go_ignores_or_that_was_refreshed_is_accepted(tm
     assert _workspace_result(tmp_path, files) == (None, None)
 
 
+@pytest.mark.parametrize("workspace", [False, True], ids=["project", "workspace"])
+@pytest.mark.parametrize(
+    ("vendored", "accepted"), [("v0.34.0", False), ("v0.32.0", False), ("v0.33.0", True)]
+)
+def test_a_go_pin_needs_exactly_the_pinned_version_in_the_vendor_directory(
+    tmp_path, vendored, accepted, workspace
+):
+    pin = Upgrade("golang", "golang.org/x/net", "0.34.0", "0.33.0", exact=True)
+    before = "module example.com/api\n\ngo 1.27\n\nrequire golang.org/x/net v0.34.0\n"
+    listed = "vendor/modules.txt" if workspace else OWN_VENDOR
+    files = {listed: _modules(vendored, header=WORKSPACE if workspace else "")}
+    if workspace:
+        files["go.work"] = USE_API
+    _files(tmp_path, {"svc/api/go.mod": before, "svc/api/go.sum": "", **files})
+    if accepted:
+        [edit] = plan_upgrade(tmp_path, pin, hint="svc/api/go.mod").edits
+        assert "golang.org/x/net v0.33.0" in edit.after
+        return
+    with pytest.raises(UpgradeRefused, match=f"lists golang.org/x/net {vendored}, not v0.33.0;"):
+        plan_upgrade(tmp_path, pin, hint="svc/api/go.mod")
+
+
 def test_a_vendor_directory_without_its_module_list_is_not_planned(tmp_path):
     planned, _ = _workspace_result(tmp_path, {"svc/api/vendor/example.com/a/a.go": "package a\n"})
     assert planned and "does not list golang.org/x/net" in planned

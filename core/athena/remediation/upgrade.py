@@ -683,6 +683,7 @@ def _go_vendors_a_workspace(text: str) -> bool:
 def _go_vendor_problem(text: str, upgrade: Upgrade, versions: list[str]) -> str | None:
     """Why a vendor/modules.txt does not list the package at the fixed version, or None.
 
+    A pin usually goes back to an earlier version, so only the pinned one will do for it.
     It proves what the vendor directory claims to hold, not that its source files match.
     """
     package = upgrade.package
@@ -707,6 +708,15 @@ def _go_vendor_problem(text: str, upgrade: Upgrade, versions: list[str]) -> str 
         found.append(sides[0][1])
     if not found and versions:
         return f"does not list {package}, so the vendored copy was not refreshed"
+    if upgrade.exact:
+        pinned = {go_version(v) for v in versions or [upgrade.to_version]}
+        for version in found:
+            if pinned != {version}:
+                return (
+                    f"lists {package} {version}, not {' or '.join(sorted(pinned))}; "
+                    "Go builds the vendored copy, which was not refreshed"
+                )
+        return None
     for version in found:
         for wanted in [upgrade.to_version, *versions]:
             try:
