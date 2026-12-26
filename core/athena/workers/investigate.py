@@ -24,7 +24,7 @@ from athena.db.models import (
     InvestigationRecord,
     Vulnerability,
 )
-from athena.investigation.loop import context_fingerprint, investigate
+from athena.investigation.loop import context_fingerprint, fit_evidence, investigate
 from athena.investigation.mandate import (
     MandateRejected,
     MandateSigner,
@@ -95,7 +95,7 @@ def _investigate_once(payload: dict[str, Any]) -> dict[str, Any]:
     if context is None:
         return {"status": "skipped"}
 
-    if (cached := _lookup_cache(context)) is not None:
+    if (cached := _lookup_cache(context["fingerprint"])) is not None:
         verdict, investigation_id, model = cached
         outcome = _apply(
             finding_id, verdict, model=model, investigation_id=investigation_id,
@@ -296,9 +296,15 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
         evidence_ids, max_evidence_requests = evidence_grant(
             session, asset_id=asset.id, finding_id=finding.id
         )
-        evidence_results = evidence_results_for(session, finding.id)
+        evidence_results = evidence_results_for(
+            session, finding.id, request_id=evidence_request_id
+        )
+        consumed_evidence_ids = [r["evidence_id"] for r in fit_evidence(evidence_results)]
         evidence_fingerprint = (
-            {"evidence": sorted(r["content_hash"] for r in evidence_results)}
+            {
+                "evidence": sorted(r["content_hash"] for r in evidence_results),
+                "evidence_shown": sorted(consumed_evidence_ids),
+            }
             if evidence_results else {}
         )
 
@@ -307,7 +313,7 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
             "evidence_ids": sorted(evidence_ids),
             "max_evidence_requests": max_evidence_requests,
             "evidence_results": evidence_results,
-            "consumed_evidence_ids": [r["evidence_id"] for r in evidence_results],
+            "consumed_evidence_ids": consumed_evidence_ids,
             "asset_id": str(asset.id),
             "component_id": str(component.id),
             "vulnerability_id": vulnerability.id,
@@ -372,18 +378,14 @@ def _reset(finding_id: str, *, to: str = "discovered") -> None:
             finding.state_changed_at = datetime.now(UTC)
 
 
-def _lookup_cache(context: dict[str, Any]) -> tuple[Verdict, Any, str] | None:
+def _lookup_cache(fingerprint: str) -> tuple[Verdict, Any, str] | None:
     with session_scope() as session:
         cached = session.execute(
-            select(InvestigationRecord).where(
-                InvestigationRecord.fingerprint == context["fingerprint"]
-            )
+            select(InvestigationRecord).where(InvestigationRecord.fingerprint == fingerprint)
         ).scalar_one_or_none()
         if cached is None:
             return None
         cached.reused += 1
-        if cached.consumed_evidence_ids is None:
-            cached.consumed_evidence_ids = context["consumed_evidence_ids"]
         return _verdict_of(cached), cached.id, cached.model
 
 
