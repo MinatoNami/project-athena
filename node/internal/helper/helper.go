@@ -262,6 +262,12 @@ func (h *Helper) rollback(resp Response, grant *Grant, op Operation, now time.Ti
 		resp.Status = StatusNothingApplied
 		return resp
 	}
+	if guard, ok := op.(rollbackGuard); ok {
+		// The journal entry stays as it was: this grant's change was not undone.
+		if err := guard.CheckRollback(entry, h.Store.Later(grant.GrantID)); err != nil {
+			return refusal(resp, err)
+		}
+	}
 	return h.compensate(resp, grant, op, entry, "rollback requested by the executor")
 }
 
