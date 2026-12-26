@@ -232,6 +232,39 @@ def test_a_rollback_the_helper_refuses_is_not_recorded_as_rolled_back():
         assert RECORD_STATE[result.status] == "needs_human"
 
 
+@pytest.mark.parametrize("action", [POLICY_APPLY, POLICY_REMOVE])
+def test_a_recovery_that_verified_the_host_carries_the_same_observation(action):
+    applied = run(FakeNodes({"apply": [{"status": "verified"}]}), action)
+    plan = sensor_plan(action, f"node:{NODE}", parameters())
+    nodes = FakeNodes({"verify": [{"status": "verified"}]})
+    runner = Runner(
+        ActionRegistry([SensorPolicyAction(action)]), context_factory(nodes=nodes)
+    )
+    recovered = runner.recover(grant(action), plan)
+    assert recovered.status is RunStatus.VERIFIED
+    assert nodes.ops == ["verify"]
+    assert recovered.observation == applied.observation
+    assert recovered.observation["content_hash"] == parameters()["content_hash"]
+
+
+@pytest.mark.parametrize(
+    ("rollback", "status"),
+    [
+        ({"status": "rolled_back"}, RunStatus.ROLLED_BACK),
+        ({"status": "refused"}, RunStatus.ROLLBACK_FAILED),
+        (NodeUnavailable("no result"), RunStatus.ROLLBACK_FAILED),
+    ],
+)
+def test_a_recovery_that_verified_nothing_carries_no_observation(rollback, status):
+    plan = sensor_plan(POLICY_APPLY, f"node:{NODE}", parameters())
+    nodes = FakeNodes({"verify": [{"status": "drifted"}], "rollback": [rollback]})
+    runner = Runner(
+        ActionRegistry([SensorPolicyAction(POLICY_APPLY)]), context_factory(nodes=nodes)
+    )
+    result = runner.recover(grant(), plan)
+    assert (result.status, result.observation) == (status, None)
+
+
 def test_recovery_verifies_then_rolls_back():
     params = parameters()
     plan = sensor_plan(POLICY_APPLY, f"node:{NODE}", params)
