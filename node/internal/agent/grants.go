@@ -65,6 +65,14 @@ func handleGrantTask(c *client.Client, task client.Task, socket string, results 
 		outcome = deliver(c, args, socket)
 	}
 
+	// Core treats any result as the end of the task. An unavailable helper gave no
+	// outcome, so nothing is reported and core offers the task again until it expires.
+	if outcome["status"] == statusUnavailable {
+		slog.Warn("helper unavailable; leaving the grant task for the next delivery", "task", task.TaskID,
+			"op", args.Op, "grant", args.GrantID, "reason", outcome["reason"])
+		return nil
+	}
+
 	body := map[string]any{
 		"task_id":  task.TaskID,
 		"node_id":  c.NodeID,
@@ -81,8 +89,7 @@ func handleGrantTask(c *client.Client, task client.Task, socket string, results 
 	result := client.GrantResult{
 		TaskID: task.TaskID, Payload: string(canonical), Signature: c.SignPayload(canonical),
 	}
-	// An unavailable helper gave no outcome to keep: a new delivery should try again.
-	if verifyErr == nil && outcome["status"] != statusUnavailable {
+	if verifyErr == nil {
 		if err := results.put(result, time.Now()); err != nil {
 			slog.Warn("cannot save the grant result", "task", task.TaskID, "error", err)
 		}
