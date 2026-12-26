@@ -117,17 +117,42 @@ the Cellar and Caskroom, Python distributions and global npm packages, listening
 packages are matched against OSV; Homebrew has no OSV ecosystem, so those components are
 inventoried but not matched. There is no privileged helper on macOS.
 
-Build the agent and install it as a launch daemon, with an enrolment token minted on the core
-(`athena node-token`):
+Each release publishes `athena-node-darwin-arm64` and `athena-node-darwin-amd64` with their
+`.sigstore.json` bundles. Install one as a launch daemon from an Athena checkout, with an
+enrolment token minted on the core (`athena node-token`):
 
 ```bash
-cd node && go build -o athena-node ./cmd/athena-node
-sudo deploy/node/install-node-macos.sh --core https://athena.example --token <token> --binary node/athena-node
+sudo deploy/node/install-node-macos.sh --core https://athena.example --token <token> \
+    --binary ./athena-node-darwin-arm64 --release-tag v1.2.3
 ```
+
+The installer stages the binary and checks it against the same release identity as the Linux
+installer before it installs or runs it, so a rejected binary leaves an existing install as it
+was. It needs `cosign`, and trusts the one it finds: on a Mac where the Homebrew account should
+not be trusted, put `cosign` in a root-owned directory. Keep the bundle next to the binary, or
+pass `--bundle`. For a build of your own, skip the check with a reason, which is logged:
+
+```bash
+(cd node && go build -o athena-node ./cmd/athena-node)
+sudo deploy/node/install-node-macos.sh --core https://athena.example --token <token> \
+    --binary node/athena-node --skip-verify "local build"
+```
+
+The agent is installed in `/Library/Athena/bin`, and how it was verified is recorded in
+`/Library/Athena/binary-provenance`. Every directory on that path, and on the way to
+`/Library/LaunchDaemons`, must be a real directory that only root can change; otherwise the
+installer refuses. Earlier versions used `/usr/local/bin`, which a Homebrew user may own:
+re-running the installer moves the daemon, keeps the identity and deletes the old copy without
+running it.
 
 The daemon runs as root so `lsof` and `launchctl` see every process and port. Its identity
 lives in `/Library/Application Support/athena-node` and its log in
-`/Library/Logs/athena-node.log`. To remove it:
+`/Library/Logs/athena-node.log`. Its `PATH` holds only system directories, because anything it
+ran from Homebrew's would run as root. It therefore does not use a `docker` or `osqueryi` in
+`/usr/local/bin` or `/opt/homebrew/bin`: container inventory and osquery evidence are reported
+as unavailable on a Mac.
+
+To remove it:
 
 ```bash
 sudo deploy/node/install-node-macos.sh --uninstall
