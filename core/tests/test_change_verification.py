@@ -626,8 +626,10 @@ def test_a_merged_pull_request_resolves_on_a_rescan_that_contains_the_merge(
     assert detail["scan_run"]["commit"] == commit
 
 
-def _go_change(engine, requester, finding, *, branch=BRANCH):
-    _pull_request_change(engine, requester, finding)
+def _go_change(
+    engine, requester, finding, *, branch=BRANCH, action="forge.open_pull_request"
+):
+    _pull_request_change(engine, requester, finding, action=action)
     with engine.begin() as connection:
         package = connection.execute(
             text("UPDATE component SET ecosystem = 'golang' WHERE id = :id RETURNING name"),
@@ -664,14 +666,30 @@ def _merged_and_scanned(engine, role_engines, forge, asset):
     return run_id
 
 
-def test_a_merged_go_upgrade_that_a_go_work_overrides_is_not_marked_fixed(
-    engine, role_engines, requester, repo, forge
+@pytest.mark.parametrize(
+    ("path", "content", "reason"),
+    [
+        (
+            "go.work",
+            "go 1.27\n\nuse ./svc\n\nreplace {} => ./old\n",
+            "go.work replaces {}",
+        ),
+        (
+            "svc/vendor/modules.txt",
+            "# {} v1.0.0\n## explicit\n",
+            "svc/vendor/modules.txt lists {} v1.0.0",
+        ),
+    ],
+    ids=["go-work", "vendor"],
+)
+def test_a_merged_go_upgrade_that_is_not_what_go_builds_is_not_marked_fixed(
+    engine, role_engines, requester, repo, forge, path, content, reason
 ):
     asset, _, finding = repo
     package = _go_change(engine, requester, finding)
     forge.files = {
         "svc/go.mod": f"module example.com/svc\n\nrequire {package} v2.0.0\n",
-        "go.work": f"go 1.27\n\nuse ./svc\n\nreplace {package} => ./old\n",
+        path: content.format(package),
     }
     run_id = _merged_and_scanned(engine, role_engines, forge, asset)
     assert _observe(engine, run_id) == [{"status": "not_covered", "commit": MERGE}]
@@ -681,7 +699,7 @@ def test_a_merged_go_upgrade_that_a_go_work_overrides_is_not_marked_fixed(
     _expire(engine, run_id)
     [finished] = _sweep(engine, role_engines)
     assert finished["state"] == "inconclusive"
-    assert f"go.work replaces {package}" in finished["reason"]
+    assert reason.format(package) in finished["reason"]
     assert _finding(engine, finding.id).state == "discovered"
 
 
@@ -698,6 +716,36 @@ def test_a_merged_go_upgrade_is_fixed_once_its_workspace_is_checked(
     assert _observe(engine, run_id) == [{"status": "covered", "commit": MERGE}]
     assert (MERGE, "go.work") in forge.asked
     assert [r["state"] for r in _sweep(engine, role_engines)] == ["resolved"]
+
+
+@pytest.mark.parametrize("fixed_version", [None, "4.0.0"])
+@pytest.mark.parametrize(
+    ("vendored", "status", "state"),
+    [("v2.0.0", "covered", "resolved"), ("v3.0.0", "not_covered", "verifying")],
+    ids=["refreshed", "still-malicious"],
+)
+def test_a_merged_go_pin_is_checked_against_the_pinned_version(
+    engine, role_engines, requester, repo, forge, vendored, status, state, fixed_version
+):
+    asset, _, finding = repo
+    package = _go_change(engine, requester, finding, action="package.pin")
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE component SET version = '3.0.0' WHERE id = :id"),
+            {"id": finding.component_id},
+        )
+        connection.execute(
+            text("UPDATE finding SET fixed_version = :fixed WHERE id = :id"),
+            {"id": finding.id, "fixed": fixed_version},
+        )
+    forge.files = {
+        "svc/go.mod": f"module example.com/svc\n\nrequire {package} v2.0.0\n",
+        "svc/vendor/modules.txt": f"# {package} {vendored}\n## explicit\n",
+    }
+    run_id = _merged_and_scanned(engine, role_engines, forge, asset)
+    assert _observe(engine, run_id) == [{"status": status, "commit": MERGE}]
+    _sweep(engine, role_engines)
+    assert _finding(engine, finding.id).state == state
 
 
 def test_a_merged_go_upgrade_of_an_unrecorded_project_is_not_marked_fixed(
