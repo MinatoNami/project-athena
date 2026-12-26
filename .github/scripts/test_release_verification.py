@@ -778,6 +778,82 @@ class InstallNodeRollbackTests(unittest.TestCase):
                     self.assert_restored(result)
                     self.assertNotRegex(result.stdout, r"starting \S+ name=new")
 
+    # Settings only this installer's opt-in options write, as an earlier run and an admin left them.
+    OPTED_IN = CURRENT + textwrap.dedent(
+        """\
+        getent group systemd-journal > /dev/null || groupadd systemd-journal
+        both old
+        installer $ENROL $HELPER --auth-journal --user-path /home/a/.old.json > /dev/null
+        for file in /etc/systemd/system/athena-node.service.d/{auth-journal,user-paths}.conf; do
+            echo '# earlier' >> $file; chmod 0600 $file; touch -d 2020-01-01 $file
+        done
+        touch -d 2020-01-01 /etc/athena-node/user-paths
+        systemctl daemon-reload
+        both new
+        """
+    )
+    NOT_OPTED_IN = CURRENT + "getent group systemd-journal > /dev/null || groupadd systemd-journal\n"
+    OPT_IN = "$ENROL $HELPER --auth-journal --user-path /home/a/.new.json"
+    OPT_OUT = "$HELPER --no-auth-journal --no-user-paths"
+
+    def test_a_failed_upgrade_restores_the_opt_in_settings(self):
+        cases = {
+            "existed, replaced": (self.OPTED_IN, self.OPT_IN),
+            "existed, removed": (self.OPTED_IN, self.OPT_OUT),
+            "existed, not mentioned": (self.OPTED_IN, "$HELPER"),
+            "did not exist": (self.NOT_OPTED_IN, self.OPT_IN),
+        }
+        for name, (setup, options) in cases.items():
+            for fault, code in (("exits", 1), ("term", 143)):
+                with self.subTest(name, fault=fault):
+                    result = self.run_install(
+                        setup + f"fault /tmp/agent {fault}; before; installer {options}; after\n"
+                        "ls /etc/athena-node /etc/systemd/system/athena-node.service.d", code
+                    )
+                    self.assert_restored(result)
+                    listing = result.stdout.split("UNCHANGED\n")[1].split("calls:")[0]
+                    for file in ("auth-journal.conf", "user-paths.conf", "user-paths\n"):
+                        (self.assertNotIn if name == "did not exist" else self.assertIn)(file, listing)
+
+    def test_a_failure_at_an_opt_in_file_restores_everything(self):
+        for name in ("auth-journal.conf", "user-paths.conf", "user-paths"):
+            for setup in (self.OPTED_IN, self.NOT_OPTED_IN):
+                with self.subTest(file=name, existed=setup is self.OPTED_IN):
+                    broken = (
+                        "real=$(command -v mv); cp $real /usr/bin/mv.real\n"
+                        f"printf '#!/bin/bash\\n[[ \"$*\" != *\"/{name}.new\"* || -e /tmp/broke ]] "
+                        "|| { touch /tmp/broke; exit 1; }\\nexec mv.real \"$@\"\\n' > $real\n"
+                    )
+                    result = self.run_install(
+                        setup + broken + f"before; installer {self.OPT_IN}; after; ls /tmp/broke", 1
+                    )
+                    self.assert_restored(result)
+                    self.assertIn("/tmp/broke\n", result.stdout)
+
+    def test_the_opt_in_settings_are_replaced_and_removed_by_a_good_upgrade(self):
+        result = self.run_install(
+            self.OPTED_IN + f"installer {self.OPT_IN}; cat /etc/athena-node/user-paths\n"
+            f"stat -c '%n %U %a' /etc/athena-node/user-paths /etc/systemd/system/athena-node.service.d/*\n"
+            f"echo REMOVING; installer {self.OPT_OUT}; ls /etc/athena-node /etc/systemd/system/athena-node.service.d"
+        )
+        kept, removed = result.stdout.split("REMOVING")
+        self.assertIn("/home/a/.new.json\n", kept)
+        self.assertNotIn("/home/a/.old.json", kept)
+        for file in ("auth-journal.conf", "user-paths.conf"):
+            self.assertIn(f"athena-node.service.d/{file} root 644\n", kept)
+            self.assertNotIn(file, removed)
+        self.assertNotIn("\nuser-paths\n", removed)
+
+    def test_changed_user_paths_need_a_fresh_token_after_a_failure(self):
+        failed = f"fault /tmp/agent exits; installer {self.OPT_IN}"
+        result = self.run_install(self.NOT_OPTED_IN + failed, 1)
+        self.assertIn("run this again with a fresh --token", result.stderr)
+        self.assertNotIn("run this again without --token", result.stderr)
+        again = f"\nboth new; installer {self.OPT_IN}; cat /etc/athena-node/user-paths"
+        result = self.run_install(self.NOT_OPTED_IN + failed + again)
+        self.assertIn("exit: 1\n", result.stdout)
+        self.assertIn("/home/a/.new.json\n", result.stdout)
+
     def test_a_helper_that_refuses_its_configuration_restores_everything(self):
         result = self.run_install(
             self.CURRENT + "touch /tmp/refuse-check; before; installer $HELPER; after", 1

@@ -4,10 +4,10 @@
 
 The installer records how the binary was verified in `/etc/athena-node/binary-provenance`, which only root can write. Installs before this change kept it in `/var/lib/athena-node`, which the agent owns; re-running the installer moves the record and removes the old one.
 
-An install or upgrade counts as done only once the new agent, and the helper with `--with-helper`, have kept the same process for 15 seconds. They are enabled at boot only after that. Before it replaces anything, the installer copies the earlier binaries, units, drop-ins, provenance record, grant key and helper configuration to a directory that only root can read. If anything fails or is interrupted before the end:
+An install or upgrade counts as done only once the new agent, and the helper with `--with-helper`, have kept the same process for 15 seconds. They are enabled at boot only after that. Before it replaces anything, the installer copies the earlier binaries, units, drop-ins (the authentication journal and per-user path opt-ins included), per-user path list, provenance record, grant key and helper configuration to a directory that only root can read. If anything fails or is interrupted before the end:
 
 - all of them are restored together, systemd is reloaded, and each service is put back as it was: running or stopped, enabled or not. Failing to add or upgrade the helper therefore also restores the earlier agent.
-- a first install is removed, except for the `athena-node` account and an identity that was already enrolled: run the installer again without `--token`.
+- a first install is removed, except for the `athena-node` account and an identity that was already enrolled: run the installer again without `--token`. Opting in to other per-user paths still needs a fresh token, because core records them on enrolment.
 - if the restore itself fails, the installer says so and keeps the copies in `/etc/athena-node/previous-install.*`, where `original-paths` lists where each belongs. Delete that directory once the host is repaired.
 
 A power loss or `kill -9` cannot be handled this way. It leaves the same directory behind to restore from by hand.

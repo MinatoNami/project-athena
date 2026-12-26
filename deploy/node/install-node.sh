@@ -135,6 +135,9 @@ INSTALLED=(
     /etc/systemd/system/athena-node.service
     "$CONFIG_DIR/binary-provenance"
     "$DROPIN_DIR/docker.conf"
+    "$AUTH_JOURNAL_DST"
+    "$USER_PATHS_DST"
+    "$USER_PATHS_LIST"
 )
 if (( WITH_HELPER )); then
     UNITS+=(athena-helper)
@@ -246,7 +249,12 @@ roll_back() {
         echo "  no service was running before, so none was started" >&2
     fi
     if [[ -s "$STATE_DIR/node.json" ]] && (( ENROLLED_NOW || ! ALREADY_ENROLLED )); then
-        echo "  this host is now enrolled and keeps its identity: run this again without --token" >&2
+        if [[ "$USER_PATHS_MODE" == set && "$WANTED_USER_PATHS" != "$CURRENT_USER_PATHS" ]]; then
+            echo "  this host is now enrolled and keeps its identity, but the per-user paths were not kept:" >&2
+            echo "  run this again with a fresh --token to opt in to them, or without --user-path and --token" >&2
+        else
+            echo "  this host is now enrolled and keeps its identity: run this again without --token" >&2
+        fi
     fi
     (( ok ))
 }
@@ -368,10 +376,8 @@ make_dir "$STATE_DIR" -m 0700 -o athena-node -g athena-node
 
 case "$USER_PATHS_MODE" in
     set)
-        install -d -m 0755 /etc/athena-node
-        printf '%s\n' "$WANTED_USER_PATHS" > "$USER_PATHS_LIST.tmp"
-        chmod 0644 "$USER_PATHS_LIST.tmp"
-        mv "$USER_PATHS_LIST.tmp" "$USER_PATHS_LIST"
+        printf '%s\n' "$WANTED_USER_PATHS" > "$STAGE/user-paths"
+        place 0644 "$STAGE/user-paths" "$USER_PATHS_LIST"
         ;;
     clear)
         rm -f "$USER_PATHS_LIST"
@@ -418,7 +424,7 @@ case "$AUTH_JOURNAL" in
     on)
         getent group systemd-journal >/dev/null \
             || { echo "this host has no systemd-journal group; authentication events cannot be enabled" >&2; exit 1; }
-        install -m 0644 "$AUTH_JOURNAL_SRC" "$AUTH_JOURNAL_DST"
+        place 0644 "$AUTH_JOURNAL_SRC" "$AUTH_JOURNAL_DST"
         echo "  authentication events enabled: the agent may read the system journal (group systemd-journal)"
         ;;
     off)
@@ -437,8 +443,8 @@ esac
 case "$USER_PATHS_MODE" in
     set)
         BIND_LIST="$(printf -- '-%s ' "${SORTED_USER_PATHS[@]}")"
-        sed "s|@USER_PATHS@|${BIND_LIST% }|" "$USER_PATHS_TEMPLATE" > "$USER_PATHS_DST"
-        chmod 0644 "$USER_PATHS_DST"
+        sed "s|@USER_PATHS@|${BIND_LIST% }|" "$USER_PATHS_TEMPLATE" > "$STAGE/user-paths.conf"
+        place 0644 "$STAGE/user-paths.conf" "$USER_PATHS_DST"
         echo "  per-user paths opted in, read-only (recorded on enrolment):"
         printf '    %s\n' "${SORTED_USER_PATHS[@]}"
         echo "  each file must be readable by athena-node, e.g. setfacl -m u:athena-node:r FILE"
