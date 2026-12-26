@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Me } from '~/composables/useApi'
-import type { EnrolTokenStatus } from '~/utils/fleet'
+import type { EnrolTokenStatus, InstallSystem } from '~/utils/fleet'
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -18,12 +18,16 @@ const tokenId = ref<string | null>(null)
 const enrolled = ref<{ id: string; display_name: string } | null>(null)
 const now = ref(Date.now())
 const copied = ref(false)
+const system = ref<InstallSystem>('linux')
+const target = computed(() => INSTALL_SYSTEMS.find(s => s.key === system.value)!)
 
 const action = useStepUpAction()
 const { busy, failed, confirming, password, totpCode } = action
 
 const left = computed(() => countdown(expiresAt.value, now.value))
-const command = computed(() => (token.value ? installCommand(coreUrl.value, token.value) : ''))
+const command = computed(() => (token.value ? installCommand(system.value, coreUrl.value, token.value) : ''))
+// "Copied" is only true of the command that was on screen.
+watch(command, () => { copied.value = false })
 
 let timer: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
@@ -77,10 +81,11 @@ async function checkEnrolled() {
 useEvents(['nodes'], checkEnrolled)
 
 async function copy() {
-  if (!command.value) return
+  const text = command.value
+  if (!text) return
   try {
-    await navigator.clipboard.writeText(command.value)
-    copied.value = true
+    await navigator.clipboard.writeText(text)
+    copied.value = command.value === text
   } catch {
     copied.value = false
   }
@@ -117,11 +122,27 @@ function close() {
     </template>
 
     <template v-else-if="stage === 'token'">
-      <p class="lead">
+      <div class="field">
+        <span id="add-node-system" class="lbl">System of the host</span>
+        <div class="seg systems" role="group" aria-labelledby="add-node-system">
+          <button
+            v-for="s in INSTALL_SYSTEMS" :key="s.key" type="button"
+            :class="{ on: system === s.key }" :aria-pressed="system === s.key" @click="system = s.key"
+          >{{ s.label }}</button>
+        </div>
+      </div>
+      <p v-if="!target.binary" class="lead">
         On the new host, from the unpacked agent bundle, run this as root. It is shown only now:
         closing this dialog forgets it.
       </p>
-      <div class="cmd">
+      <p v-else class="lead">
+        On the Mac, put <code>{{ target.binary }}</code> and its signed bundle
+        <code>{{ target.binary }}.sigstore.json</code> from the Athena release in the top folder of
+        an Athena checkout, and run this there. It needs <code>cosign</code> to check the signature.
+        The command is shown only now: closing this dialog forgets it.
+      </p>
+      <span id="add-node-command" class="lbl">Install command for {{ target.label }}</span>
+      <div class="cmd" role="group" aria-labelledby="add-node-command">
         <code class="mono">{{ command }}</code>
         <button class="btn small" type="button" @click="copy">{{ copied ? 'Copied' : 'Copy' }}</button>
       </div>
@@ -172,6 +193,8 @@ function close() {
 .lbl { font-size: .76rem; color: var(--ink-2); }
 select { font: inherit; font-size: .82rem; padding: .45rem .6rem; border-radius: 7px;
          border: 1px solid var(--rule); background: var(--plane); color: var(--ink); }
+.systems { align-self: flex-start; }
+.lead code { overflow-wrap: anywhere; }
 .cmd { display: flex; gap: .5rem; align-items: flex-start; border: 1px solid var(--rule);
        border-radius: 7px; padding: .55rem .6rem; background: var(--plane); }
 .cmd code { flex-grow: 1; font-size: .76rem; word-break: break-all; user-select: all; }
@@ -181,4 +204,9 @@ select { font: inherit; font-size: .82rem; padding: .45rem .6rem; border-radius:
 .acts { display: flex; justify-content: flex-end; gap: .5rem; margin-top: .2rem; }
 .btn.small { font-size: .72rem; padding: .2rem .5rem; }
 .failed { margin: 0; font-size: .78rem; color: var(--crit); }
+@media (max-width: 480px) {
+  .systems { align-self: stretch; flex-direction: column; }
+  .systems button { border-right: 0; text-align: left; }
+  .systems button:not(:last-child) { border-bottom: 1px solid var(--rule); }
+}
 </style>

@@ -293,8 +293,21 @@ function shellQuote(value: string): string {
   return /^[A-Za-z0-9_\-.:/=@%+]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
 }
 
-export function installCommand(coreUrl: string, token: string): string {
-  return `sudo ./install-node.sh --core ${shellQuote(coreUrl || '<core-url>')} --token ${shellQuote(token)}`
+/** `binary` is the release file a Mac needs; its signed bundle is the same name plus `.sigstore.json`. */
+export const INSTALL_SYSTEMS = [
+  { key: 'linux', label: 'Linux', binary: null },
+  { key: 'macos-arm64', label: 'macOS (Apple silicon)', binary: 'athena-node-darwin-arm64' },
+  { key: 'macos-amd64', label: 'macOS (Intel)', binary: 'athena-node-darwin-amd64' },
+] as const
+
+export type InstallSystem = (typeof INSTALL_SYSTEMS)[number]['key']
+
+export function installCommand(system: InstallSystem, coreUrl: string, token: string): string {
+  const enrol = `--core ${shellQuote(coreUrl || '<core-url>')} --token ${shellQuote(token)}`
+  const binary = INSTALL_SYSTEMS.find(s => s.key === system)?.binary
+  return binary
+    ? `sudo deploy/node/install-node-macos.sh ${enrol} --binary ./${binary}`
+    : `sudo ./install-node.sh ${enrol}`
 }
 
 export interface EnrolTokenStatus {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   canAdministerNodes,
@@ -13,6 +14,7 @@ import {
   findingBands,
   fleetApiPath,
   fleetRouteQuery,
+  INSTALL_SYSTEMS,
   installCommand,
   enrolledNode,
   nodeCoreUrl,
@@ -171,10 +173,37 @@ test('the core URL prefers the node URL, then the dashboard origin', () => {
 
 test('the install command quotes anything a shell would interpret', () => {
   assert.equal(
-    installCommand('https://core.example.com', 'abc_DEF-123'),
+    installCommand('linux', 'https://core.example.com', 'abc_DEF-123'),
     'sudo ./install-node.sh --core https://core.example.com --token abc_DEF-123',
   )
-  assert.equal(installCommand('', "a'b c"), `sudo ./install-node.sh --core '<core-url>' --token 'a'\\''b c'`)
+  assert.equal(installCommand('linux', '', "a'b c"), `sudo ./install-node.sh --core '<core-url>' --token 'a'\\''b c'`)
+  assert.equal(
+    installCommand('macos-arm64', '', "a'b c"),
+    `sudo deploy/node/install-node-macos.sh --core '<core-url>' --token 'a'\\''b c' --binary ./athena-node-darwin-arm64`,
+  )
+})
+
+test('each Mac gets the macOS installer with the release file for its processor', () => {
+  assert.equal(
+    installCommand('macos-arm64', 'https://core.example.com', 'abc_DEF-123'),
+    'sudo deploy/node/install-node-macos.sh --core https://core.example.com --token abc_DEF-123 --binary ./athena-node-darwin-arm64',
+  )
+  assert.equal(
+    installCommand('macos-amd64', 'https://core.example.com', 'abc_DEF-123'),
+    'sudo deploy/node/install-node-macos.sh --core https://core.example.com --token abc_DEF-123 --binary ./athena-node-darwin-amd64',
+  )
+})
+
+test('install commands use only flags their installer accepts and never skip verification', () => {
+  for (const { key } of INSTALL_SYSTEMS) {
+    const command = installCommand(key, 'https://core.example.com', 'abc')
+    const script = command.split(' ')[1]!.split('/').pop()!
+    const installer = readFileSync(new URL(`../../../deploy/node/${script}`, import.meta.url), 'utf8')
+    const flags = command.match(/--[a-z-]+/g) ?? []
+    assert.ok(flags.length >= 2)
+    for (const flag of flags) assert.match(installer, new RegExp(`^\\s+${flag}\\)`, 'm'), `${script} ${flag}`)
+    assert.ok(!flags.includes('--skip-verify'))
+  }
 })
 
 test('interleaved enrolments complete only the dialog whose own token was consumed', () => {

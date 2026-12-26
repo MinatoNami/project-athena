@@ -30,6 +30,21 @@ signatures do not depend on the hostname. If `athena-helper` is installed, resta
 it too (`systemctl restart athena-helper`). It reads the same URL at start-up to
 decide which host it must never block, which is the gateway once agents use one.
 
+On a Mac, edit `core_url` in `/Library/Application Support/athena-node/node.json` instead. Only
+root can read that file, and it holds the node's private key, so do not copy it elsewhere. Then
+restart the launch daemon, `com.athena.node`:
+
+```bash
+sudo nano "/Library/Application Support/athena-node/node.json"
+sudo launchctl kickstart -k system/com.athena.node
+sudo tail -n 5 /Library/Logs/athena-node.log
+```
+
+The newest `agent started` line in the log names the address in use, and a `poll failed` line
+after it says why the agent cannot use core there. The Mac keeps its identity and needs no new
+token. Re-running `install-node-macos.sh` with another `--core` does not change the address of a
+Mac that is already enrolled.
+
 ## Collectors
 
 | Capability | What it reads | Notes |
