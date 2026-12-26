@@ -15,6 +15,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import select, text
 
+from athena.codefindings import reachability
 from athena.db.models import (
     Asset,
     AssetEdge,
@@ -1154,13 +1155,83 @@ def test_a_tool_that_fails_in_the_snapshot_fails_for_the_model_and_nothing_else(
     assert f"{name} failed: " not in prompts[-1]
 
 
-@pytestmark_db
-def test_a_failed_reachability_lookup_still_stops_the_load(ingest_session, monkeypatch):
-    from athena.workers.investigate import _load
+def _calling(monkeypatch, estate, finding: Finding, calls) -> list[str]:
+    prompts: list[str] = []
+    ids = {
+        "asset_id": str(finding.asset_id),
+        "component_id": str(finding.component_id),
+        "vulnerability_id": finding.vulnerability_id,
+    }
+    replies = [
+        *({"tool": name, "arguments": {k: ids[k] for k in keys}} for name, keys in calls),
+        _verdict(),
+    ]
 
-    _break_tool(monkeypatch, "get_reachability", "sql")
-    with pytest.raises(ToolError, match="get_reachability failed"):
-        _load(str(ingest_session.finding.id))
+    def complete_json(**kwargs):
+        prompts.append(kwargs["prompt"])
+        reply = replies[len(prompts) - 1]
+        return reply, SimpleNamespace(prompt_tokens=1, completion_tokens=1, model="fake")
+
+    monkeypatch.setattr(loop, "complete_json", complete_json)
+    return prompts
+
+
+@pytestmark_db
+def test_one_failing_tool_leaves_the_others_answering_normally(ingest_session, monkeypatch):
+    from athena.workers.investigate import investigate_finding
+
+    estate = ingest_session
+    finding = _twin(estate, CLEAN_NAMES[0])
+    _break_tool(monkeypatch, "lookup_attack_technique", "sql")
+    prompts = _calling(
+        monkeypatch, estate, finding,
+        [("lookup_attack_technique", ["vulnerability_id"]), ("get_asset", ["asset_id"])],
+    )
+
+    assert investigate_finding({"finding_id": str(finding.id)})["status"] == "investigated"
+    assert "lookup_attack_technique failed: " in prompts[1]
+    assert '"exposure": "internet"' in prompts[2].split("Called get_asset:")[1]
+    calls = _answer_of(SimpleNamespace(session=estate.session, finding=finding)).tool_calls
+    assert [(c["tool"], c["ok"]) for c in calls] == [
+        ("lookup_attack_technique", False), ("get_asset", True)
+    ]
+
+
+@pytestmark_db
+@pytest.mark.parametrize("how", ["python", "sql"])
+def test_a_failed_reachability_lookup_counts_as_unknown_until_it_recovers(
+    ingest_session, monkeypatch, how
+):
+    from athena.workers.investigate import _load, investigate_finding
+
+    estate = ingest_session
+    first, peer = (_twin(estate, name) for name in CLEAN_NAMES)
+    for finding in (first, peer):
+        estate.session.add(
+            Evidence(
+                finding_id=finding.id, kind=reachability.EVIDENCE_KIND, claim="c",
+                content_hash="h",
+                value={"status": "reachable"}, source_ref="t",
+            )
+        )
+    estate.session.flush()
+    call = [("get_reachability", ["asset_id", "component_id", "vulnerability_id"])]
+    healthy = _load(str(first.id))
+    assert healthy["established"]["reachable_in_code"] == "likely"
+
+    down = _break_tool(monkeypatch, "get_reachability", how)
+    failed = _load(str(first.id))
+    assert "reachable_in_code" not in failed["established"]
+    assert failed["fingerprint"] != healthy["fingerprint"]
+    for finding in (first, peer):
+        prompts = _calling(monkeypatch, estate, finding, call)
+        assert investigate_finding({"finding_id": str(finding.id)})["status"] == "investigated"
+        assert "get_reachability failed: " in prompts[1]
+
+    down[0] = False
+    prompts = _calling(monkeypatch, estate, first, call)
+    assert _ask_again(estate, first) == "investigated"
+    assert '"status": "reachable"' in prompts[1]
 
 
 def test_a_result_with_nothing_that_fits_is_left_out_rather_than_claimed():
