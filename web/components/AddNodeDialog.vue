@@ -138,8 +138,13 @@ function close() {
       <p v-else class="lead">
         On the Mac, put <code>{{ target.binary }}</code> and its signed bundle
         <code>{{ target.binary }}.sigstore.json</code> from the Athena release in the top folder of
-        an Athena checkout, and run this there. It needs <code>cosign</code> to check the signature.
-        The command is shown only now: closing this dialog forgets it.
+        an Athena checkout, and run this there. The command is shown only now: closing this dialog
+        forgets it.
+      </p>
+      <p v-if="target.binary" class="lead">
+        The installer checks the signature with <code>cosign</code>, and refuses a copy that anyone
+        but root can change, such as Homebrew's. To set one up first, follow “Installing cosign” in
+        <code>deploy/node/README.md</code>.
       </p>
       <span id="add-node-command" class="lbl">Install command for {{ target.label }}</span>
       <div class="cmd" role="group" aria-labelledby="add-node-command">

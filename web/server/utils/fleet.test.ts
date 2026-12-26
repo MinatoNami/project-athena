@@ -206,6 +206,12 @@ test('install commands use only flags their installer accepts and never skip ver
   }
 })
 
+test('the README section the dialog sends Mac admins to for cosign exists', () => {
+  const read = (path: string) => readFileSync(new URL(`../../../${path}`, import.meta.url), 'utf8')
+  assert.match(read('web/components/AddNodeDialog.vue'), /“Installing cosign” in\s+<code>deploy\/node\/README\.md<\/code>/)
+  assert.match(read('deploy/node/README.md'), /^## Installing cosign$/m)
+})
+
 test('interleaved enrolments complete only the dialog whose own token was consumed', () => {
   const status = (id: string, node: string | null) => ({
     id,
