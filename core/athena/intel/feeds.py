@@ -198,6 +198,8 @@ CSAF_DNS = "https://csaf.data.security.{domain}"
 CSAF_MAX_DOCUMENT_BYTES = 32 << 20
 ROLIE_MAX_PAGES = 100
 CSAF_MAX_REDIRECTS = 10
+# How httpx words the only error it gives for a Location it cannot parse.
+INVALID_LOCATION = "Invalid URL in location header"
 
 
 class DocumentError(FeedError):
@@ -205,17 +207,7 @@ class DocumentError(FeedError):
 
 
 class RedirectRefused(FeedError):
-    """A listing or metadata request was sent somewhere it must not go. It was not requested."""
-
-
-def _csaf_get(client: httpx.Client, url: str) -> httpx.Response:
-    if not csaf.is_https(url):
-        raise FeedError(f"CSAF: refusing a non-https URL {url!r}")
-    try:
-        response = client.get(url)
-    except httpx.HTTPError as exc:
-        raise FeedError(f"CSAF {url}: {exc}") from exc
-    return _csaf_checked(response, url)
+    """A redirect led somewhere a CSAF request must not go, or nowhere. It was not followed."""
 
 
 def _csaf_checked(response: httpx.Response, url: str) -> httpx.Response:
@@ -231,6 +223,11 @@ def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
     return url.scheme, url.host, url.port
 
 
+def _site(url: httpx.URL) -> str:
+    """The origin only, so a target whose path changes every time gives the same reason."""
+    return f"{url.scheme}://{url.host}" + (f":{url.port}" if url.port is not None else "")
+
+
 def _page_key(url: httpx.URL) -> str:
     return str(url.copy_with(fragment=None))
 
@@ -242,7 +239,7 @@ def _csaf_follow(
     origin: httpx.URL | None = None,
     seen: set[str] | None = None,
 ) -> tuple[httpx.Response, set[str]]:
-    """Fetch a URL that decides what a provider lists, and every URL visited on the way.
+    """Fetch a CSAF URL, and every URL visited on the way. All CSAF requests go through here.
 
     Redirects are followed by hand, so each hop is checked before it is requested: it must be
     https, on `origin` when one is given, and not visited before when `seen` is given.
@@ -252,23 +249,23 @@ def _csaf_follow(
         target = httpx.URL(url)
         for _ in range(CSAF_MAX_REDIRECTS + 1):
             if target.scheme != "https" or not target.host:
-                raise RedirectRefused(f"CSAF {url}: refusing a non-https URL {str(target)!r}")
+                raise RedirectRefused(f"CSAF {url}: refusing a non-https URL at {_site(target)}")
             if origin is not None and _origin(target) != _origin(origin):
-                raise RedirectRefused(f"CSAF {url}: refusing {str(target)!r} on another origin")
+                raise RedirectRefused(f"CSAF {url}: refusing another origin, {_site(target)}")
             if seen is not None and _page_key(target) in seen | visited:
                 raise FeedError(f"CSAF {url}: {str(target)!r} was already read")
             visited.add(_page_key(target))
             response = client.get(target, follow_redirects=False)
             if response.next_request is None:
+                if response.is_redirect:
+                    raise RedirectRefused(f"CSAF {url}: HTTP {response.status_code} leads nowhere")
                 return _csaf_checked(response, str(target)), visited
             target = response.next_request.url
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        if str(exc).startswith(INVALID_LOCATION):
+            raise RedirectRefused(f"CSAF {url}: redirect to an invalid URL") from exc
         raise FeedError(f"CSAF {url}: {exc}") from exc
-    raise FeedError(f"CSAF {url}: more than {CSAF_MAX_REDIRECTS} redirects")
-
-
-def _csaf_json(client: httpx.Client, url: str) -> dict[str, Any]:
-    return csaf_json_object(_csaf_get(client, url).content, url)
+    raise RedirectRefused(f"CSAF {url}: more than {CSAF_MAX_REDIRECTS} redirects")
 
 
 def csaf_json_object(raw: bytes, url: str) -> dict[str, Any]:
@@ -331,7 +328,7 @@ def csaf_document_listing(
         base = directory if directory.endswith("/") else directory + "/"
         url = base + "changes.csv"
         try:
-            response, _ = _csaf_follow(client, url, origin=_listing_url(url))
+            response, _ = _csaf_follow(client, url, origin=_https_url(url))
         except RedirectRefused as exc:
             log.warning("intel.csaf_listing_refused", listing=url, error=str(exc))
             complete = False
@@ -351,11 +348,11 @@ def csaf_document_listing(
     return csaf.merge_index(entries), complete
 
 
-def _listing_url(url: str) -> httpx.URL:
+def _https_url(url: str) -> httpx.URL:
     try:
         parsed = httpx.URL(url)
     except httpx.InvalidURL as exc:
-        raise FeedError(f"CSAF {url!r}: {exc}") from exc
+        raise DocumentError(f"CSAF {url!r}: {exc}") from exc
     if parsed.scheme != "https" or not parsed.host:
         raise FeedError(f"CSAF: refusing a non-https URL {url!r}")
     return parsed
@@ -379,7 +376,7 @@ def rolie_feed_listing(
     first page that cannot be fetched raises. A later one ends the walk, and what was read before
     it is kept. No request is conditional, so an unchanged page never hides a later one.
     """
-    origin = _listing_url(feed_url)
+    origin = _https_url(feed_url)
     response, seen = _csaf_follow(client, feed_url, origin=origin)
     page = csaf_json_object(response.content, feed_url)
     entries, complete = csaf.rolie_page(page, str(response.url))
@@ -402,17 +399,31 @@ def rolie_feed_listing(
     return entries, complete
 
 
-def fetch_csaf_document(client: httpx.Client, url: str) -> dict[str, Any]:
-    return _csaf_json(client, url)
-
-
 def fetch_csaf_raw(client: httpx.Client, url: str) -> bytes:
-    return _csaf_get(client, url).content
+    """A listed document. It may redirect only within the origin of its listed URL."""
+    return _csaf_follow(client, url, origin=_https_url(url))[0].content
 
 
-def fetch_csaf_optional(client: httpx.Client, url: str) -> bytes | None:
+def fetch_csaf_companion(client: httpx.Client, url: str) -> bytes | None:
+    """A hash or signature file, or None when there is none to read.
+
+    It may redirect only within its own origin. A refused redirect raises, because it does not
+    show that the file is absent.
+    """
+    return _csaf_optional(client, url, origin=True)
+
+
+def fetch_csaf_key(client: httpx.Client, url: str) -> bytes | None:
+    """A provider key, which may be on any host but only over https. See the companion rules."""
+    return _csaf_optional(client, url, origin=False)
+
+
+def _csaf_optional(client: httpx.Client, url: str, *, origin: bool) -> bytes | None:
     try:
-        return _csaf_get(client, url).content
+        within = _https_url(url) if origin else None
+        return _csaf_follow(client, url, origin=within)[0].content
+    except RedirectRefused:
+        raise
     except FeedError:
         return None
 

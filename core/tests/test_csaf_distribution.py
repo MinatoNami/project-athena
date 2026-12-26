@@ -1273,3 +1273,126 @@ def test_provider_metadata_may_redirect_to_another_host_only_over_https(target, 
             with pytest.raises(feeds.FeedError, match="non-https"):
                 feeds.discover_csaf_provider(client, METADATA_URL)
     assert site.strayed == ([target] if found else [])
+
+
+ELSEWHERE = [
+    "https://evil.test/file",
+    f"http://{PROVIDER}/file",
+    f"https://{PROVIDER}:8443/file",
+]
+NOWHERE = ["https://[x/file", f"https://{PROVIDER}:99999/file", ""]
+
+
+class Rerouted(RedirectingSite):
+    """Any other origin serves the genuine document, so only the redirect rule can refuse it."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if (url.scheme, url.host, url.port) != ("https", PROVIDER, None):
+            self.strayed.append(str(url))
+            return httpx.Response(200, content=self.files["/file"])
+        if self.redirects.get(url.path) == "":
+            return httpx.Response(302)
+        return super().__call__(request)
+
+
+def _rerouted(suffix: str, target: str) -> Rerouted:
+    site = Rerouted({RHSA: _raw(RHSA[5:]), ALSA: _raw(ALSA[5:])})
+    site.redirects[f"/csaf/{RHSA}{suffix}"] = target
+    document = site.documents[RHSA]
+    site.files["/file"] = {
+        "": document,
+        ".sha256": _sha(document),
+        ".sha512": _sha(document, "sha512"),
+        ".asc": b"signature",
+    }[suffix]
+    return site
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("target", ELSEWHERE + NOWHERE)
+@pytest.mark.parametrize("suffix", ["", ".sha256", ".sha512", ".asc"])
+def test_a_document_or_companion_with_a_refused_redirect_is_rejected_and_retried(
+    session, poll, suffix, target
+):
+    site = _rerouted(suffix, target)
+    result = poll(site)
+    assert (result["status"], result["rejected"], result["retracted"]) == ("ok", 1, 0)
+    assert site.strayed == []
+    assert _ranges(session, "csaf:RHSA-2099:0001") == 0
+    assert _ranges(session, "csaf:ALSA-2099:0007") > 0, "the other document is still read"
+    assert _row(session, poll, RHSA).integrity == "rejected"
+
+    poll(site)
+    assert len(_audits(session, "CSAF_DOCUMENT_REJECTED")) == 1
+    site.redirects.clear()
+    assert (poll(site)["rejected"], _ranges(session, "csaf:RHSA-2099:0001") > 0) == (0, True)
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("suffix", ["", ".sha256"])
+def test_a_refused_redirect_never_retracts_a_document_already_read(session, poll, suffix):
+    site = _rerouted(suffix, ELSEWHERE[0])
+    target = site.redirects.copy()
+    site.redirects.clear()
+    poll(site)
+    site.redirects |= target
+    site.stamps[RHSA] = "2099-04-01T00:00:00Z"
+    result = poll(site)
+    assert (result["rejected"], result["retracted"]) == (1, 0)
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _row(session, poll, RHSA).retracted_at is None
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_looping_document_redirect_does_not_block_the_others(session, poll):
+    site = _rerouted("", f"/csaf/{RHSA}")
+    result = poll(site)
+    assert (result["status"], result["rejected"], result["documents"]) == ("ok", 1, 2)
+    assert _ranges(session, "csaf:ALSA-2099:0007") > 0
+
+
+@pytest.mark.usefixtures("engine")
+def test_documents_and_companions_may_redirect_within_their_origin(session, poll):
+    document = _raw(RHSA[5:])
+    site = Rerouted({RHSA: document})
+    for suffix, body in (("", document), (".sha256", _sha(document))):
+        site.redirects[f"/csaf/{RHSA}{suffix}"] = f"/moved{suffix}"
+        site.files[f"/moved{suffix}"] = body
+    result = poll(site)
+    assert (result["rejected"], result["integrity"]) == (0, {"hashed": 1})
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_missing_hash_is_still_only_unverified(session, poll, moved):
+    site = Rerouted({RHSA: _raw(RHSA[5:])})
+    if moved:
+        site.redirects[f"/csaf/{RHSA}.sha256"] = "/nothing-here"
+    result = poll(site)
+    assert (result["rejected"], result["integrity"]) == (0, {"unverified": 1})
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize(
+    ("target", "status"),
+    [("https://keys.test/file", "signed"), ("http://keys.test/file", "rejected")],
+)
+def test_a_provider_key_may_redirect_to_another_host_only_over_https(
+    session, poll, monkeypatch, target, status
+):
+    def verify(doc, signature, keys, pins, **kwargs):
+        if list(keys) == [b"public key"]:
+            return openpgp.Verdict(openpgp.VERIFIED, "ok", PIN)
+        return openpgp.Verdict(openpgp.UNVERIFIED, "no provider public key was fetched")
+
+    monkeypatch.setattr(openpgp, "verify_detached", verify)
+    site = Rerouted({RHSA: _raw(RHSA[5:])})
+    site.files |= {f"/csaf/{RHSA}.asc": b"signature", "/file": b"public key"}
+    site.metadata_extra = {"public_openpgp_keys": [{"url": KEY_URL, "fingerprint": PIN}]}
+    site.redirects["/keys/signing.asc"] = target
+    poll(site)
+    assert _row(session, poll, RHSA).integrity == status
+    assert site.strayed == ([target] if status == "signed" else [])
