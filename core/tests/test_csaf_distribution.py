@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import structlog
 from sqlalchemy import select
 
 from athena.config import Settings
@@ -360,12 +361,16 @@ def poll(session, monkeypatch):
 
     def run(site: Site, **payload):
         def rehost(request: httpx.Request) -> httpx.Response:
-            return site(httpx.Request(request.method, request.url.copy_with(host=PROVIDER)))
+            if request.url.host == provider:
+                request = httpx.Request(request.method, request.url.copy_with(host=PROVIDER))
+            return site(request)
 
         monkeypatch.setattr(
             feeds,
             "http_client",
-            lambda timeout=None: httpx.Client(transport=httpx.MockTransport(rehost)),
+            lambda timeout=None: httpx.Client(
+                transport=httpx.MockTransport(rehost), follow_redirects=True
+            ),
         )
         return intel_jobs.poll_csaf({"provider": provider, **payload})
 
@@ -1042,7 +1047,7 @@ def test_a_redirect_loop_on_a_next_page_ends_the_walk():
     hops = {f"https://{PROVIDER}/hop{i}": f"/hop{i + 1}" for i in range(50)}
     site = Pages({FEED_URL: _page("a.json", following="/hop0"), **hops})
     assert site.listing() == (["a.json"], False)
-    assert len(site.asked) == 2 + feeds.ROLIE_MAX_REDIRECTS
+    assert len(site.asked) == 2 + feeds.CSAF_MAX_REDIRECTS
 
 
 @pytest.mark.parametrize(("limit", "complete"), [(3, True), (2, False)])
@@ -1145,3 +1150,126 @@ def test_rolie_pages_are_never_requested_conditionally():
         site.listing()
     sent = {name.lower() for request in site.requests for name in request.headers}
     assert not sent & {"if-none-match", "if-modified-since"}
+
+
+def test_a_first_page_may_redirect_within_its_origin():
+    moved = f"https://{PROVIDER}/v2/one.json"
+    site = Pages(
+        {
+            FEED_URL: moved,
+            moved: _page("a.json", following="two.json"),
+            f"https://{PROVIDER}/v2/two.json": _page("b.json"),
+        }
+    )
+    assert site.listing() == (["a.json", "b.json"], True)
+
+
+OFF_ORIGIN = [
+    "https://evil.test/listing",
+    f"http://{PROVIDER}/listing",
+    f"https://{PROVIDER}:8443/listing",
+]
+
+
+@pytest.mark.parametrize("target", OFF_ORIGIN)
+@pytest.mark.parametrize("hops", [0, 1])
+def test_a_first_page_redirect_off_its_origin_is_never_requested(target, hops):
+    middle = f"https://{PROVIDER}/moved.json"
+    route = {FEED_URL: middle, middle: target} if hops else {FEED_URL: target}
+    site = Pages({**route, target: _page("a.json")})
+    with pytest.raises(feeds.RedirectRefused):
+        site.listing()
+    assert site.asked == list(route)
+
+
+class RedirectingSite(Site):
+    """Sends the given paths elsewhere; any other origin serves a valid but wrong listing."""
+
+    def __init__(self, documents: dict[str, bytes]):
+        super().__init__(documents)
+        self.redirects: dict[str, str] = {}
+        self.strayed: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if (url.scheme, url.host, url.port) != ("https", PROVIDER, None):
+            self.strayed.append(str(url))
+            if url.path == "/metadata.json":
+                return httpx.Response(200, json=self.metadata())
+            if url.path == "/listing":
+                return httpx.Response(200, json=_page("rhsa-vex-2099_30001.json"))
+            return httpx.Response(200, text=f'"{VEX}","2099-05-01T00:00:00Z"\n')
+        if url.path in self.redirects:
+            return httpx.Response(302, headers={"Location": self.redirects[url.path]})
+        return super().__call__(request)
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("target", OFF_ORIGIN)
+def test_a_feed_redirected_off_its_origin_retracts_nothing_and_others_are_read(
+    session, poll, target
+):
+    feed_only = "rolie/rhsa-2099_0001.json"
+    site = RedirectingSite({feed_only: _raw("rhsa-2099_0001.json"), ALSA: _raw(ALSA[5:])})
+    poll(site)
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+    site.redirects["/rolie/white.json"] = target
+    site.documents[VEX] = _raw(VEX[5:])
+    with structlog.testing.capture_logs() as logs:
+        result = poll(site)
+    assert (result["status"], result["documents"], result["retracted"]) == ("ok", 1, 0)
+    assert site.strayed == []
+    assert _row(session, poll, feed_only).retracted_at is None
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _row(session, poll, VEX).last_read_at is not None, "the directory is still read"
+    [refusal] = [line for line in logs if line["event"] == "intel.csaf_listing_refused"]
+    assert refusal["listing"] == FEED_URL
+
+    site.redirects.clear()
+    del site.documents[feed_only]
+    assert poll(site)["retracted"] == 1
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize(
+    "target",
+    ["https://evil.test/changes.csv", f"http://{PROVIDER}/csaf/changes.csv"],
+)
+def test_a_changes_file_redirected_off_its_origin_retracts_nothing(session, poll, target):
+    feed_only = "rolie/rhsa-vex-2099_30001.json"
+    site = RedirectingSite({RHSA: _raw(RHSA[5:]), ALSA: _raw(ALSA[5:])})
+    poll(site)
+
+    site.redirects["/csaf/changes.csv"] = target
+    site.documents[feed_only] = _raw("rhsa-vex-2099_30001.json")
+    result = poll(site)
+    assert (result["status"], result["documents"], result["retracted"]) == ("ok", 1, 0)
+    assert site.strayed == []
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+    assert _row(session, poll, feed_only).last_read_at is not None, "the feed is still read"
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_changes_file_may_redirect_within_its_origin(session, poll):
+    site = RedirectingSite({RHSA: _raw(RHSA[5:]), ALSA: _raw(ALSA[5:])})
+    poll(site)
+    site.redirects["/csaf/changes.csv"] = "/moved/changes.csv"
+    site.files["/moved/changes.csv"] = f'"{ALSA}","2099-01-01T00:00:00Z"\n'.encode()
+    assert poll(site)["retracted"] == 1
+
+
+@pytest.mark.parametrize(
+    ("target", "found"),
+    [("https://cdn.test/metadata.json", True), ("http://cdn.test/metadata.json", False)],
+)
+def test_provider_metadata_may_redirect_to_another_host_only_over_https(target, found):
+    site = RedirectingSite({})
+    site.redirects["/.well-known/csaf/provider-metadata.json"] = target
+    with httpx.Client(transport=httpx.MockTransport(site), follow_redirects=True) as client:
+        if found:
+            assert feeds.discover_csaf_provider(client, METADATA_URL)[1] == site.metadata()
+        else:
+            with pytest.raises(feeds.FeedError, match="non-https"):
+                feeds.discover_csaf_provider(client, METADATA_URL)
+    assert site.strayed == ([target] if found else [])
