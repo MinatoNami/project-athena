@@ -491,6 +491,128 @@ def test_an_answered_finding_is_asked_again_only_for_new_evidence(ingest_session
     assert context["evidence_results"][0]["status"] == "ok"
 
 
+def _follow_up(estate, outcome) -> dict:
+    return {"finding_id": str(estate.finding.id), "evidence_request_id": outcome.request_id}
+
+
+def _answering(monkeypatch, during):
+    prompts: list[str] = []
+
+    def complete_json(**kwargs):
+        prompts.append(kwargs["prompt"])
+        if len(prompts) == 1:
+            during()
+        return _verdict(), SimpleNamespace(prompt_tokens=1, completion_tokens=1, model="fake")
+
+    monkeypatch.setattr(loop, "complete_json", complete_json)
+    return prompts
+
+
+def _answer_of(estate) -> InvestigationRecord:
+    estate.session.refresh(estate.finding)
+    return estate.session.get(InvestigationRecord, estate.finding.investigation_id)
+
+
+@pytestmark_db
+def test_evidence_that_lands_while_the_model_is_thinking_is_still_reinvestigated(
+    ingest_session, monkeypatch
+):
+    from athena.workers.investigate import investigate_finding
+
+    estate = ingest_session
+    outcome = _file(estate)
+    [task] = _tasks(estate)
+    rows = [{"pid": "811", "name": "sshd", "port": "22", "address": "127.0.0.1"}]
+    prompts = _answering(
+        monkeypatch, lambda: _report(estate, task, data={"status": "ok", "rows": rows})
+    )
+
+    assert investigate_finding({"finding_id": str(estate.finding.id)})["status"] == "investigated"
+    first = _answer_of(estate)
+    assert first.consumed_evidence_ids == []
+    first.created_at = datetime.now(UTC) + timedelta(seconds=1)
+    estate.finding.state = "false_positive"
+    estate.session.flush()
+
+    follow_up = _follow_up(estate, outcome)
+    assert investigate_finding(follow_up)["status"] == "investigated"
+    row = estate.session.get(EvidenceRequestRecord, uuid.UUID(outcome.request_id))
+    assert '"sshd"' not in prompts[0] and '"sshd"' in prompts[1]
+    second = _answer_of(estate)
+    assert second.id != first.id
+    assert second.consumed_evidence_ids == [str(row.evidence_id)]
+
+    assert investigate_finding(follow_up)["status"] == "skipped"
+    assert len(prompts) == 2
+
+
+@pytestmark_db
+def test_an_older_overlapping_verdict_does_not_drop_the_evidence_follow_up(
+    ingest_session, monkeypatch
+):
+    from athena.investigation.verdict import Verdict
+    from athena.workers.investigate import _apply, investigate_finding
+
+    estate = ingest_session
+    outcome = _file(estate)
+    [task] = _tasks(estate)
+    _report(estate, task, data={"status": "ok", "rows": []})
+    older = InvestigationRecord(
+        fingerprint=uuid.uuid4().hex,
+        vulnerability_id=estate.finding.vulnerability_id,
+        advisory_revision=1,
+        verdict="applicable",
+        verdict_confidence=0.9,
+        model="older",
+        prompt_hash="h",
+        consumed_evidence_ids=[],
+    )
+    estate.session.add(older)
+    estate.session.flush()
+
+    def older_finishes():
+        _apply(
+            str(estate.finding.id),
+            Verdict(signals={}, verdict="applicable", verdict_confidence=0.9, rationale="r"),
+            model="older",
+            investigation_id=older.id,
+            tokens=0,
+            from_cache=False,
+            advisory_revision=1,
+        )
+
+    prompts = _answering(monkeypatch, older_finishes)
+    assert investigate_finding(_follow_up(estate, outcome))["status"] == "cached"
+    row = estate.session.get(EvidenceRequestRecord, uuid.UUID(outcome.request_id))
+    assert _answer_of(estate).consumed_evidence_ids == [str(row.evidence_id)]
+    assert len(prompts) == 1
+
+
+@pytestmark_db
+def test_a_record_from_before_consumed_evidence_was_kept_is_checked_once_from_the_cache(
+    ingest_session, monkeypatch
+):
+    from athena.workers.investigate import investigate_finding
+
+    estate = ingest_session
+    outcome = _file(estate)
+    [task] = _tasks(estate)
+    _report(estate, task, data={"status": "ok", "rows": []})
+    prompts = _answering(monkeypatch, lambda: None)
+    follow_up = _follow_up(estate, outcome)
+    assert investigate_finding(follow_up)["status"] == "investigated"
+    answer = _answer_of(estate)
+    kept = answer.consumed_evidence_ids
+    answer.consumed_evidence_ids = None
+    estate.session.flush()
+
+    assert investigate_finding(follow_up)["status"] == "cached"
+    assert _answer_of(estate).id == answer.id
+    assert answer.consumed_evidence_ids == kept != []
+    assert investigate_finding(follow_up)["status"] == "skipped"
+    assert len(prompts) == 1
+
+
 @pytestmark_db
 @pytest.mark.parametrize(
     ("succeeded", "data", "error"),
