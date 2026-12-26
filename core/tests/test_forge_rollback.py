@@ -7,6 +7,7 @@ egress proxy, which decides with its own role, as in the compose deployment.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import http.client
@@ -14,6 +15,7 @@ import json
 import pathlib
 import sys
 import threading
+import time
 import uuid
 from datetime import timedelta
 
@@ -79,9 +81,9 @@ def _database_as(monkeypatch, engine):
         yield
 
 
-@pytest.fixture
-def proxy(github, monkeypatch):
-    """A live executor egress proxy whose only upstream is the fake forge."""
+@contextlib.contextmanager
+def _serving(github, monkeypatch, **kwargs):
+    """A live executor egress proxy whose only upstream is the fake forge, and its address."""
     connect = asyncio.open_connection
     forge_port = github.server.server_address[1]
 
@@ -92,17 +94,25 @@ def proxy(github, monkeypatch):
     async def resolver(_host, _port):
         return ["140.82.112.6"]
 
-    monkeypatch.setattr(egress_proxy.asyncio, "open_connection", to_fake)
+    made = executor_egress_proxy(resolver=resolver, **kwargs)
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-    server = asyncio.run_coroutine_threadsafe(
-        executor_egress_proxy(resolver=resolver).start("127.0.0.1", 0), loop
-    ).result(5)
-    yield f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
-    asyncio.run_coroutine_threadsafe(_stop(server), loop).result(5)
-    loop.call_soon_threadsafe(loop.stop)
-    thread.join(5)
+    with monkeypatch.context() as patched:
+        patched.setattr(egress_proxy.asyncio, "open_connection", to_fake)
+        thread.start()
+        server = asyncio.run_coroutine_threadsafe(made.start("127.0.0.1", 0), loop).result(5)
+        try:
+            yield made, f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        finally:
+            asyncio.run_coroutine_threadsafe(_stop(server), loop).result(5)
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(5)
+
+
+@pytest.fixture
+def proxy(github, monkeypatch):
+    with _serving(github, monkeypatch) as (_, address):
+        yield address
 
 
 async def _stop(server) -> None:
@@ -220,8 +230,7 @@ def test_an_approver_rolls_back_an_opened_pull_request_through_the_egress_proxy(
     with engine.connect() as connection:
         reached = connection.execute(
             text(
-                "SELECT DISTINCT host, allowed FROM executor_egress_connection "
-                "WHERE grant_id = :g"
+                "SELECT DISTINCT host, allowed FROM executor_egress_connection WHERE grant_id = :g"
             ),
             {"g": grant},
         ).all()
@@ -274,6 +283,69 @@ def test_a_crashed_rollback_leaves_no_egress_and_is_finished_later(
 
     with _database_as(monkeypatch, role_engines[EXECUTOR_EGRESS]):
         assert [o.record_state for o in executor.watch()] == ["rolled_back"]
+
+
+@pytest.mark.parametrize("outage", ["raises", "hangs"])
+def test_a_live_rollback_tunnel_outlives_its_lease_only_while_the_ledger_confirms_it(
+    engine, role_engines, grant_key, users, github, opened, monkeypatch, outage
+):
+    change, grant = opened
+    lease = 1.0
+    down, asked_while_down, recovered = (threading.Event() for _ in range(3))
+    cut_after = []
+
+    with _serving(github, monkeypatch, grant_poll_interval=0.05, grant_lease=lease) as (
+        made,
+        address,
+    ):
+        confirmed = made.ledger.active_grant
+
+        def active_grant(run_id):
+            if down.is_set():
+                asked_while_down.set()
+                if outage == "raises":
+                    raise ConnectionError("ledger unavailable")
+                recovered.wait(30)
+            return confirmed(run_id)
+
+        made.ledger.active_grant = active_grant
+
+        def hook(stage, _grant):
+            if stage != "rollback_before_finalize":
+                return
+            host, port = address.split(":")
+            token = base64.b64encode(f"{grant}:".encode()).decode()
+            tunnel = http.client.HTTPConnection(host, int(port), timeout=5)
+            tunnel.set_tunnel(
+                "api.github.com", 443, headers={"Proxy-Authorization": f"Basic {token}"}
+            )
+            with contextlib.closing(tunnel):
+                tunnel.connect()
+                tunnel.sock.settimeout(2.5 * lease)
+                with pytest.raises(TimeoutError):
+                    tunnel.sock.recv(1)
+                down.set()
+                failed_at = time.monotonic()
+                tunnel.sock.settimeout(lease + 5)
+                with contextlib.suppress(ConnectionResetError):
+                    assert tunnel.sock.recv(1) == b""
+                cut_after.append(time.monotonic() - failed_at)
+            down.clear()
+            recovered.set()
+
+        executor = _executor(role_engines, grant_key, address, hook=hook)
+        try:
+            with _database_as(monkeypatch, role_engines[EXECUTOR_EGRESS]):
+                executor.run_once()
+            _request_rollback(role_engines, monkeypatch, users, change)
+            with _database_as(monkeypatch, role_engines[EXECUTOR_EGRESS]):
+                outcomes = executor.watch()
+        finally:
+            recovered.set()
+
+    assert [o.record_state for o in outcomes] == ["rolled_back"], outcomes
+    assert asked_while_down.is_set()
+    assert len(cut_after) == 1 and cut_after[0] < lease + 2
 
 
 def test_the_database_marks_a_rollback_only_for_an_accepted_one(role_engines, issue):

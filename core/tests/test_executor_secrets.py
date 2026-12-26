@@ -5,6 +5,8 @@ import base64
 import io
 import json
 import secrets
+import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -629,6 +631,84 @@ def test_an_open_tunnel_is_cut_when_its_grant_stops_applying(
             writer.close()
 
     move("applying")
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("outage", ["raises", "hangs"])
+def test_an_open_tunnel_outlives_its_lease_only_while_the_ledger_confirms_the_grant(
+    engine, signer, people, approver, submitted, egress_as_its_role, outage
+):
+    from athena.scanners.executor_egress import GRANT_LEASE, executor_egress_proxy
+
+    assert 0 < executor_egress_proxy().grant_lease == GRANT_LEASE <= 60
+    lease = 1.0
+    port = _free_port()
+    change = _vendor_change(engine, people["requester"], {"egress": [f"{VENDOR_HOST}:{port}"]})
+    grant = _approve(signer, people, approver, change)
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE approval_grant SET state = 'applying' WHERE id = :id"), {"id": grant}
+        )
+    down = threading.Event()
+    asked_while_down = threading.Event()
+    recovered = threading.Event()
+
+    async def echo(reader, writer):
+        while data := await reader.read(1024):
+            writer.write(data)
+            await writer.drain()
+        writer.close()
+
+    async def resolver(_host, _port):
+        return ["127.0.0.1"]
+
+    async def scenario() -> None:
+        proxy = executor_egress_proxy(
+            resolver=resolver,
+            address_check=lambda address, internal: True,
+            grant_poll_interval=0.05,
+            grant_lease=lease,
+        )
+        confirmed = proxy.ledger.active_grant
+
+        def active_grant(run_id):
+            if down.is_set():
+                asked_while_down.set()
+                if outage == "raises":
+                    raise ConnectionError("ledger unavailable")
+                recovered.wait(30)
+            return confirmed(run_id)
+
+        proxy.ledger.active_grant = active_grant
+        upstream = await asyncio.start_server(echo, "127.0.0.1", port)
+        server = await proxy.start("127.0.0.1", 0)
+        async with upstream, server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            try:
+                token = base64.b64encode(f"{grant}:".encode()).decode()
+                writer.write(
+                    f"CONNECT {VENDOR_HOST}:{port} HTTP/1.1\r\n"
+                    f"Proxy-Authorization: Basic {token}\r\n\r\n".encode()
+                )
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                assert head.startswith(b"HTTP/1.1 200")
+
+                await asyncio.sleep(2.5 * lease)
+                writer.write(b"ping")
+                assert await asyncio.wait_for(reader.readexactly(4), 5) == b"ping"
+
+                down.set()
+                failed_at = time.monotonic()
+                try:
+                    assert await asyncio.wait_for(reader.read(), lease + 5) == b""
+                except ConnectionResetError:
+                    pass
+                assert asked_while_down.is_set()
+                assert time.monotonic() - failed_at < lease + 2
+            finally:
+                recovered.set()
+                writer.close()
+
     asyncio.run(scenario())
 
 
