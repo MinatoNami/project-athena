@@ -18,6 +18,7 @@ from athena.db.models import (
 from athena.intel.ingest import upsert_advisory
 from athena.intel.osv import parse
 from athena.investigation.verdict import Verdict
+from athena.llm.screen import screen
 
 pytestmark = pytest.mark.usefixtures("engine")
 
@@ -212,9 +213,12 @@ def test_a_discarded_cached_verdict_is_reported_as_discarded(worker_session, mon
 
     session, _, notified = worker_session
     finding = _finding(session, state="unmatched")
-    monkeypatch.setattr(
-        investigate, "_load", lambda _id: {"fingerprint": "f" * 64, "advisory_revision": 2}
-    )
+    context = {
+        "fingerprint": "f" * 64,
+        "advisory_revision": 2,
+        "seed_screening": screen({}, source="seed_facts"),
+    }
+    monkeypatch.setattr(investigate, "_load", lambda _id: context)
     monkeypatch.setattr(investigate, "_lookup_cache", lambda _fp: (APPLICABLE, None, "test"))
 
     result = investigate.investigate_finding({"finding_id": str(finding.id)})

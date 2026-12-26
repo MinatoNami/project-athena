@@ -551,6 +551,359 @@ def docker_available():
     )
 
 
+# A systemd that remembers what it was told. How a service behaves is written in its binary as
+# FAULT-<name>, so the earlier and the new one can differ.
+SYSTEMCTL = textwrap.dedent(
+    """\
+    #!/bin/bash
+    sd=/tmp/sd; etc=/etc/systemd/system; wants=$etc/multi-user.target.wants
+    mkdir -p $sd $wants
+    command="$1"; shift
+    units=(); pid_asked=0
+    for arg in "$@"; do
+        case "$arg" in MainPID) pid_asked=1 ;; ActiveState|-*) ;; *) units+=("${arg%.service}") ;; esac
+    done
+    [[ "$command" == show || "$command" == is-enabled ]] || echo "systemctl $command ${units[*]}" >> /tmp/calls
+    on_disk() { cat $etc/athena-*.service $etc/athena-node.service.d/*.conf 2>/dev/null | sha256sum; }
+    fault() { grep -aos "FAULT-[a-z]*" "/usr/local/bin/$1"; }
+    [[ "$command" != daemon-reload ]] || { on_disk > $sd/loaded; exit 0; }
+    code=0
+    for unit in "${units[@]}"; do
+        case "$command" in
+            start|restart)
+                [[ "$(on_disk)" == "$(cat $sd/loaded 2>/dev/null)" ]] || echo "STALE $unit" >> /tmp/calls
+                [[ -f $etc/$unit.service ]] || { echo "no unit $unit" >&2; exit 5; }
+                echo "starting $unit $(grep -aos 'name=[a-z]*' /usr/local/bin/$unit)" >> /tmp/calls
+                fault="$(fault $unit)"
+                [[ "$fault" != FAULT-start ]] || { echo failed > $sd/$unit; exit 1; }
+                [[ "$fault" != FAULT-nobackup ]] || { mv /etc/athena-node/previous-install.*/athena-node /tmp/lost; exit 1; }
+                echo up > $sd/$unit; echo 0 > $sd/$unit.polls
+                case "$fault" in
+                    FAULT-term) kill -TERM $PPID ;;
+                    FAULT-int) kill -INT $PPID ;;
+                    FAULT-hup) kill -HUP $PPID ;;
+                    FAULT-jam) touch $sd/$unit.stuck ;;
+                esac ;;
+            stop) [[ -e $sd/$unit.stuck ]] || echo down > $sd/$unit ;;
+            enable)
+                ln -sf $etc/$unit.service $wants/$unit.service
+                [[ "$(fault $unit)" != FAULT-enable ]] || code=1 ;;
+            disable)
+                [[ -f $etc/$unit.service ]] || exit 1
+                rm -f "/etc/systemd/system/multi-user.target.wants/$unit.service" ;;
+            is-enabled)
+                if [[ "$(readlink $etc/$unit.service)" == /dev/null ]]; then echo masked; code=1
+                elif [[ -L $wants/$unit.service ]]; then echo enabled
+                else echo disabled; code=1; fi ;;
+            show)
+                [[ ! -e $sd/mute ]] || exit 1
+                state=inactive; pid=0
+                if [[ "$(cat $sd/$unit 2>/dev/null)" == up ]]; then
+                    n=$(cat $sd/$unit.polls)
+                    (( ! pid_asked )) || echo $(( n + 1 )) > $sd/$unit.polls
+                    state=active; pid=100
+                    case "$(fault $unit)" in
+                        FAULT-exits|FAULT-jam) (( n < 6 )) || { state=activating; pid=0; } ;;
+                        FAULT-loops) pid=$(( 100 + n / 6 )) ;;
+                        FAULT-never) state=activating; pid=0 ;;
+                    esac
+                elif [[ "$(cat $sd/$unit 2>/dev/null)" == failed ]]; then state=failed
+                fi
+                echo "MainPID=$pid"; echo "ActiveState=$state" ;;
+        esac
+    done
+    exit $code
+    """
+)
+
+
+@unittest.skipUnless(docker_available(), "docker is not running")
+class InstallNodeRollbackTests(unittest.TestCase):
+    """Runs the installer as root in a throwaway container where the new services fail."""
+
+    PREPARE = "cat > /usr/local/bin/systemctl <<'STUB'\n" + SYSTEMCTL + "STUB\n" + textwrap.dedent(
+        """\
+        set -eu
+        printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/sleep
+        chmod 0755 /usr/local/bin/systemctl /usr/local/bin/sleep
+        mkdir -p /etc/systemd/system
+        touch /tmp/calls
+        program() { cat > "/tmp/$1" <<END
+        #!/bin/bash
+        # name=$2
+        echo "$2 $1 \\$1" >> /tmp/calls
+        [[ ! -e "/tmp/refuse-\\$1" ]] || exit 1
+        [[ "\\$1" != enrol ]] || echo '{"id":"$2"}' > "\\$ATHENA_NODE_STATE/node.json"
+        END
+        chmod 0755 "/tmp/$1"; }
+        both() { program agent "$1"; program helper "$1"; chmod 0666 /tmp/calls; echo "key $1" > /tmp/grant.pub; }
+        installer() {
+            local code=0
+            bash /deploy/node/install-node.sh --binary /tmp/agent --skip-verify test "$@" || code=$?
+            echo "exit: $code"
+        }
+        fault() { echo "# FAULT-$2" >> "$1"; }
+        ENROL="--core https://core.example --token t"
+        HELPER="--with-helper --helper-binary /tmp/helper --grant-public-key /tmp/grant.pub"
+        # Everything a restore must bring back: files with owner, mode and time, and the services.
+        snapshot() {
+            find /usr/local/bin/athena-* /etc/systemd/system /etc/athena-* \\( -type f -o -type l \\) \\
+                -exec stat -c '%n %U:%G %a %N' {} + -exec sha256sum {} + 2>/dev/null | sort
+            find /usr/local/bin/athena-* /etc/systemd/system/athena-* /etc/athena-* -type f \\
+                -exec stat -c '%n %Y' {} + 2>/dev/null | sort
+            find /etc/systemd/system/athena-* /etc/athena-* -type d 2>/dev/null | sort
+            for unit in athena-node athena-helper; do
+                echo "$unit $(systemctl is-enabled $unit) $(systemctl show -p ActiveState $unit | tail -n 1)"
+            done
+        }
+        before() { snapshot > /tmp/before; : > /tmp/calls; }
+        after() { snapshot > /tmp/after; diff /tmp/before /tmp/after > /tmp/diff && echo UNCHANGED || cat /tmp/diff; }
+        both new
+        """
+    )
+    # An enrolled host that runs an earlier agent and helper, whose settings an admin has changed.
+    CURRENT = textwrap.dedent(
+        """\
+        both old
+        installer $ENROL $HELPER > /dev/null
+        echo '{"protected_hosts":["10.0.0.1"]}' > /etc/athena-helper/helper.json
+        chmod 0640 /etc/athena-helper/helper.json
+        for file in /etc/systemd/system/athena-{node,helper}.service \\
+            /etc/systemd/system/athena-node.service.d/{docker,helper}.conf; do echo '# earlier' >> $file; done
+        find /etc/athena-* /etc/systemd/system /usr/local/bin/athena-* -type f -exec touch -d 2020-01-01 {} +
+        systemctl daemon-reload
+        both new
+        """
+    )
+    REPORT = textwrap.dedent(
+        """\
+
+        echo "calls:"; cat /tmp/calls
+        echo "identity: $(cat /var/lib/athena-node/node.json 2>/dev/null)"
+        echo "staged: $(ls -d /tmp/tmp.* 2>/dev/null)"
+        echo "backup: $(cd /etc/athena-node 2>/dev/null && stat -c '%n %U %a' previous-install.* 2>/dev/null)"
+        echo "backup holds: $(ls /etc/athena-node/previous-install.* 2>/dev/null | tr '\\n' ' ')"
+        """
+    )
+    FAULTS = {
+        "start": 1, "exits": 1, "loops": 1, "never": 1, "enable": 1,
+        "term": 143, "int": 130, "hup": 129,
+    }
+
+    def run_install(self, script, code=0):
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "docker", "run", "--rm", "--network", "none",
+                "-v", f"{REPO_ROOT / 'deploy'}:/deploy:ro", InstallNodeAsRootTests.IMAGE,
+                "bash", "-c", self.PREPARE + script + "\nset +e\n" + self.REPORT,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertIn(f"exit: {code}\n", result.stdout, result.stdout + result.stderr)
+        self.assertIn("staged: \n", result.stdout)
+        self.assertNotIn("STALE", result.stdout)
+        if "RESTORE FAILED" not in result.stderr:
+            self.assertIn("backup: \n", result.stdout)
+        return result
+
+    def assert_restored(self, result):
+        self.assertIn("UNCHANGED\n", result.stdout, result.stdout + result.stderr)
+        self.assertNotIn("RESTORE FAILED", result.stderr)
+
+    def last_started(self, result, unit):
+        return re.findall(rf"^starting {unit} name=(\w+)$", result.stdout, re.M)[-1]
+
+    def test_an_install_is_enabled_only_after_it_stayed_up(self):
+        for options, units in (("", ["node"]), ("$HELPER", ["node", "helper"])):
+            with self.subTest(units=units):
+                result = self.run_install(f"installer $ENROL {options}; snapshot")
+                calls = result.stdout.split("calls:")[1]
+                for unit in units:
+                    self.assertIn(f"athena-{unit} enabled ActiveState=active", result.stdout)
+                    self.assertIn(f"athena-{unit} is active, version", result.stdout)
+                self.assertLess(calls.rindex("restart"), calls.index("systemctl enable"))
+                self.assertNotIn("systemctl stop", calls)
+                self.assertNotIn(".new", result.stdout)
+
+    def test_an_upgrade_replaces_everything_together(self):
+        result = self.run_install(
+            self.CURRENT + "before; installer $HELPER; after; cat /etc/athena-helper/*"
+        )
+        for unit in ("athena-node", "athena-helper"):
+            self.assertEqual(self.last_started(result, unit), "new")
+        self.assertIn("{}\n", result.stdout)
+        self.assertIn("key new\n", result.stdout)
+        self.assertNotIn("protected_hosts", result.stdout)
+        self.assertIn('identity: {"id":"old"}', result.stdout)
+
+    def test_an_upgrade_that_does_not_stay_up_restores_both_services(self):
+        for failing in ("agent", "helper"):
+            for name, code in self.FAULTS.items():
+                with self.subTest(failing=failing, fault=name):
+                    result = self.run_install(
+                        self.CURRENT + f"fault /tmp/{failing} {name}; before; installer $HELPER; after",
+                        code,
+                    )
+                    self.assert_restored(result)
+                    self.assertIn("running again as before: athena-node athena-helper", result.stderr)
+                    for unit in ("athena-node", "athena-helper"):
+                        self.assertEqual(self.last_started(result, unit), "old")
+                    self.assertNotIn("without --token", result.stderr)
+
+    def test_an_agent_upgrade_never_touches_an_installed_helper(self):
+        result = self.run_install(
+            self.CURRENT + "fault /tmp/agent exits; before; installer; after", 1
+        )
+        self.assert_restored(result)
+        self.assertNotIn("athena-helper", result.stdout.split("calls:")[1])
+
+    def test_a_failure_at_any_file_restores_everything(self):
+        files = (
+            "athena-node", "athena-node.service", "binary-provenance", "docker.conf",
+            "athena-helper", "athena-helper.service", "grant.pub", "helper.json", "helper.conf",
+        )
+        for tool in ("install", "mv"):
+            for name in files:
+                with self.subTest(tool=tool, file=name):
+                    broken = (
+                        f"real=$(command -v {tool}); cp $real /usr/bin/{tool}.real\n"
+                        f"printf '#!/bin/bash\\n[[ \"$*\" != *\"/{name}.new\"* || -e /tmp/broke ]] "
+                        f"|| {{ touch /tmp/broke; exit 1; }}\\nexec {tool}.real \"$@\"\\n' > $real\n"
+                    )
+                    result = self.run_install(
+                        self.CURRENT + broken + "before; installer $HELPER; after", 1
+                    )
+                    self.assert_restored(result)
+                    self.assertNotRegex(result.stdout, r"starting \S+ name=new")
+
+    def test_a_helper_that_refuses_its_configuration_restores_everything(self):
+        result = self.run_install(
+            self.CURRENT + "touch /tmp/refuse-check; before; installer $HELPER; after", 1
+        )
+        self.assertIn("the helper refused its configuration", result.stderr)
+        self.assert_restored(result)
+
+    def test_services_are_put_back_as_they_were(self):
+        setups = {
+            "stopped": "systemctl stop athena-node athena-helper",
+            "disabled": "systemctl disable athena-node athena-helper",
+            "stopped and disabled": "systemctl disable athena-node; systemctl stop athena-node",
+            "masked": "systemctl disable athena-helper; systemctl stop athena-helper; "
+                      "ln -sf /dev/null /etc/systemd/system/athena-helper.service; systemctl daemon-reload",
+        }
+        for name, setup in setups.items():
+            for fault in ("exits", "enable"):
+                with self.subTest(name, fault=fault):
+                    result = self.run_install(
+                        self.CURRENT + f"{setup}\nfault /tmp/helper {fault}\n"
+                        "before; installer $HELPER; after", 1
+                    )
+                    self.assert_restored(result)
+                    if name == "stopped":
+                        self.assertIn("no service was running before", result.stderr)
+                        self.assertNotRegex(result.stdout, r"starting \S+ name=old")
+
+    def test_a_service_that_was_already_crashing_does_not_fail_the_restore(self):
+        result = self.run_install(
+            self.CURRENT + "fault /usr/local/bin/athena-node never; fault /tmp/agent exits\n"
+            "before; installer; after", 1
+        )
+        self.assert_restored(result)
+        self.assertIn("not staying up before this run either: athena-node", result.stderr)
+
+    def test_a_failed_first_install_leaves_only_the_identity(self):
+        for name, code in self.FAULTS.items():
+            with self.subTest(fault=name):
+                result = self.run_install(
+                    f"fault /tmp/helper {name}; before; installer $ENROL $HELPER; after", code
+                )
+                self.assert_restored(result)
+                self.assertIn('identity: {"id":"new"}', result.stdout)
+                self.assertIn("run this again without --token", result.stderr)
+
+    def test_a_first_install_that_cannot_enrol_leaves_nothing(self):
+        result = self.run_install(
+            "touch /tmp/refuse-enrol; before; installer $ENROL $HELPER; after; ls /var/lib", 1
+        )
+        self.assert_restored(result)
+        self.assertIn("identity: \n", result.stdout)
+        self.assertNotIn("without --token", result.stderr)
+        self.assertNotRegex(result.stdout, r"(?m)^athena-node$")
+
+    def test_adding_a_helper_that_fails_leaves_the_agent_as_it_was(self):
+        result = self.run_install(
+            "both old; installer $ENROL > /dev/null; both new; fault /tmp/helper exits\n"
+            "before; installer $HELPER; after", 1
+        )
+        self.assert_restored(result)
+        self.assertEqual(self.last_started(result, "athena-node"), "old")
+
+    def test_a_failed_install_can_be_run_again_without_a_token(self):
+        result = self.run_install(
+            "fault /tmp/agent exits; installer $ENROL; both new; installer; snapshot"
+        )
+        self.assertIn("athena-node enabled ActiveState=active", result.stdout)
+        self.assertEqual(result.stdout.count("agent enrol"), 1)
+
+    def test_a_new_identity_is_kept_when_a_second_enrolment_is_rolled_back(self):
+        result = self.run_install(
+            self.CURRENT + "fault /tmp/agent exits; before; installer $ENROL; after", 1
+        )
+        self.assert_restored(result)
+        self.assertIn('identity: {"id":"new"}', result.stdout)
+        self.assertIn("run this again without --token", result.stderr)
+
+    def test_a_restore_that_fails_says_so_and_keeps_the_backup(self):
+        cases = {
+            "not everything is running that was: athena-node athena-helper":
+                "fault /usr/local/bin/athena-helper loops; fault /tmp/agent exits",
+            "could not restore /usr/local/bin/athena-node": "fault /tmp/agent nobackup",
+            "could not stop athena-node": "fault /tmp/agent jam",
+        }
+        for reason, setup in cases.items():
+            with self.subTest(reason=reason):
+                result = self.run_install(self.CURRENT + setup + "\ninstaller $HELPER", 1)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("RESTORE FAILED", result.stderr)
+                self.assertNotIn("running again as before", result.stderr)
+                self.assertRegex(result.stdout, r"backup: previous-install\.\w+ root 700\n")
+                if "could not restore" not in reason:
+                    self.assertIn(
+                        "backup holds: athena-helper athena-helper.service athena-node "
+                        "athena-node.service binary-provenance docker.conf grant.pub helper.conf "
+                        "helper.json original-paths ",
+                        result.stdout,
+                    )
+
+    def test_a_host_that_cannot_be_restored_is_refused_before_anything_changes(self):
+        setups = {
+            "is a directory": "mv /usr/local/bin/athena-helper /tmp/moved; mkdir /usr/local/bin/athena-helper",
+            "did not say whether athena-node is running": "touch /tmp/sd/mute",
+        }
+        for reason, setup in setups.items():
+            with self.subTest(reason=reason):
+                result = self.run_install(
+                    self.CURRENT + f"{setup}\nbefore; installer $HELPER; after", 1
+                )
+                self.assertIn(reason, result.stderr)
+                self.assert_restored(result)
+                self.assertNotIn("systemctl", result.stdout.split("calls:")[1])
+
+    def test_a_link_at_a_replaced_path_is_restored_and_its_target_kept(self):
+        link = (
+            "mv /usr/local/bin/athena-node /opt/agent; ln -s /opt/agent /usr/local/bin/athena-node\n"
+            "sha256sum /opt/agent > /tmp/sum\n"
+        )
+        result = self.run_install(
+            self.CURRENT + link + "fault /tmp/agent exits; before; installer; after\n"
+            "sha256sum -c /tmp/sum", 1
+        )
+        self.assert_restored(result)
+        self.assertIn("/opt/agent: OK", result.stdout)
+
+
 @unittest.skipUnless(docker_available(), "docker is not running")
 class VerifyAsRootTests(unittest.TestCase):
     """As root, the shared verifier runs only tools that no other account can replace."""
@@ -664,12 +1017,12 @@ class InstallNodeAsRootTests(unittest.TestCase):
     """Runs the installer as root in a throwaway container, with systemd and the agent stubbed."""
 
     IMAGE = "debian:12-slim"
-    PREPARE = textwrap.dedent(
+    PREPARE = "cat > /usr/local/bin/systemctl <<'STUB'\n" + SYSTEMCTL + "STUB\n" + textwrap.dedent(
         """\
         set -eu
-        printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/systemctl
         printf '#!/bin/sh\\nexit 0\\n' > /tmp/agent
-        chmod 0755 /usr/local/bin/systemctl /tmp/agent
+        cp /tmp/agent /usr/local/bin/sleep
+        chmod 0755 /usr/local/bin/systemctl /usr/local/bin/sleep /tmp/agent
         mkdir -p /etc/systemd/system
         printf 'root only\\n' > /etc/victim
         chmod 0600 /etc/victim
