@@ -3,8 +3,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import contextlib
 import pathlib
 import subprocess
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -810,6 +812,71 @@ def test_proxy_cuts_an_active_tunnel_at_expiry_even_if_the_ledger_is_down():
 
     asyncio.run(_open_tunnel(ledger, _chatter, client, timeout=0.3, grant_poll_interval=0.02))
     assert ledger.checks > 2
+
+
+@pytest.mark.parametrize("ending", ["expired", "closed"])
+@pytest.mark.parametrize("slow_step", ["dns", "ledger"])
+def test_a_request_whose_grant_ends_before_the_relay_never_reaches_upstream(slow_step, ending):
+    class SlowLedger(MemoryLedger):
+        def connection_opened(self, **fields):
+            if slow_step == "ledger" and fields["allowed"]:
+                self.dawdle()
+            return super().connection_opened(**fields)
+
+        def dawdle(self):
+            if ending == "closed":
+                (run_id,) = self.runs
+                self.close_run(run_id, exit_code=0, outcome="ok")
+            time.sleep(0.3)
+
+    ledger = SlowLedger()
+    upstream = _Upstream()
+
+    async def resolver(_host, _port):
+        if slow_step == "dns":
+            await asyncio.to_thread(ledger.dawdle)
+        return ["127.0.0.1"]
+
+    async def scenario():
+        upstream_server = await asyncio.start_server(upstream.handle, "127.0.0.1", 0)
+        port = upstream_server.sockets[0].getsockname()[1]
+        run_id = ledger.open_run(
+            EgressAllowlist(purpose="t", destinations=(Destination("upstream.test", port),)),
+            image="img",
+            timeout=0.15 if ending == "expired" else 60,
+        )
+        proxy = EgressProxy(
+            ledger,
+            resolver=resolver,
+            address_check=lambda address, internal: True,
+            grant_poll_interval=0.02,
+        )
+        proxy_server = await proxy.start("127.0.0.1", 0)
+        async with upstream_server, proxy_server:
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", proxy_server.sockets[0].getsockname()[1]
+            )
+            writer.write(
+                f"POST http://upstream.test:{port}/x HTTP/1.1\r\n{_auth(run_id)}\r\n\r\n".encode()
+            )
+            response = b""
+            with contextlib.suppress(ConnectionError):
+                response = await asyncio.wait_for(reader.read(), 5)
+            await asyncio.sleep(0.05)
+            writer.close()
+        assert proxy._watches == {}
+        return response
+
+    response = asyncio.run(scenario())
+    assert upstream.received == b""
+    (connection,) = ledger.connections
+    if slow_step == "dns":
+        assert response.startswith(b"HTTP/1.1 403 ")
+        assert upstream.connections == 0
+        assert connection["allowed"] is False
+    else:
+        assert connection["bytes_up"] == 0
+        assert connection["closed"] is True
 
 
 def test_proxy_drops_a_peer_that_stops_reading():
