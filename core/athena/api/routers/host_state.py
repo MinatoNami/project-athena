@@ -228,12 +228,19 @@ def list_services(
     return _envelope(session, node, "services", items, total, limit, offset)
 
 
-def _change_of(finding) -> dict[str, Any]:
+def _change_of(finding, row: HostFile | None) -> dict[str, Any]:
+    """`observed` is what the finding recorded; `current` is the path's state now, to review.
+
+    `accept_blocked` says why the current state cannot be accepted, or is null when it can.
+    """
     return {
         "finding_id": str(finding.id),
         "path": finding.detail.get("path"),
         "change": finding.detail.get("change"),
         "fields": finding.detail.get("fields", []),
+        "observed": finding.detail.get("observed"),
+        "current": integrity.state_of(row) if row is not None else dict(integrity.MISSING),
+        "accept_blocked": integrity.unverified_content(row),
         "severity": finding.severity,
         "state": finding.state,
         "first_seen": finding.first_seen,
@@ -261,7 +268,19 @@ def list_files(
     view = {"integrity": "files", "pth": "pth", "agent_config": "agent_configs"}[category]
     if node.asset_id is None:
         return {**_empty(session, node, view, limit, offset), "open_changes": []}
-    open_changes = [_change_of(f) for f in integrity.open_changes(session, asset_id=node.asset_id)]
+    findings = integrity.open_changes(session, asset_id=node.asset_id)
+    paths = [f.detail.get("path") for f in findings if isinstance(f.detail.get("path"), str)]
+    present = {
+        row.path: row
+        for row in session.execute(
+            select(HostFile).where(
+                HostFile.asset_id == node.asset_id,
+                HostFile.category == CATEGORY_INTEGRITY,
+                HostFile.path.in_(paths),
+            )
+        ).scalars()
+    }
+    open_changes = [_change_of(f, present.get(f.detail.get("path"))) for f in findings]
     pending = {c["path"] for c in open_changes}
     stmt = select(HostFile).where(HostFile.asset_id == node.asset_id, HostFile.category == category)
     if changed and category == CATEGORY_INTEGRITY:
@@ -298,9 +317,18 @@ def list_files(
     }
 
 
+class ReviewedState(BaseModel):
+    file_type: str | None = Field(default=None, max_length=16)
+    sha256: str | None = Field(default=None, max_length=128)
+    mode: int | None = None
+    uid: int | None = None
+    gid: int | None = None
+
+
 class AcceptBaseline(BaseModel):
     path: str = Field(min_length=1, max_length=MAX_PATH_CHARS)
     reason: str = Field(min_length=3, max_length=500)
+    reviewed: ReviewedState | None = None
 
 
 @router.post("/{node_id}/files/accept")
@@ -319,7 +347,19 @@ def accept_file_baseline(
         path=body.path,
         actor=principal.actor,
         reason=body.reason.strip(),
+        reviewed=body.reviewed.model_dump(exclude_none=True) if body.reviewed else None,
     )
+    if reason := outcome.get("unverified"):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The last collection could not hash this file, so its content cannot be accepted: "
+            f"{reason}",
+        )
+    if outcome.get("conflict"):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The file changed after it was reviewed; reload and review it again",
+        )
     if not outcome["accepted"]:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No watched path or open change there")
     return outcome

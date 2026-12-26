@@ -90,6 +90,7 @@ CREATE TABLE job (
     run_after timestamptz NOT NULL DEFAULT now(),
     started_at timestamptz, finished_at timestamptz,
     attempts int NOT NULL DEFAULT 0, max_attempts int NOT NULL DEFAULT 5,
+    claim_generation bigint NOT NULL DEFAULT 0,  -- fences out stale workers; only ever increases
     last_error text,
     lease_until timestamptz,               -- a dead worker releases its job
     UNIQUE (kind, key)

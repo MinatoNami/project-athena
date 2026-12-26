@@ -5,12 +5,18 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import bindparam, select, update
+from sqlalchemy import bindparam, null, select, update
 from sqlalchemy.orm import Session
 
 from athena.audit import record
 from athena.db.models import Asset, Finding, HostFile
-from athena.findings.kinds import CLOSED_STATES, FindingSpec, Subject, record_finding
+from athena.findings.kinds import (
+    CLOSED_STATES,
+    FindingSpec,
+    Subject,
+    fingerprint,
+    record_finding,
+)
 
 KIND = "misconfiguration"
 KEY_PREFIX = "file-integrity:"
@@ -109,6 +115,32 @@ def _raise(
     return outcome
 
 
+def lock_asset(session: Session, asset_id: uuid.UUID) -> None:
+    """Serialize collection and baseline acceptance on the asset row, which always exists.
+
+    A watched path's own row may be absent, so it cannot be the lock for a file that reappears.
+    The lock is FOR NO KEY UPDATE: each caller has already inserted a scan run, whose foreign key
+    holds KEY SHARE on the asset, and two callers waiting for FOR UPDATE over each other's KEY
+    SHARE would deadlock.
+    """
+    session.execute(
+        select(Asset.id).where(Asset.id == asset_id).with_for_update(key_share=True)
+    ).first()
+
+
+def unverified_content(row: HostFile | None) -> str | None:
+    """Why the row's content cannot be approved: the latest collection did not hash the file.
+
+    The stored digest may be one carried forward from an earlier collection.
+    """
+    if row is None or row.file_type != "file":
+        return None
+    reason = (row.detail or {}).get("hash_error")
+    if reason is None and row.sha256:
+        return None
+    return str(reason or "no hash was reported")
+
+
 def snapshot(session: Session, asset: Asset) -> dict[str, tuple[str, dict | None]]:
     return {
         row.path: (row.file_type, row.baseline)
@@ -130,14 +162,93 @@ def _watched_parent(
     return parent is not None and (parent[1] or {}).get("file_type") == "dir"
 
 
+def _by_urgency(
+    session: Session, *, subject: Subject, changes: list[tuple[str, dict, dict, list[str]]]
+) -> list[tuple[str, dict, dict, list[str]]]:
+    """Order changes so the cap goes to what is not reported yet.
+
+    Changes with no live finding come first, then those whose finding records another state, then
+    plain refreshes. Findings evaluated longest ago lead within a group, so none waits forever.
+    """
+    recorded = {
+        row.fingerprint: row
+        for row in session.execute(
+            select(
+                Finding.fingerprint,
+                Finding.state,
+                Finding.last_evaluated_at,
+                Finding.detail["baseline"].label("baseline"),
+                Finding.detail["observed"].label("observed"),
+            ).where(
+                Finding.kind == KIND,
+                Finding.asset_id == subject.asset_id,
+                Finding.group_key.startswith(GROUP_PREFIX, autoescape=True),
+            )
+        )
+    }
+
+    def order(change: tuple[str, dict, dict, list[str]]) -> tuple[int, float, str]:
+        path, baseline, observed, _ = change
+        finding = recorded.get(fingerprint(KIND, subject, f"{KEY_PREFIX}{path}"))
+        if finding is None or finding.state == "resolved":
+            return (0, 0.0, path)
+        same = finding.baseline == baseline and finding.observed == observed
+        evaluated = finding.last_evaluated_at
+        return (2 if same else 1, evaluated.timestamp() if evaluated else 0.0, path)
+
+    return sorted(changes, key=order)
+
+
+def _hold_missing(
+    session: Session, *, asset: Asset, run_id: uuid.UUID, paths: list[str]
+) -> None:
+    """Keep the rows of files found missing but not reported yet, so their baseline survives.
+
+    Each row becomes an observation of this run that the path is missing.
+    """
+    if not paths:
+        return
+    table = HostFile.__table__
+    now = datetime.now(UTC)
+    held = update(table).where(
+        table.c.asset_id == asset.id,
+        table.c.category == CATEGORY,
+        table.c.path == bindparam("p"),
+    )
+    rows = [{"p": path} for path in paths]
+    connection = session.connection()
+    connection.execute(
+        held.where(table.c.file_type != "missing").values(
+            file_type="missing",
+            previous_sha256=table.c.sha256,
+            sha256=null(),
+            size=null(),
+            mode=null(),
+            uid=null(),
+            gid=null(),
+            mtime=null(),
+            detail={},
+            changed_at=now,
+        ),
+        rows,
+    )
+    connection.execute(held.values(scan_run_id=run_id, observed_at=now), rows)
+
+
 def evaluate(
     session: Session,
     *,
     asset: Asset,
     node_id: uuid.UUID | None,
+    run_id: uuid.UUID,
     rows: list[dict[str, Any]],
     previous: dict[str, tuple[str, dict | None]],
 ) -> dict[str, Any]:
+    """Raise findings for changes against the baselines, at most MAX_FINDINGS_PER_RUN per run.
+
+    Call it before dropping the rows this run did not see: a missing file whose change is over the
+    cap keeps its row, and so its baseline, for the next run.
+    """
     subject = subject_for(asset.id, node_id)
     actor = f"node:{node_id}" if node_id else "system:host-state"
     current = {row["path"]: row for row in rows}
@@ -187,7 +298,20 @@ def evaluate(
             baselines,
         )
 
-    changes.sort(key=lambda change: change[0])
+    if len(changes) > MAX_FINDINGS_PER_RUN:
+        changes = _by_urgency(session, subject=subject, changes=changes)
+    else:
+        changes.sort(key=lambda change: change[0])
+    _hold_missing(
+        session,
+        asset=asset,
+        run_id=run_id,
+        paths=[
+            path
+            for path, _, _, _ in changes[MAX_FINDINGS_PER_RUN:]
+            if path not in current
+        ],
+    )
     outcomes: dict[str, int] = {}
     for path, baseline, observed, fields in changes[:MAX_FINDINGS_PER_RUN]:
         outcome = _raise(
@@ -224,9 +348,23 @@ def open_changes(session: Session, *, asset_id: uuid.UUID, limit: int = 500) -> 
 
 
 def accept_baseline(
-    session: Session, *, asset_id: uuid.UUID, path: str, actor: str, reason: str
+    session: Session,
+    *,
+    asset_id: uuid.UUID,
+    path: str,
+    actor: str,
+    reason: str,
+    reviewed: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    """Accept the latest observation of a path, but only if it is the state that was reviewed.
+
+    `reviewed` is the state the operator was shown. When the row has been updated since,
+    nothing changes and the result carries `conflict`. When the latest collection could not hash
+    the file, nobody can have reviewed its content: nothing changes and the result carries
+    `unverified` with the reason.
+    """
     now = datetime.now(UTC)
+    lock_asset(session, asset_id)
     row = session.execute(
         select(HostFile)
         .where(
@@ -251,9 +389,17 @@ def accept_baseline(
     if row is None and not findings:
         return {"accepted": False}
 
-    baseline = state_of(row) if row is not None else None
+    if unverified := unverified_content(row):
+        return {"accepted": False, "unverified": unverified}
+
+    # A path with no row is one collection found missing; that is a state to review too.
+    baseline = state_of(row) if row is not None else dict(MISSING)
+    if reviewed is None or state_of(reviewed) != baseline:
+        return {"accepted": False, "conflict": True}
     if row is not None:
         row.baseline = baseline
+    else:
+        baseline = None
     for finding in findings:
         finding.state = "resolved"
         finding.state_changed_at = now

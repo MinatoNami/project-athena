@@ -205,15 +205,6 @@ def parse(stdout: str, *, checkout: str) -> list[CodeObservation]:
     return out
 
 
-def _dedupe_keys(obs: CodeObservation) -> set[tuple[str, ...]]:
-    keys: set[tuple[str, ...]] = {
-        ("loose", obs.rule_id, obs.path, _entropy_key(obs.detail.get("entropy")))
-    }
-    if hashed := obs.detail.get("secret_hash"):
-        keys.add(("hash", obs.rule_id, hashed))
-    return keys
-
-
 def _history_key(rule: str, path: str, entry: dict[str, Any]) -> tuple[str, ...]:
     value = _secret_value(entry)
     if value is not None:
@@ -233,9 +224,16 @@ def _occurrence(entry: dict[str, Any], path: str) -> dict[str, Any]:
 def parse_history(
     stdout: str, *, checkout: str, working_tree: Iterable[CodeObservation] = ()
 ) -> list[CodeObservation]:
-    known: set[tuple[str, ...]] = set()
+    known_hashes: set[tuple[str, ...]] = set()
+    known_loose: set[tuple[str, ...]] = set()
+    redacted_loose: set[tuple[str, ...]] = set()
     for obs in working_tree:
-        known |= _dedupe_keys(obs)
+        loose = ("loose", obs.rule_id, obs.path, _entropy_key(obs.detail.get("entropy")))
+        known_loose.add(loose)
+        if hashed := obs.detail.get("secret_hash"):
+            known_hashes.add(("hash", obs.rule_id, hashed))
+        else:
+            redacted_loose.add(loose)
 
     groups: dict[tuple[str, ...], list[tuple[dict[str, Any], str]]] = defaultdict(list)
     for entry in _report(stdout):
@@ -245,7 +243,9 @@ def parse_history(
         path = _relative(str(entry.get("File") or ""), checkout)
         key = _history_key(rule, path, entry)
         loose = ("loose", rule, path, _entropy_key(entry.get("Entropy")))
-        if key in known or loose in known:
+        # Equal entropy does not make two secrets equal, so rule, path and entropy decide only when
+        # one side has no hash to compare.
+        if key in known_hashes or loose in (redacted_loose if key[0] == "hash" else known_loose):
             continue
         groups[key].append((entry, path))
 
@@ -255,9 +255,9 @@ def parse_history(
         first, path = hits[0]
         rule = key[1]
         commit = str(first.get("Commit"))
-        identity = _sha(
-            f"secret-history:{rule}:{path}:{commit}:{_entropy_key(first.get('Entropy'))}"
-        )
+        source = f"secret-history:{rule}:{path}:{commit}:{_entropy_key(first.get('Entropy'))}"
+        # Two secrets can enter in one commit, file and entropy; only the hash tells them apart.
+        identity = _sha(f"{source}:{key[2]}" if key[0] == "hash" else source)
         out.append(
             CodeObservation(
                 kind="secret",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 
+import pytest
 from sqlalchemy import select
 
 from athena.nodes import host_state, integrity
@@ -85,6 +86,13 @@ def _audits(session, action):
     from athena.db.models import AuditEvent
 
     return session.execute(select(AuditEvent).where(AuditEvent.action == action)).scalars().all()
+
+
+def _reviewed(entry):
+    return {
+        "file_type": entry["type"],
+        **{k: entry[k] for k in ("sha256", "mode", "uid", "gid")},
+    }
 
 
 def _baseline(session, host, path):
@@ -202,7 +210,8 @@ def test_accepting_a_change_makes_it_the_baseline_and_a_later_change_regresses(s
     _collect(session, host, node, _file("/etc/hosts", "b"))
 
     accepted = integrity.accept_baseline(
-        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit"
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit",
+        reviewed=_reviewed(_file("/etc/hosts", "b")),
     )
     session.flush()
     assert accepted["accepted"] and accepted["resolved"] == 1
@@ -223,6 +232,33 @@ def test_accepting_a_change_makes_it_the_baseline_and_a_later_change_regresses(s
     assert _findings(session, host)["/etc/hosts"].state == "regressed"
 
 
+def test_accepting_a_state_that_changed_after_review_is_refused(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    _collect(session, host, node, _file("/etc/hosts", "b"))
+    reviewed = _reviewed(_file("/etc/hosts", "b"))
+    _collect(session, host, node, _file("/etc/hosts", "evil"))
+    before = _baseline(session, host, "/etc/hosts")
+
+    refused = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit",
+        reviewed=reviewed,
+    )
+    unreviewed = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned edit",
+        reviewed=None,
+    )
+    session.flush()
+    assert refused == unreviewed == {"accepted": False, "conflict": True}
+    assert _baseline(session, host, "/etc/hosts") == before
+    assert _findings(session, host)["/etc/hosts"].state == "discovered"
+    assert not [
+        a
+        for a in _audits(session, "FILE_INTEGRITY_BASELINE_ACCEPTED")
+        if a.subject == f"asset:{host.id}"
+    ]
+
+
 def test_a_reverted_file_keeps_its_finding_open_until_someone_accepts_it(session):
     host, node = _host_and_node(session)
     _collect(session, host, node, _file("/etc/hosts", "a"))
@@ -232,18 +268,75 @@ def test_a_reverted_file_keeps_its_finding_open_until_someone_accepts_it(session
     assert _findings(session, host)["/etc/hosts"].state == "discovered"
 
 
+def test_a_reverted_file_can_be_accepted_as_its_current_state(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    _collect(session, host, node, _file("/etc/hosts", "b"))
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+
+    stale = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned",
+        reviewed=_reviewed(_file("/etc/hosts", "b")),
+    )
+    assert stale == {"accepted": False, "conflict": True}
+    accepted = integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="planned",
+        reviewed=_reviewed(_file("/etc/hosts", "a")),
+    )
+    assert accepted["accepted"] is True and accepted["resolved"] == 1
+
+
+def test_collection_and_acceptance_serialize_on_the_asset_row(session, monkeypatch):
+    host, node = _host_and_node(session)
+    locked: list[str] = []
+    real = integrity.lock_asset
+    monkeypatch.setattr(
+        integrity, "lock_asset", lambda s, asset_id: (locked.append("lock"), real(s, asset_id))
+    )
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    integrity.accept_baseline(
+        session, asset_id=host.id, path="/etc/hosts", actor="user:test", reason="x",
+        reviewed=None,
+    )
+    assert locked == ["lock", "lock"]
+
+
 def test_accepting_a_disappeared_file_resolves_its_finding(session):
     host, node = _host_and_node(session)
     _collect(session, host, node, _dir("/etc/cron.d"), _file("/etc/cron.d/job"))
     _collect(session, host, node, _dir("/etc/cron.d"))
     outcome = integrity.accept_baseline(
-        session, asset_id=host.id, path="/etc/cron.d/job", actor="user:test", reason="removed"
+        session, asset_id=host.id, path="/etc/cron.d/job", actor="user:test", reason="removed",
+        reviewed={"file_type": "missing"},
     )
     assert outcome == {"accepted": True, "baseline": None, "resolved": 1}
     nothing = integrity.accept_baseline(
-        session, asset_id=host.id, path="/etc/never", actor="user:test", reason="x"
+        session, asset_id=host.id, path="/etc/never", actor="user:test", reason="x",
+        reviewed=None,
     )
     assert nothing == {"accepted": False}
+
+
+def test_accepting_a_file_that_was_reviewed_present_but_has_since_disappeared_is_refused(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _dir("/etc/cron.d"), _file("/etc/cron.d/job", "a"))
+    _collect(session, host, node, _dir("/etc/cron.d"), _file("/etc/cron.d/job", "b"))
+    reviewed = _reviewed(_file("/etc/cron.d/job", "b"))
+    _collect(session, host, node, _dir("/etc/cron.d"))
+
+    for stale in (reviewed, None):
+        refused = integrity.accept_baseline(
+            session, asset_id=host.id, path="/etc/cron.d/job", actor="user:test",
+            reason="planned edit", reviewed=stale,
+        )
+        assert refused == {"accepted": False, "conflict": True}
+    session.flush()
+    assert _findings(session, host)["/etc/cron.d/job"].state != "resolved"
+    assert not [
+        a
+        for a in _audits(session, "FILE_INTEGRITY_BASELINE_ACCEPTED")
+        if a.subject == f"asset:{host.id}"
+    ]
 
 
 def test_findings_per_run_are_capped(session, monkeypatch):
@@ -254,6 +347,97 @@ def test_findings_per_run_are_capped(session, monkeypatch):
     outcome = _collect(session, host, node, *(_file(p, "b") for p in paths))
     assert outcome["integrity_changes"] == 5 and outcome["integrity_findings_capped"]
     assert len(_findings(session, host)) == 2
+
+
+def _paths(session, host):
+    from athena.db.models import HostFile
+
+    return set(
+        session.execute(select(HostFile.path).where(HostFile.asset_id == host.id)).scalars()
+    )
+
+
+def test_every_change_past_the_cap_is_reported_over_successive_scans(session):
+    host, node = _host_and_node(session)
+    cap = integrity.MAX_FINDINGS_PER_RUN
+    kept = [f"/etc/d/f{i:03}" for i in range(cap + 1)]
+    gone = ["/etc/d/y-gone", "/etc/d/z-gone"]
+    root = _dir("/etc/d")
+    _collect(session, host, node, root, *(_file(p, "a") for p in kept + gone))
+
+    changed = [root, *(_file(p, "b") for p in kept)]
+    first = _collect(session, host, node, *changed)
+    assert first["integrity_changes"] == cap + 3 and first["integrity_findings_capped"]
+    assert first["integrity_findings"] == {"created": cap}
+    assert first["removed"] == 0
+    assert _baseline(session, host, gone[0])["sha256"] == _sha("a")
+
+    second = _collect(session, host, node, *changed)
+    assert second["integrity_findings"] == {"created": 3, "refreshed": cap - 3}
+    findings = _findings(session, host)
+    assert set(findings) == {*kept, *gone}
+    for path in gone:
+        assert findings[path].detail["change"] == "disappeared"
+        assert findings[path].detail["baseline"]["sha256"] == _sha("a")
+    assert second["removed"] == 2 and _paths(session, host) == {"/etc/d", *kept}
+
+    third = _collect(session, host, node, *changed)
+    assert third["integrity_findings"] == {"refreshed": cap}
+
+
+def test_a_held_missing_file_is_compared_with_its_baseline_when_it_returns(session, monkeypatch):
+    monkeypatch.setattr(integrity, "MAX_FINDINGS_PER_RUN", 1)
+    host, node = _host_and_node(session)
+    root, a = _dir("/etc/d"), _file("/etc/d/a", "1")
+    _collect(session, host, node, root, a, _file("/etc/d/x", "1"), _file("/etc/d/y", "1"))
+    _collect(session, host, node, root, _file("/etc/d/a", "2"))
+    assert {"/etc/d/x", "/etc/d/y"} <= _paths(session, host)
+
+    outcome = _collect(session, host, node, root, a, _file("/etc/d/x", "1"),
+                       _file("/etc/d/y", "2"))
+    assert outcome["integrity_changes"] == 1
+    finding = _findings(session, host)["/etc/d/y"]
+    assert finding.detail["change"] == "modified"
+    assert finding.detail["baseline"]["sha256"] == _sha("1")
+
+
+def test_an_outdated_finding_past_the_cap_is_updated_and_can_be_accepted_as_missing(
+    session, monkeypatch
+):
+    host, node = _host_and_node(session)
+    root = _dir("/etc/d")
+    names = ("/etc/d/a", "/etc/d/b", "/etc/d/c")
+    _collect(session, host, node, root, *(_file(p, "1") for p in names))
+    _collect(session, host, node, root, *(_file(p, "2") for p in names))
+    monkeypatch.setattr(integrity, "MAX_FINDINGS_PER_RUN", 1)
+
+    # a stays as recorded, b and c disappear: both updates outrank the refresh of a.
+    _collect(session, host, node, root, _file("/etc/d/a", "2"))
+    changes = {p: f.detail["change"] for p, f in _findings(session, host).items()}
+    assert changes == {names[0]: "modified", names[1]: "disappeared", names[2]: "modified"}
+
+    # c is held as missing, so that is the state an operator reviews and accepts.
+    accepted = integrity.accept_baseline(
+        session, asset_id=host.id, path=names[2], actor="user:x", reason="gone",
+        reviewed={"file_type": "missing"},
+    )
+    assert accepted["accepted"] and accepted["resolved"] == 1
+    session.flush()
+    _collect(session, host, node, root, _file("/etc/d/a", "2"))
+    assert _paths(session, host) == {"/etc/d", names[0]}
+    assert _findings(session, host)[names[2]].state == "resolved"
+
+
+def test_findings_that_keep_changing_do_not_starve_one_another(session, monkeypatch):
+    host, node = _host_and_node(session)
+    names = ("/etc/a", "/etc/b", "/etc/c")
+    _collect(session, host, node, *(_file(p, "0") for p in names))
+    _collect(session, host, node, *(_file(p, "1") for p in names))
+    monkeypatch.setattr(integrity, "MAX_FINDINGS_PER_RUN", 1)
+    for turn in "234":
+        _collect(session, host, node, *(_file(p, turn) for p in names))
+    recorded = {f.detail["observed"]["sha256"] for f in _findings(session, host).values()}
+    assert recorded == {_sha(turn) for turn in "234"}
 
 
 def test_ingest_raises_integrity_findings_against_the_reporting_node(session, monkeypatch):
@@ -298,3 +482,135 @@ def test_ingest_raises_integrity_findings_against_the_reporting_node(session, mo
     assert outcome["integrity_findings"] == {"created": 1}
     (finding,) = _findings(session, host).values()
     assert finding.node_id == node.id and finding.asset_id == host.id
+
+
+def _accept(session, host, path, reviewed):
+    return integrity.accept_baseline(
+        session, asset_id=host.id, path=path, actor="user:test", reason="planned edit",
+        reviewed=reviewed,
+    )
+
+
+def _unhashed(path, **extra):
+    return _file(path, sha256="", **extra)
+
+
+@pytest.mark.parametrize("hash_error", [{"hash_error": "permission denied"}, {}])
+@pytest.mark.parametrize("metadata", [{}, {"mode": 0o600}])
+def test_a_file_the_last_collection_could_not_hash_cannot_be_accepted(
+    session, hash_error, metadata
+):
+    from athena.db.models import HostFile
+
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/hosts", "a"))
+    _collect(session, host, node, _file("/etc/hosts", "b"))
+    before = _baseline(session, host, "/etc/hosts")
+    _collect(session, host, node, _unhashed("/etc/hosts", **metadata, **hash_error))
+
+    row = session.get(
+        HostFile, (host.id, "integrity", "/etc/hosts"), populate_existing=True
+    )
+    assert row.sha256 == (None if metadata else _sha("b")), "carried forward unless it changed"
+    for reviewed in (integrity.state_of(row), _reviewed(_file("/etc/hosts", "b")), None):
+        refused = _accept(session, host, "/etc/hosts", reviewed)
+        reason = hash_error.get("hash_error", "no hash was reported")
+        assert refused == {"accepted": False, "unverified": reason}
+    session.flush()
+    assert _baseline(session, host, "/etc/hosts") == before
+    assert _findings(session, host)["/etc/hosts"].state == "discovered"
+    assert not [
+        a
+        for a in _audits(session, "FILE_INTEGRITY_BASELINE_ACCEPTED")
+        if a.subject == f"asset:{host.id}"
+    ]
+
+    _collect(session, host, node, _file("/etc/hosts", "evil", **metadata))
+    assert _baseline(session, host, "/etc/hosts") == before, "never filled from an unreviewed hash"
+    assert _findings(session, host)["/etc/hosts"].state == "discovered"
+    hashed = _reviewed(_file("/etc/hosts", "evil", **metadata))
+    assert _accept(session, host, "/etc/hosts", hashed)["accepted"]
+
+
+def test_a_change_that_leaves_no_file_content_can_still_be_accepted(session):
+    host, node = _host_and_node(session)
+    _collect(session, host, node, _file("/etc/link", "a"))
+    link = {**_file("/etc/link"), "type": "symlink", "sha256": ""}
+    _collect(session, host, node, link)
+    reviewed = {k: v for k, v in _reviewed(link).items() if k != "sha256"}
+    assert _accept(session, host, "/etc/link", reviewed)["accepted"]
+
+
+def test_two_collections_that_both_started_a_scan_do_not_deadlock(engine):
+    """Both transactions hold KEY SHARE on the asset from their scan run before either locks it."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import delete, text
+    from sqlalchemy.orm import Session
+
+    from athena.db.models import Asset, HostFile, Node, ScanRun
+    from athena.inventory.service import finish_scan, start_scan
+
+    with Session(engine) as setup:
+        host, node = _host_and_node(setup)
+        asset_id, node_id = host.id, node.id
+        setup.commit()
+
+    first, second = Session(engine), Session(engine)
+    try:
+        started = []
+        for s in (first, second):
+            s.execute(text("SET LOCAL deadlock_timeout = '200ms'"))
+            s.execute(text("SET LOCAL lock_timeout = '20s'"))
+            asset = s.get(Asset, asset_id)
+            started.append(
+                (s, asset, start_scan(s, asset=asset, kind="host", tool="athena-node/test"))
+            )
+
+        def collect(session, asset, run):
+            outcome = host_state.file_integrity(
+                session,
+                asset=asset,
+                run=run,
+                data={"roots": ["/etc"], "entries": [_file("/etc/hosts")], "errors": []},
+                node_id=node_id,
+            )
+            finish_scan(session, run, status="succeeded", stats={})
+            session.commit()
+            return outcome["complete"]
+
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(collect, *args) for args in started]
+            assert [f.result(timeout=30) for f in futures] == [True, True]
+    finally:
+        first.close()
+        second.close()
+        with Session(engine) as cleanup:
+            for model in (HostFile, ScanRun, Node):
+                cleanup.execute(delete(model).where(model.asset_id == asset_id))
+            cleanup.execute(delete(Asset).where(Asset.id == asset_id))
+            cleanup.commit()
+
+
+def test_a_collection_still_waits_for_a_baseline_acceptance(engine):
+    from sqlalchemy import delete, text
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import Session
+
+    from athena.db.models import Asset, Node
+
+    with Session(engine) as setup:
+        host, _ = _host_and_node(setup)
+        asset_id = host.id
+        setup.commit()
+    try:
+        with Session(engine) as holder, Session(engine) as waiter:
+            integrity.lock_asset(holder, asset_id)
+            waiter.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            with pytest.raises(OperationalError, match="lock timeout"):
+                integrity.lock_asset(waiter, asset_id)
+    finally:
+        with Session(engine) as cleanup:
+            cleanup.execute(delete(Node).where(Node.asset_id == asset_id))
+            cleanup.execute(delete(Asset).where(Asset.id == asset_id))
+            cleanup.commit()

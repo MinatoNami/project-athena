@@ -73,9 +73,10 @@ _CLAIM_SQL = """
          LIMIT 1
     )
     UPDATE job SET
-        started_at  = COALESCE(started_at, now()),
-        attempts    = attempts + 1,
-        lease_until = now() + make_interval(secs => :lease)
+        started_at       = COALESCE(started_at, now()),
+        attempts         = attempts + 1,
+        claim_generation = claim_generation + 1,
+        lease_until      = now() + make_interval(secs => :lease)
      WHERE id IN (SELECT id FROM candidate)
     RETURNING id
 """
@@ -96,21 +97,36 @@ def claim(session: Session, *, kinds: list[str] | None = None) -> Job | None:
     return session.get(Job, row.id)
 
 
-def renew(session: Session, *, job_id: int, attempt: int) -> bool:
+def renew(session: Session, *, job_id: int, generation: int) -> bool:
     row = session.execute(
         text(
             """
             UPDATE job SET lease_until = now() + make_interval(secs => :lease)
-             WHERE id = :id AND attempts = :attempt AND finished_at IS NULL
+             WHERE id = :id AND claim_generation = :generation AND finished_at IS NULL
             RETURNING id
             """
         ),
-        {"id": job_id, "attempt": attempt, "lease": get_settings().job_lease_seconds},
+        {"id": job_id, "generation": generation, "lease": get_settings().job_lease_seconds},
     ).first()
     return row is not None
 
 
-def release(session: Session, *, job_id: int, attempt: int, delay_seconds: int) -> bool:
+def holds_claim(session: Session, *, job_id: int | str, generation: int) -> bool:
+    """Whether this claim still owns the job, which then stays put until the caller commits."""
+    row = session.execute(
+        text(
+            """
+            SELECT 1 FROM job
+             WHERE id = :id AND claim_generation = :generation AND finished_at IS NULL
+               FOR SHARE
+            """
+        ),
+        {"id": job_id, "generation": generation},
+    ).first()
+    return row is not None
+
+
+def release(session: Session, *, job_id: int, generation: int, delay_seconds: int) -> bool:
     row = session.execute(
         text(
             """
@@ -118,11 +134,11 @@ def release(session: Session, *, job_id: int, attempt: int, delay_seconds: int) 
                 attempts    = GREATEST(0, attempts - 1),
                 lease_until = NULL,
                 run_after   = now() + make_interval(secs => :delay)
-             WHERE id = :id AND attempts = :attempt AND finished_at IS NULL
+             WHERE id = :id AND claim_generation = :generation AND finished_at IS NULL
             RETURNING id
             """
         ),
-        {"id": job_id, "attempt": attempt, "delay": delay_seconds},
+        {"id": job_id, "generation": generation, "delay": delay_seconds},
     ).first()
     return row is not None
 
@@ -134,15 +150,15 @@ def finish(
     succeeded: bool,
     result: dict[str, Any] | None = None,
     error: str | None = None,
-    attempt: int | None = None,
+    generation: int | None = None,
 ) -> bool:
     current = session.execute(
-        text("SELECT finished_at, attempts FROM job WHERE id = :id FOR UPDATE"),
+        text("SELECT finished_at, claim_generation FROM job WHERE id = :id FOR UPDATE"),
         {"id": job.id},
     ).first()
     if current is None or current[0] is not None:
         return False
-    if attempt is not None and current[1] != attempt:
+    if generation is not None and current[1] != generation:
         return False
     if succeeded or job.attempts >= job.max_attempts:
         job.finished_at = datetime.now(UTC)

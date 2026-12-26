@@ -154,6 +154,42 @@ def test_symlinks_are_not_created_so_nothing_is_written_through_one(tmp_path):
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.parametrize("entry", [("symlink", "/opt/x"), "chr", "blk", "fifo"])
+@pytest.mark.parametrize("lower", ["file", "directory", "parent"])
+def test_an_entry_that_is_not_created_still_replaces_the_lower_layer(tmp_path, entry, lower):
+    base = {
+        "file": [("app/lib", b"import os\n")],
+        "directory": [("app/lib/a.pth", b"import os\n"), ("app/lib/deep/b.pth", b"import os\n")],
+        "parent": [("app", b"import os\n")],
+    }[lower]
+    result, root = _run(
+        tmp_path, [_layer([*base, ("app2/keep.txt", b"k")]), _layer([("app/lib", entry)])]
+    )
+    assert result.complete
+    assert not (root / "app/lib").exists() and not (root / "app/lib").is_symlink()
+    assert [p.name for p in root.rglob("*") if p.is_file()] == ["keep.txt"]
+    assert result.replaced == (0 if lower == "parent" else 1)
+    assert result.summary()["replaced"] == result.replaced
+
+
+def test_a_file_written_after_the_symlink_it_replaces_is_kept(tmp_path):
+    layers = [
+        _layer([("lib/old.pth", b"old")]),
+        _layer([("lib", ("symlink", "usr/lib"))]),
+        _layer([("lib", "dir"), ("lib/new.pth", b"new")]),
+    ]
+    result, root = _run(tmp_path, layers)
+    assert result.complete and result.replaced == 1
+    assert [p.name for p in (root / "lib").iterdir()] == ["new.pth"]
+
+
+def test_a_hard_link_to_a_replaced_file_does_not_copy_the_lower_layer(tmp_path):
+    top = _layer([("a.pth", ("symlink", "b")), ("c.pth", ("hardlink", "a.pth"))])
+    result, root = _run(tmp_path, [_layer([("a.pth", b"import os\n")]), top])
+    assert not (root / "c.pth").exists()
+    assert not result.complete and result.reason == "hard link to a missing file"
+
+
 def test_hard_links_are_copied_inside_the_root_and_refused_outside_it(tmp_path):
     layer = _layer(
         [

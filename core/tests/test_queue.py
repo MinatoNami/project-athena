@@ -105,7 +105,7 @@ def test_one_kind_cannot_occupy_every_worker_slot(session, monkeypatch):
     assert nxt.kind == "system.echo", f"expected the starved kind, got {nxt.kind}"
 
 
-def test_renew_extends_the_lease_of_the_current_attempt(session):
+def test_renew_extends_the_lease_of_the_current_claim(session):
     from sqlalchemy import text
 
     from athena.queue import renew
@@ -119,7 +119,7 @@ def test_renew_extends_the_lease_of_the_current_attempt(session):
     )
     session.commit()
 
-    assert renew(session, job_id=job.id, attempt=job.attempts) is True
+    assert renew(session, job_id=job.id, generation=job.claim_generation) is True
     session.commit()
     session.refresh(job)
     remaining = session.execute(
@@ -129,17 +129,17 @@ def test_renew_extends_the_lease_of_the_current_attempt(session):
     assert remaining > 60
 
 
-def test_renew_refuses_once_another_attempt_holds_the_job(session):
+def test_renew_refuses_once_another_claim_holds_the_job(session):
     from athena.queue import renew
 
     enqueue(session, kind="system.lease_probe", key=f"renew-stale-{uuid.uuid4()}")
     session.commit()
     job = claim(session, kinds=["system.lease_probe"])
-    stale = job.attempts
-    job.attempts = stale + 1
+    stale = job.claim_generation
+    job.claim_generation = stale + 1
     session.commit()
 
-    assert renew(session, job_id=job.id, attempt=stale) is False
+    assert renew(session, job_id=job.id, generation=stale) is False
 
 
 def test_renew_refuses_a_finished_job(session):
@@ -148,21 +148,21 @@ def test_renew_refuses_a_finished_job(session):
     enqueue(session, kind="system.lease_probe", key=f"renew-done-{uuid.uuid4()}")
     session.commit()
     job = claim(session, kinds=["system.lease_probe"])
-    assert finish(session, job, succeeded=True, attempt=job.attempts) is True
+    assert finish(session, job, succeeded=True, generation=job.claim_generation) is True
     session.commit()
 
-    assert renew(session, job_id=job.id, attempt=job.attempts) is False
+    assert renew(session, job_id=job.id, generation=job.claim_generation) is False
 
 
-def test_finish_from_a_stale_attempt_leaves_the_job_alone(session):
+def test_finish_from_a_stale_claim_leaves_the_job_alone(session):
     enqueue(session, kind="system.lease_probe", key=f"stale-finish-{uuid.uuid4()}")
     session.commit()
     job = claim(session, kinds=["system.lease_probe"])
-    stale = job.attempts
-    job.attempts = stale + 1
+    stale = job.claim_generation
+    job.claim_generation = stale + 1
     session.commit()
 
-    assert finish(session, job, succeeded=True, result={"from": "stale"}, attempt=stale) is False
+    assert finish(session, job, succeeded=True, result={"from": "stale"}, generation=stale) is False
     session.commit()
     session.refresh(job)
     assert job.finished_at is None and job.result is None
@@ -222,14 +222,14 @@ def _claimed_with_expired_lease(session, kind):
     return job.id
 
 
-def test_release_returns_only_the_current_unfinished_attempt(session):
+def test_release_returns_only_the_current_unfinished_claim(session):
     from athena.db.models import Job
     from athena.queue import release
 
     job_id = _claimed_with_expired_lease(session, "system.release_probe")
 
-    assert release(session, job_id=job_id, attempt=2, delay_seconds=30) is False
-    assert release(session, job_id=job_id, attempt=1, delay_seconds=30) is True
+    assert release(session, job_id=job_id, generation=2, delay_seconds=30) is False
+    assert release(session, job_id=job_id, generation=1, delay_seconds=30) is True
     session.commit()
     session.expire_all()
     job = session.get(Job, job_id)
@@ -237,7 +237,7 @@ def test_release_returns_only_the_current_unfinished_attempt(session):
 
     finish(session, job, succeeded=True)
     session.commit()
-    assert release(session, job_id=job_id, attempt=0, delay_seconds=30) is False
+    assert release(session, job_id=job_id, generation=1, delay_seconds=30) is False
 
 
 def test_a_halted_attempt_cannot_undo_a_reclaim_that_commits_while_it_releases(
@@ -290,5 +290,73 @@ def test_a_halted_attempt_cannot_undo_a_reclaim_that_commits_while_it_releases(
     assert job.attempts == 2
     assert job.lease_until == lease
     assert job.finished_at is None
-    finish(session, job, succeeded=True, attempt=2)
+    finish(session, job, succeeded=True, generation=2)
     session.commit()
+
+
+def test_a_stale_claim_cannot_touch_a_job_that_a_halt_handed_back(session, monkeypatch):
+    import threading
+
+    from sqlalchemy import text
+
+    from athena.config import get_settings
+    from athena.control import Halted
+    from athena.db.models import Job
+    from athena.workers import worker
+
+    monkeypatch.setattr(get_settings(), "job_lease_seconds", 3, raising=False)
+    kind = "system.reused_attempt_probe"
+    job_id = enqueue(session, kind=kind, key=f"reused-{uuid.uuid4()}").id
+    session.commit()
+
+    started, wake, renewed, complete = (threading.Event() for _ in range(4))
+    renewals = []
+    real_renew = worker.renew
+
+    def stalled_renew(other, **claimed):
+        wake.wait(20)
+        renewals.append(real_renew(other, **claimed))
+        renewed.set()
+        return renewals[-1]
+
+    def stalled(_payload):
+        started.set()
+        complete.wait(20)
+        return {"from": "stale"}
+
+    def halted(_payload):
+        raise Halted("drill")
+
+    handlers = iter([stalled, halted])
+    monkeypatch.setattr(worker, "renew", stalled_renew)
+    monkeypatch.setattr(worker, "get_handler", lambda _kind: next(handlers))
+    monkeypatch.setattr(worker, "claim", lambda other: claim(other, kinds=[kind]))
+
+    stale = threading.Thread(target=worker._run_one)
+    stale.start()
+    try:
+        assert started.wait(10)
+        session.execute(
+            text("UPDATE job SET lease_until = now() - interval '1 second' WHERE id = :id"),
+            {"id": job_id},
+        )
+        session.commit()
+        assert worker._run_one() is True, "the second worker must reclaim the expired job"
+
+        wake.set()
+        assert renewed.wait(10)
+        session.expire_all()
+        job = session.get(Job, job_id)
+        assert renewals[0] is False, "a stale claim renewed a job it no longer holds"
+        assert job.attempts == 1 and job.lease_until is None
+        session.commit()
+    finally:
+        wake.set()
+        complete.set()
+        stale.join(20)
+    assert not stale.is_alive()
+
+    session.expire_all()
+    job = session.get(Job, job_id)
+    assert job.finished_at is None and job.result is None, "a stale claim finished the job"
+    assert job.attempts == 1 and job.lease_until is None

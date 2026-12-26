@@ -1,12 +1,10 @@
 package collect
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -124,10 +122,10 @@ func readAgentConfig(path, format string) AgentConfig {
 	case "json":
 		names, err = jsonServerNames(data)
 	case "toml":
-		names = tomlServerNames(data)
+		names, err = tomlServerNames(data)
 	}
 	if err != nil {
-		out.ParseError = "not valid JSON"
+		out.ParseError = "not valid " + strings.ToUpper(format)
 	}
 	out.ServerNames, out.NamesCapped = capNames(names)
 	return out
@@ -138,13 +136,32 @@ func jsonServerNames(data []byte) ([]string, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, err
 	}
-	names := objectKeys(doc["mcpServers"])
+	names, err := serverTable(doc["mcpServers"])
+	if err != nil {
+		return nil, err
+	}
 	names = append(names, objectKeys(doc["servers"])...)
 	var mcp map[string]json.RawMessage
 	if json.Unmarshal(doc["mcp"], &mcp) == nil {
-		names = append(names, objectKeys(mcp["servers"])...)
+		nested, err := serverTable(mcp["servers"])
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, nested...)
 	}
 	return names, nil
+}
+
+// serverTable is objectKeys for a key that only ever holds MCP servers: a value of another type is
+// damage, not a config with no servers.
+func serverTable(raw json.RawMessage) ([]string, error) {
+	var obj map[string]json.RawMessage
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, errors.New("the MCP server table is not an object")
+		}
+	}
+	return objectKeys(raw), nil
 }
 
 func objectKeys(raw json.RawMessage) []string {
@@ -157,27 +174,6 @@ func objectKeys(raw json.RawMessage) []string {
 		keys = append(keys, k)
 	}
 	return keys
-}
-
-var tomlServerTable = regexp.MustCompile(`^\[\s*mcp_servers\s*\.\s*("([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]`)
-
-func tomlServerNames(data []byte) []string {
-	var names []string
-	s := bufio.NewScanner(bytes.NewReader(data))
-	s.Buffer(make([]byte, 0, 64<<10), MaxAgentConfigBytes)
-	for s.Scan() {
-		m := tomlServerTable.FindStringSubmatch(strings.TrimSpace(s.Text()))
-		if m == nil {
-			continue
-		}
-		for _, candidate := range m[2:] {
-			if candidate != "" {
-				names = append(names, candidate)
-				break
-			}
-		}
-	}
-	return names
 }
 
 func capNames(names []string) ([]string, bool) {

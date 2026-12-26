@@ -18,6 +18,8 @@ from athena.scanners.egress_proxy import EgressProxy
 
 log = structlog.get_logger(__name__)
 
+GRANT_LEASE = 30.0
+
 ACTIVE_GRANT = text(
     "SELECT parameters FROM approval_grant WHERE id = :id AND (state = 'applying' "
     "OR (state = 'consumed' AND rollback_started_at IS NOT NULL AND EXISTS ("
@@ -58,8 +60,9 @@ class GrantEgressLedger:
 
     A rollback is live only while the executor that marked it still holds the grant's session
     lock, so a mark left behind by a crash opens nothing. The proxy re-reads this for every
-    open connection, which ends the connection when the claim or rollback does. A claim has no
-    end time of its own, hence the unbounded `seconds_left`.
+    open connection, which ends the connection when the claim or rollback does. Neither has an
+    end time of its own, hence the unbounded `seconds_left`; the proxy's lease cuts both when the
+    ledger stops answering.
     """
 
     def active_grant(self, run_id: uuid.UUID) -> RunGrant | None:
@@ -75,6 +78,7 @@ class GrantEgressLedger:
             return None
         # Expiry limits claiming a grant, not carrying it out: egress ends when the grant leaves
         # `applying` or its accepted rollback stops, which the proxy notices by asking again.
+        # GRANT_LEASE bounds how long either may go unanswered.
         return RunGrant(
             run_id=run_id,
             destinations=grant_destinations(parameters),
@@ -118,8 +122,8 @@ class GrantEgressLedger:
             )
 
 
-def executor_egress_proxy(**kwargs: Any) -> EgressProxy:
-    return EgressProxy(GrantEgressLedger(), **kwargs)
+def executor_egress_proxy(*, grant_lease: float = GRANT_LEASE, **kwargs: Any) -> EgressProxy:
+    return EgressProxy(GrantEgressLedger(), grant_lease=grant_lease, **kwargs)
 
 
 async def serve() -> None:

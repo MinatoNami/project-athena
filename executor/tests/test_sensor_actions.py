@@ -26,6 +26,7 @@ from athena_executor.grants import VerifiedGrant
 from athena_executor.nodes import NodeUnavailable
 from athena_executor.registry import ActionRegistry, default_registry
 from athena_executor.runner import Runner, RunStatus, plan_digest
+from athena_executor.service import RECORD_STATE
 
 NOW = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
 NODE = "6f1c1d2e-0000-4000-8000-000000000001"
@@ -212,6 +213,56 @@ def test_a_helper_that_cannot_restore_needs_a_human():
     assert run(nodes).status is RunStatus.ROLLBACK_FAILED
     nodes = FakeNodes({"apply": [{"status": "drifted"}], "rollback": [{"status": "x"}]})
     assert run(nodes).status is RunStatus.ROLLBACK_FAILED
+
+
+def test_a_rollback_the_helper_refuses_is_not_recorded_as_rolled_back():
+    plan = sensor_plan(POLICY_APPLY, f"node:{NODE}", parameters())
+    refused = {"status": "refused", "reason": "a later grant changed the policy"}
+
+    def runner(nodes: FakeNodes) -> Runner:
+        registry = ActionRegistry([SensorPolicyAction(POLICY_APPLY)])
+        return Runner(registry, context_factory(nodes=nodes))
+
+    nodes = FakeNodes({"rollback": [refused]})
+    requested = runner(nodes).roll_back(grant(), plan, "a person requested a rollback")
+    nodes = FakeNodes({"verify": [{"status": "drifted"}], "rollback": [refused]})
+    recovered = runner(nodes).recover(grant(), plan)
+    for result in (requested, recovered):
+        assert result.status is RunStatus.ROLLBACK_FAILED
+        assert RECORD_STATE[result.status] == "needs_human"
+
+
+@pytest.mark.parametrize("action", [POLICY_APPLY, POLICY_REMOVE])
+def test_a_recovery_that_verified_the_host_carries_the_same_observation(action):
+    applied = run(FakeNodes({"apply": [{"status": "verified"}]}), action)
+    plan = sensor_plan(action, f"node:{NODE}", parameters())
+    nodes = FakeNodes({"verify": [{"status": "verified"}]})
+    runner = Runner(
+        ActionRegistry([SensorPolicyAction(action)]), context_factory(nodes=nodes)
+    )
+    recovered = runner.recover(grant(action), plan)
+    assert recovered.status is RunStatus.VERIFIED
+    assert nodes.ops == ["verify"]
+    assert recovered.observation == applied.observation
+    assert recovered.observation["content_hash"] == parameters()["content_hash"]
+
+
+@pytest.mark.parametrize(
+    ("rollback", "status"),
+    [
+        ({"status": "rolled_back"}, RunStatus.ROLLED_BACK),
+        ({"status": "refused"}, RunStatus.ROLLBACK_FAILED),
+        (NodeUnavailable("no result"), RunStatus.ROLLBACK_FAILED),
+    ],
+)
+def test_a_recovery_that_verified_nothing_carries_no_observation(rollback, status):
+    plan = sensor_plan(POLICY_APPLY, f"node:{NODE}", parameters())
+    nodes = FakeNodes({"verify": [{"status": "drifted"}], "rollback": [rollback]})
+    runner = Runner(
+        ActionRegistry([SensorPolicyAction(POLICY_APPLY)]), context_factory(nodes=nodes)
+    )
+    result = runner.recover(grant(), plan)
+    assert (result.status, result.observation) == (status, None)
 
 
 def test_recovery_verifies_then_rolls_back():

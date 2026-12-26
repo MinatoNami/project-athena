@@ -40,12 +40,16 @@ def run_scanner(discovery: Discovery) -> ScannerReport:
         return ScannerReport(
             status="failed", tool_version=version, error=f"{mcp_scanner.TOOL}: {exc}"[:500]
         )
+    incomplete = list(outcome.incomplete)
+    truncated = [e.config_path for e in discovery.entries if e.detail.get("scan_truncated")]
+    if truncated:
+        incomplete.append(f"instruction text beyond the scan limit not scanned: {truncated[0]}")
     return ScannerReport(
-        status="succeeded" if outcome.complete else "partial",
+        status="succeeded" if not incomplete and outcome.complete else "partial",
         tool_version=version,
         hits=outcome.hits,
         scanned=outcome.scanned,
-        error=None if outcome.complete else "; ".join(outcome.incomplete[:5])[:500],
+        error="; ".join(incomplete[:5])[:500] if incomplete else None,
     )
 
 

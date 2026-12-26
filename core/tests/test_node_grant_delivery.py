@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import secrets
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -253,20 +254,33 @@ def _answer(api, node_id, key, envelope, helper, *, signing_key=None):
     )
 
 
+HELPER_DOWN = None  # a current agent submits nothing
+OLD_AGENT_HELPER_DOWN = {"status": "unavailable", "reason": "helper unreachable"}
+
+
 class FakeNode:
+    """Answers each delivery in turn. Each poll takes one second of the executor's wait."""
+
     def __init__(self, api, node, answers):
+        self.elapsed = 0.0
         self.api = api
         self.node_id, self.key = node
         self.answers = list(answers)
         self.envelopes: list[dict[str, Any]] = []
 
+    def monotonic(self) -> float:
+        return self.elapsed
+
     def __call__(self, _seconds: float) -> None:
+        self.elapsed += 1
         for envelope in _poll(self.api, self.node_id, self.key):
             if envelope["capability"] != "helper_grant":
                 continue
             self.envelopes.append(envelope)
             helper = self.answers.pop(0)
             helper = helper(envelope) if callable(helper) else helper
+            if helper is HELPER_DOWN:
+                continue
             response = _answer(self.api, self.node_id, self.key, envelope, helper)
             assert response.status_code == 200, response.text
 
@@ -277,6 +291,7 @@ def _executor(role_engines, grant_key, fake_node, **registry) -> Executor:
         timeout=timedelta(seconds=30),
         poll_interval=0,
         sleep=fake_node,
+        monotonic=getattr(fake_node, "monotonic", time.monotonic),
     )
     return Executor(
         role_engines[EXECUTOR],
@@ -349,15 +364,12 @@ def test_a_helper_rollback_is_reported_and_needs_no_second_trip(
     assert [e["args"]["op"] for e in fake.envelopes] == ["apply"]
 
 
+@pytest.mark.parametrize("down", [HELPER_DOWN, OLD_AGENT_HELPER_DOWN])
 def test_an_unreachable_helper_is_followed_by_a_rollback_task(
-    engine, role_engines, api, grant_key, granted, node
+    engine, role_engines, api, grant_key, granted, node, down
 ):
     grant_id, change = granted
-    fake = FakeNode(
-        api,
-        node,
-        [{"status": "unavailable", "reason": "helper unreachable"}, {"status": "nothing_applied"}],
-    )
+    fake = FakeNode(api, node, [down, {"status": "nothing_applied"}])
 
     outcome = _executor(role_engines, grant_key, fake).run_once()
 
@@ -809,6 +821,65 @@ def test_a_host_that_drifts_inside_the_window_is_rolled_back(
 
     assert outcome.record_state == "rolled_back"
     assert _health(engine, change) == ("rolled_back", "failed")
+
+
+@pytest.fixture
+def no_lease(monkeypatch):
+    from athena.api.routers import nodes
+
+    monkeypatch.setattr(nodes, "GRANT_DELIVERY_LEASE", timedelta(0))
+
+
+@pytest.mark.usefixtures("no_lease")
+@pytest.mark.parametrize("down", [HELPER_DOWN, OLD_AGENT_HELPER_DOWN])
+def test_a_brief_helper_outage_does_not_fail_a_rollback(
+    engine, role_engines, api, grant_key, granted, node, down
+):
+    _, change = granted
+    helper = StatefulHelper()
+
+    def drifted(_envelope):
+        return {"status": "drifted"}
+
+    fake = FakeNode(api, node, [helper, drifted, down, down, helper])
+    executor = _executor(role_engines, grant_key, fake)
+    executor.run_once()
+    assert helper.on_host is True
+
+    [outcome] = executor.watch()
+
+    assert outcome.record_state == "rolled_back", outcome
+    assert helper.ops == ["apply", "rollback"]
+    assert helper.on_host is False
+    deliveries = [e["task_id"] for e in fake.envelopes if e["args"]["op"] == "rollback"]
+    assert len(deliveries) == 3 and len(set(deliveries)) == 1
+    assert _audit(engine, node[0]).count("NODE_GRANT_UNAVAILABLE") == (2 if down else 0)
+
+
+@pytest.mark.usefixtures("no_lease")
+@pytest.mark.parametrize("down", [HELPER_DOWN, OLD_AGENT_HELPER_DOWN])
+def test_a_helper_still_down_when_the_wait_ends_leaves_the_rollback_to_a_person(
+    engine, role_engines, api, grant_key, granted, node, down
+):
+    _, change = granted
+    helper = StatefulHelper()
+    fake = FakeNode(api, node, [helper, {"status": "drifted"}, *[down] * 100])
+    executor = _executor(role_engines, grant_key, fake)
+    executor.run_once()
+    before = fake.elapsed
+
+    [outcome] = executor.watch()
+
+    assert outcome.record_state == "needs_human"
+    assert "rollback failed: NodeUnavailable" in outcome.reason
+    assert 30 <= fake.elapsed - before <= 33
+    assert len(fake.envelopes) > 10
+    with engine.connect() as connection:
+        completed = connection.execute(
+            text("SELECT completed_at FROM node_grant_task WHERE id = :id"),
+            {"id": fake.envelopes[-1]["task_id"]},
+        ).scalar_one()
+    assert completed is None
 
 
 def test_a_node_that_never_answers_leaves_the_change_to_a_person(

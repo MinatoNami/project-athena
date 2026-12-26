@@ -13,6 +13,8 @@ from athena.remediation.dedupe import (
     title_target,
 )
 from athena.remediation.upgrade import (
+    EditPlan,
+    ManifestEdit,
     Upgrade,
     UpgradeRefused,
     declared_floors,
@@ -121,6 +123,65 @@ def test_go_mod_replace_directive_is_refused():
     before = "module m\n\nrequire golang.org/x/net v0.30.0\n\nreplace golang.org/x/net => ../net\n"
     with pytest.raises(UpgradeRefused, match="replaces"):
         go_mod_edit(before, XNET, path="go.mod")
+
+
+GO_MOD_OVERRIDES = [
+    pytest.param("replace golang.org/x/net => ../net\n", id="inline"),
+    pytest.param("replace (\n\tgolang.org/x/net => ./vulnerable-copy\n)\n", id="block-local"),
+    pytest.param(
+        "replace (\n\tgolang.org/x/net => example.com/fork/net v0.30.0\n)\n", id="block-version"
+    ),
+    pytest.param("replace golang.org/x/net v0.33.0 => ../net\n", id="inline-qualified"),
+    pytest.param(
+        "replace (\n\tgolang.org/x/net v0.33.0 => golang.org/x/net v0.30.0\n)\n",
+        id="block-qualified",
+    ),
+    pytest.param(
+        "replace ( // forks )\n\t// keep (\n\n\texample.com/a => ../a // )\n"
+        "\tgolang.org/x/net => ../net // pinned\n)\n",
+        id="block-comments",
+    ),
+    pytest.param('replace(\n\t"golang.org/x/net" => "../net"\n)\n', id="block-quoted"),
+    pytest.param("exclude golang.org/x/net v0.33.0\n", id="exclude-inline"),
+    pytest.param("exclude (\n\tgolang.org/x/net v0.33.0 // bad\n)\n", id="exclude-block"),
+]
+
+
+@pytest.mark.parametrize("directive", GO_MOD_OVERRIDES)
+def test_a_go_mod_that_overrides_the_requirement_is_neither_planned_nor_linked(directive):
+    planned = "module m\n\nrequire golang.org/x/net v0.30.0\n"
+    plan = EditPlan(
+        XNET, ".", (ManifestEdit("go.mod", planned, go_mod_edit(planned, XNET, path="go.mod")),)
+    )
+    with pytest.raises(UpgradeRefused, match="replaces|excludes"):
+        go_mod_edit(planned + directive, XNET, path="go.mod")
+    bumped = planned.replace("v0.30.0", "v0.33.0")
+    assert missing_from(plan, lambda _: bumped) is None
+    assert missing_from(plan, lambda _: bumped + directive) is not None
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "replace (\n\t// golang.org/x/net => ../net\n\tgolang.org/x/net/v2 => ../net2\n)\n",
+        "replace example.com/a => ../a // golang.org/x/net stays\n",
+        "exclude (\n\tgolang.org/x/net v0.31.0\n)\n",
+        "retract (\n\tv1.0.0 // golang.org/x/net v0.33.0\n)\n",
+    ],
+)
+def test_go_mod_directives_about_something_else_do_not_block_the_upgrade(directive):
+    before = "module m\n\n" + directive + "\nrequire golang.org/x/net v0.30.0\n"
+    after = go_mod_edit(before, XNET, path="go.mod")
+    assert after == before.replace("net v0.30.0", "net v0.33.0")
+    assert declared_floors("go.mod", after, XNET) == ["0.33.0"]
+
+
+@pytest.mark.parametrize("opening", ["require (", "require ( // direct", "require(", "require\t("])
+def test_go_mod_require_blocks_are_read_however_they_open(opening):
+    before = f"module m\n\n{opening}\n\t// net (\n\tgolang.org/x/net v0.30.0 // indirect\n)\n"
+    assert declared_floors("go.mod", before, XNET) == ["0.30.0"]
+    after = go_mod_edit(before, XNET, path="go.mod")
+    assert after == before.replace("v0.30.0", "v0.33.0")
 
 
 def _files(root, files):

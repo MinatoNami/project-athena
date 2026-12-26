@@ -99,6 +99,9 @@ class Job(Base):
     succeeded: Mapped[bool | None] = mapped_column(Boolean)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    claim_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
     last_error: Mapped[str | None] = mapped_column(Text)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result: Mapped[dict | None] = mapped_column(JSONB)
@@ -561,6 +564,7 @@ class CsafDocument(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    read_revision: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
@@ -852,6 +856,7 @@ class InvestigationRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    consumed_evidence_ids: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
     reused: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 

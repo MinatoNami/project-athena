@@ -172,6 +172,12 @@ def _cwes(cve: dict[str, Any]) -> list[str]:
     return out
 
 
+def record_id(item: Any) -> str | None:
+    cve = item.get("cve") if isinstance(item, dict) else None
+    cve_id = cve.get("id") if isinstance(cve, dict) else None
+    return cve_id if isinstance(cve_id, str) else None
+
+
 def parse(item: dict[str, Any]) -> NormalisedAdvisory | None:
     cve = item.get("cve") if isinstance(item.get("cve"), dict) else item
     cve_id = cve.get("id")

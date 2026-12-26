@@ -14,12 +14,15 @@ Athena must not add a third-party OpenPGP library without a reason, and it must 
 ## Decision
 
 - **Ledger.** `csaf_document` records each document a provider lists (provider, URL, source record, integrity, last read, retracted).
-- **Retraction.** A document is retracted only when a listing finishes without error and is not empty. Retraction flows through the existing source withdrawal, so findings become `unmatched` as they do for revoked CSAF 2.1 documents. Each retraction writes an audit entry. A failed listing never retracts. A record still listed at another URL, or by another provider, is kept. Documents read before the ledger existed are matched by the CSAF file-name rule (section 5.1). A document that returns is read again.
+- **What to read next.** The ledger decides, not the cursor. A listed document is read when it has never been tried at its listed revision (`read_revision`), so one that is listed late with an old timestamp, or whose row was unreadable for a while, is still read. Documents read before revisions were kept are taken as read up to the cursor, once. The cursor is kept to show how far a complete listing was followed.
+- **Failures.** A document that fails its integrity check (`rejected`), or that is missing, not JSON or not a CSAF document Athena supports (`unreadable`), is recorded at the revision tried and retried on later polls, least recently tried first. Unread documents go first and retries get at most a quarter of a poll, so a document that always fails cannot hold up the rest. Any other fetch error ends the poll, and that document waits behind the unread ones next time.
+- **Complete listings.** A listing is complete only when every distribution, feed and row was understood. An unreadable row or feed, an empty `changes.csv`, a ROLIE feed with a `next` page, or a distribution without a usable URL or a known TLP label makes it incomplete.
+- **Retraction.** A document is retracted only when a listing finishes without error, is complete and is not empty. Retraction flows through the existing source withdrawal, so findings become `unmatched` as they do for revoked CSAF 2.1 documents. Each retraction writes an audit entry. A failed listing never retracts. A record still listed at another URL, or by another provider, is kept. Documents read before the ledger existed are matched by the CSAF file-name rule (section 5.1). A document that returns is read again.
 - **Hashes.** A published hash that does not match, or is not a hash, rejects the document.
 - **Signatures.** `gpg` runs as a fixed-argument subprocess with no shell, a 30-second timeout, a temporary home directory, no options file, no agent autostart and no key retrieval. A signature counts only when gpg reports `GOODSIG` and `VALIDSIG` for a key whose fingerprint the provider metadata pins. Keys without a fingerprint are ignored. `BADSIG` and `REVKEYSIG` reject the document.
 - **Unverified is not verified.** A missing gpg, key, pin or signature is recorded as `unverified`, or `hashed` when a hash matched, and never as `signed`.
 - **Policy.** `ATHENA_CSAF_SIGNATURE_REQUIRED` lists providers, or `*`, whose documents must be `signed`. Any other result rejects the document.
-- **Rejected documents.** A rejected document is not ingested. It is audited when its reason changes, and retried on later polls.
+- **Rejected documents.** A rejected document is not ingested. It is audited when its reason changes.
 - **Image.** The core image installs Debian's `gpg` package.
 
 ## Consequences

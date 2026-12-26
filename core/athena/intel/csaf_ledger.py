@@ -12,7 +12,10 @@ from athena.db.models import CsafDocument
 from athena.intel import csaf
 
 ACTOR = "system:worker"
-RETRY_INTEGRITY = "rejected"
+REJECTED = "rejected"
+UNREADABLE = "unreadable"
+FAILED = (REJECTED, UNREADABLE)
+RETRY_DIVISOR = 4
 
 
 @dataclass
@@ -22,22 +25,82 @@ class Retraction:
     kept: list[str] = field(default_factory=list)
 
 
-def record_listing(session: Session, provider: str, index: list[csaf.IndexEntry]) -> set[str]:
-    listed = {entry.url for entry in index}
-    rows = (
-        session.execute(select(CsafDocument).where(CsafDocument.provider == provider))
-        .scalars()
-        .all()
-    )
-    known = {row.url for row in rows}
-    fresh = [{"provider": provider, "url": url} for url in sorted(listed - known)]
+def record_listing(
+    session: Session, provider: str, index: list[csaf.IndexEntry], *, cursor: str | None = None
+) -> None:
+    """Add newly listed documents to the ledger.
+
+    Documents read before the ledger kept revisions have none, so what lies behind the cursor is
+    taken as read, once: the whole listing when the ledger is empty, else the rows with a read on
+    record. Any other row without a revision stays unread, whatever timestamp it is listed with.
+    """
+    rows = {
+        row.url: row
+        for row in session.execute(
+            select(CsafDocument).where(CsafDocument.provider == provider)
+        ).scalars()
+    }
+    fresh = []
+    for entry in sorted(index, key=lambda e: e.url):
+        behind = cursor is not None and not csaf.after_cursor(entry, cursor)
+        row = rows.get(entry.url)
+        if row is None:
+            seeded = entry.updated if behind and not rows else None
+            fresh.append({"provider": provider, "url": entry.url, "read_revision": seeded})
+        elif (
+            behind
+            and row.read_revision is None
+            and row.last_read_at is not None
+            and row.integrity not in FAILED
+        ):
+            row.read_revision = entry.updated
     if fresh:
         session.execute(insert(CsafDocument).on_conflict_do_nothing(), fresh)
-    return {
-        row.url
-        for row in rows
-        if row.url in listed and (row.retracted_at is not None or row.integrity == RETRY_INTEGRITY)
+    session.flush()
+
+
+def backlog(
+    session: Session, provider: str, index: list[csaf.IndexEntry]
+) -> tuple[list[csaf.IndexEntry], list[csaf.IndexEntry]]:
+    """Listed documents still to read: never tried at their listed revision, and failed at it.
+
+    The ledger decides, not the cursor, so a document listed late with an old timestamp is read.
+    Failed documents come back least recently tried first, so none of them blocks the others.
+    """
+    rows = {
+        row.url: row
+        for row in session.execute(
+            select(
+                CsafDocument.url,
+                CsafDocument.integrity,
+                CsafDocument.read_revision,
+                CsafDocument.last_read_at,
+                CsafDocument.retracted_at,
+            ).where(CsafDocument.provider == provider)
+        )
     }
+    fresh: list[csaf.IndexEntry] = []
+    failed: list[tuple[datetime, csaf.IndexEntry]] = []
+    for entry in index:
+        row = rows.get(entry.url)
+        if row is None or row.read_revision is None or entry.updated > row.read_revision:
+            fresh.append(entry)
+        elif row.integrity in FAILED:
+            failed.append((row.last_read_at or datetime.min.replace(tzinfo=UTC), entry))
+        elif row.retracted_at is not None:
+            fresh.append(entry)
+    failed.sort(key=lambda item: item[0])
+    return fresh, [entry for _, entry in failed]
+
+
+def select_for_poll(
+    fresh: list[csaf.IndexEntry], failed: list[csaf.IndexEntry], limit: int
+) -> list[csaf.IndexEntry]:
+    """Unread documents first; retries get at most a quarter of the poll, and never all of it
+    while something unread waits."""
+    share = limit // RETRY_DIVISOR
+    chosen = fresh[: limit - min(share, len(failed))]
+    return chosen + failed[: min(max(1, share), limit - len(chosen))]
 
 
 def _record_by_filename(session: Session, url: str) -> str | None:
@@ -135,12 +198,14 @@ def record_read(
     integrity: str,
     detail: str | None,
     source_record: str | None,
+    revision: datetime,
 ) -> None:
     now = datetime.now(UTC)
     values = {
         "integrity": integrity,
         "integrity_detail": (detail or None) and detail[:2000],
         "last_read_at": now,
+        "read_revision": revision,
     }
     if source_record is not None:
         values |= {"source_record": source_record, "retracted_at": None}
@@ -151,21 +216,32 @@ def record_read(
     )
 
 
-def record_rejection(session: Session, provider: str, url: str, *, reason: str) -> None:
+def record_failure(
+    session: Session, provider: str, entry: csaf.IndexEntry, *, integrity: str, reason: str
+) -> None:
+    """Record that a listed revision was tried and failed, so later polls treat it as a retry."""
     previous = session.execute(
         select(CsafDocument.integrity, CsafDocument.integrity_detail).where(
-            CsafDocument.provider == provider, CsafDocument.url == url
+            CsafDocument.provider == provider, CsafDocument.url == entry.url
         )
     ).first()
     record_read(
-        session, provider, url, integrity=RETRY_INTEGRITY, detail=reason, source_record=None
+        session,
+        provider,
+        entry.url,
+        integrity=integrity,
+        detail=reason,
+        source_record=None,
+        revision=entry.updated,
     )
-    if previous is not None and tuple(previous) == (RETRY_INTEGRITY, reason[:2000]):
+    if integrity != REJECTED:
+        return
+    if previous is not None and tuple(previous) == (REJECTED, reason[:2000]):
         return
     record(
         session,
         actor=ACTOR,
         action="CSAF_DOCUMENT_REJECTED",
-        subject=f"csaf_document:{url}"[:500],
-        detail={"provider": provider, "url": url, "reason": reason},
+        subject=f"csaf_document:{entry.url}"[:500],
+        detail={"provider": provider, "url": entry.url, "reason": reason},
     )

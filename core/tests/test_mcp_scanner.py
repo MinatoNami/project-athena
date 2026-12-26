@@ -127,7 +127,7 @@ def test_scan_runs_the_pinned_image_offline_and_removes_its_inputs(configured, m
     assert spec.image == PINNED and spec.network == NO_NETWORK and spec.egress is None
     assert all(m.read_only for m in spec.mounts)
     assert spec.env["MCP_SCANNER_LLM_API_KEY"] == "" and spec.env["MCP_SCANNER_API_KEY"] == ""
-    assert "--network" in (args := docker_arguments(spec, name="x", network=NO_NETWORK))
+    assert "--network" in (args := docker_arguments(spec, name="sandbox", network=NO_NETWORK))
     assert args[args.index("--network") + 1] == "none"
     assert len(seen["tools"]["tools"]) == 2
     assert list(configured.iterdir()) == []
@@ -157,6 +157,19 @@ def test_run_scanner_reports_hits_and_version(configured, monkeypatch):
     report = run_scanner(Discovery(entries=_entries()))
     assert report.status == "succeeded" and report.tool_version == "4.8.9"
     assert len(report.hits) == 2
+
+
+def test_truncated_instruction_text_makes_the_scanner_run_partial(configured, monkeypatch):
+    monkeypatch.setattr(
+        mcp_scanner,
+        "run_sandboxed",
+        lambda spec: SandboxResult(exit_code=0, stdout=_fixture("static_raw.json"), stderr=""),
+    )
+    entries = _entries()
+    entries[-1].detail = {"scan_truncated": True}
+    report = run_scanner(Discovery(entries=entries))
+    assert report.status == "partial" and not report.complete
+    assert "AGENTS.md" in report.error and len(report.hits) == 2
 
 
 @pytest.mark.parametrize(

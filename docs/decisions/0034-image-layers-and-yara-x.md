@@ -21,7 +21,7 @@ Athena had never extracted a container image. Syft reads an image's package data
 - **Extraction:** a second sandbox with no network applies the layers in manifest order.
   - **Whiteouts:** a layer's whiteouts, opaque ones included, are applied before its own files, so they hide only lower layers.
   - **Refused:** absolute paths, `..`, backslashes, and hard links that leave the root. A refusal makes the extraction incomplete.
-  - **Skipped and counted:** symlinks and device, FIFO and other special files are never created. Without symlinks, nothing can be written through one, and the scanners cannot follow one out of the tree.
+  - **Skipped and counted:** symlinks and device, FIFO and other special files are never created. Without symlinks, nothing can be written through one, and the scanners cannot follow one out of the tree. Whatever such an entry replaces from a lower layer is still removed, and counted as `replaced`, because the image no longer holds it.
   - **Modes:** files are written 0644 and directories 0755, with `O_EXCL|O_NOFOLLOW`.
   - **Limits:** file count (`image_layer_max_files`), total bytes (`image_layer_max_bytes`) and entries per layer are bounded. Reaching a limit stops extraction as incomplete.
 - **Partial never counts as clean:** when extraction is incomplete, both the start-up hook scan and the YARA-X scan of that tree are recorded as `partial` with the reason, so `record_code_scan` resolves nothing. When export or extraction fails outright, both are recorded as `failed`.

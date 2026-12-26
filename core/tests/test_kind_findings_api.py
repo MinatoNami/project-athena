@@ -81,6 +81,31 @@ def test_open_findings_of_every_kind_are_listed_most_severe_first(session, estat
     assert by_node["findings"][0]["subject"]["node"]["display_name"] == "node-1"
 
 
+def test_the_limit_is_applied_in_order_and_the_total_stays_full(session, estate):
+    _, host, node = estate
+    for key, severity in (("a", "medium"), ("b", "high"), ("c", "informational"), ("d", "high")):
+        record_finding(
+            session,
+            FindingSpec(
+                kind="exposure",
+                subject=Subject(node_id=node.id),
+                key=key,
+                title=f"t-{key}",
+                severity=severity,
+            ),
+        )
+    session.flush()
+    everything = _list(session, state="all")
+    assert [f["severity"] for f in everything["findings"]] == [
+        "critical", "high", "high", "medium", "low", "informational"
+    ]
+    assert [f["title"] for f in everything["findings"][1:3]] == ["t-b", "t-d"]
+
+    page = _list(session, state="all", limit=2)
+    assert page["total"] == everything["total"] == 6
+    assert [f["id"] for f in page["findings"]] == [f["id"] for f in everything["findings"][:2]]
+
+
 def test_kind_and_state_filter(session, estate):
     repo, _, _ = estate
     assert _list(session, asset_id=str(repo.id), kind="exposure")["findings"] == []
