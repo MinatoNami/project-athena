@@ -17,7 +17,7 @@ import pytest
 from athena.config import get_settings
 from athena.remediation import workspace as ws
 from athena.remediation.dedupe import OpenPullRequest
-from athena.remediation.upgrade import ManifestEdit, Upgrade
+from athena.remediation.upgrade import EditPlan, ManifestEdit, Upgrade
 from athena.scanners import git as git_scanner
 from athena.scanners.runner_wire import spec_from_wire, spec_to_wire
 from athena.scanners.sandbox import (
@@ -27,6 +27,7 @@ from athena.scanners.sandbox import (
     SandboxSpec,
     run_locally,
 )
+from tests.forge_support import kind_in
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "fixture",
@@ -513,6 +514,9 @@ class Forge:
     def read_file(self, repository, commit, path):
         return self.files.get(commit, {}).get(path)
 
+    def path_kind(self, repository, commit, path):
+        return kind_in(self.files.get(commit, {}), path)
+
 
 def _pr(number, title, branch, *, base="main", head=HEAD, **kwargs) -> OpenPullRequest:
     return OpenPullRequest(
@@ -660,6 +664,25 @@ def test_an_unreadable_pull_request_is_not_linked_and_leaves_dedupe_unchecked(
     assert {
         "step": "dedupe", "outcome": "unchecked", "reason": "api.github.com answered 403"
     } in outcome.evidence
+
+
+@pytest.mark.parametrize(
+    ("vendor", "outcome"), [({}, "equivalent"), ({"vendor/a/a.go": "package a\n"}, "different")]
+)
+def test_an_open_pr_that_drops_the_vendored_module_list_is_not_linked(vendor, outcome):
+    xnet = Upgrade("golang", "golang.org/x/net", "0.30.0", "0.33.0")
+    before = "module example.com/a\n\ngo 1.27\n\nrequire golang.org/x/net v0.30.0\n"
+    after = before.replace("v0.30.0", "v0.33.0")
+    plan = EditPlan(xnet, ".", (ManifestEdit("go.mod", before, after),))
+    pull = _pr(3, "Update module golang.org/x/net to v0.33.0", "renovate/net")
+    other = {OTHER_HEAD: {"go.mod": after, "vendor/b/b.go": "package b\n"}}
+    seen = SimpleNamespace(branch="athena/x", evidence=[])
+    match = ws._equivalent(
+        Forge([pull], {HEAD: {"go.mod": after, **vendor}, **other}),
+        [pull], target(xnet), seen, plan, "main",
+    )
+    assert (match is not None) == (outcome == "equivalent")
+    assert [step["outcome"] for step in seen.evidence] == [outcome]
 
 
 def test_an_open_pr_with_the_same_diff_is_linked_after_the_checks(monkeypatch, work, npm_repo):
