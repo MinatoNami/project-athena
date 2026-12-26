@@ -18,6 +18,7 @@ from athena.remediation.upgrade import (
     Upgrade,
     UpgradeRefused,
     declared_floors,
+    go_build_problem,
     go_mod_edit,
     npm_edit,
     plan_upgrade,
@@ -344,15 +345,15 @@ def test_a_go_work_outside_the_repository_is_not_read(tmp_path):
 
 
 def _modules(version="v0.33.0", *, header="", net="# golang.org/x/net {}\n"):
-    return (
-        header + "# example.com/a v1.0.0\n## explicit; go 1.20\nexample.com/a\n"
-        + net.format(version) + "## explicit; go 1.25.0\ngolang.org/x/net/html\n"
-    )
+    return header + net.format(version) + "## explicit; go 1.25.0\ngolang.org/x/net/html\n"
 
 
+OTHER = "# example.com/a v1.0.0\n## explicit; go 1.20\nexample.com/a\n"
 WORKSPACE = "## workspace\n"
 OWN_VENDOR = "svc/api/vendor/modules.txt"
 API = XNET_REPO["svc/api/go.mod"]
+REQUIRE_OTHER = "require example.com/a v1.1.0\n"
+LOWER = "# golang.org/x/net v0.30.0\n## explicit; go 1.25.0\n"
 
 
 @pytest.mark.parametrize(
@@ -360,7 +361,7 @@ API = XNET_REPO["svc/api/go.mod"]
     [
         pytest.param(
             {OWN_VENDOR: _modules("v0.30.0")},
-            f"{OWN_VENDOR} lists golang.org/x/net v0.30.0, not v0.33.0 or later",
+            f"{OWN_VENDOR} lists golang.org/x/net v0.30.0, not v0.33.0; svc/api/go.mod requires",
             id="outdated",
         ),
         pytest.param(
@@ -393,7 +394,7 @@ API = XNET_REPO["svc/api/go.mod"]
         ),
         pytest.param(
             {OWN_VENDOR: _modules(net="# golang.org/x/net {} => ../old\n")},
-            "lists golang.org/x/net as replaced",
+            "lists golang.org/x/net v0.33.0 as replaced",
             id="replaced",
         ),
         pytest.param(
@@ -403,7 +404,7 @@ API = XNET_REPO["svc/api/go.mod"]
         ),
         pytest.param(
             {OWN_VENDOR: _modules() + _modules("v0.30.0")},
-            "lists golang.org/x/net v0.30.0",
+            "holds golang.org/x/net v0.30.0, which no go.mod requires",
             id="listed-twice",
         ),
         pytest.param(
@@ -413,13 +414,79 @@ API = XNET_REPO["svc/api/go.mod"]
         ),
         pytest.param({OWN_VENDOR: ""}, "does not list golang.org/x/net", id="empty"),
         pytest.param(
+            {OWN_VENDOR: _modules("v0.35.0")},
+            "lists golang.org/x/net v0.35.0, not v0.33.0",
+            id="newer",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules().replace("explicit; ", "")},
+            "lists golang.org/x/net v0.33.0 without marking it explicit",
+            id="not-marked-explicit",
+        ),
+        pytest.param(
+            {
+                OWN_VENDOR: "# golang.org/x/net v0.33.0\n## explicit\n"
+                "# golang.org/x/net v0.35.0\ngolang.org/x/net/html\n",
+                "svc/api/go.mod": API.replace("1.27", "1.16"),
+            },
+            "holds golang.org/x/net v0.35.0, not v0.33.0",
+            id="packages-of-a-newer-version",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules() + OTHER, "svc/api/go.mod": API + REQUIRE_OTHER},
+            "lists example.com/a v1.0.0, not v1.1.0",
+            id="unrelated-requirement-differs",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules(), "svc/api/go.mod": API + REQUIRE_OTHER},
+            "does not list example.com/a v1.1.0",
+            id="unrelated-requirement-missing",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules() + OTHER, "svc/api/go.mod": API.replace("1.27", "1.16")},
+            "holds example.com/a v1.0.0, which no go.mod requires",
+            id="unrelated-explicit-module-not-required",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules() + OTHER.replace("explicit; ", "")},
+            "holds example.com/a v1.0.0, which no go.mod requires",
+            id="unrelated-module-not-required-since-go-1.17",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules(), "svc/api/go.mod": API + "replace example.com/b => ../b\n"},
+            "does not list example.com/b as replaced",
+            id="unrelated-replacement-missing",
+        ),
+        pytest.param(
+            {OWN_VENDOR: _modules() + "# example.com/b v1.0.0 => ../b\n"},
+            "lists example.com/b v1.0.0 as replaced",
+            id="unrelated-replacement-dropped",
+        ),
+        pytest.param(
+            {
+                OWN_VENDOR: _modules() + "# example.com/b => ../b\n",
+                "svc/api/go.mod": API + "replace example.com/b => ../c\n",
+            },
+            "lists example.com/b as replaced by another target",
+            id="unrelated-replacement-differs",
+        ),
+        pytest.param(
+            {
+                "vendor/modules.txt": _modules(header=WORKSPACE),
+                "go.work": USE_BOTH,
+                "svc/lib/go.mod": LIB + "require golang.org/x/net v0.30.0\n",
+            },
+            "lists golang.org/x/net v0.33.0, not v0.30.0; svc/lib/go.mod requires",
+            id="workspace-without-a-lower-requirement",
+        ),
+        pytest.param(
             {OWN_VENDOR: "<<<<<<< HEAD\n" + _modules()}, "line 1 is not understood", id="conflict"
         ),
         pytest.param(
             {OWN_VENDOR: _modules() + "# golang.org/x/net\n"}, "is not understood", id="no-version"
         ),
         pytest.param(
-            {OWN_VENDOR: _modules("latest")}, "line 4 is not understood", id="not-a-version"
+            {OWN_VENDOR: _modules("latest")}, "line 1 is not understood", id="not-a-version"
         ),
     ],
 )
@@ -435,7 +502,33 @@ def test_a_vendor_directory_that_was_not_refreshed_is_neither_planned_nor_linked
     "files",
     [
         pytest.param({OWN_VENDOR: _modules()}, id="refreshed"),
-        pytest.param({OWN_VENDOR: _modules("v0.35.0")}, id="later"),
+        pytest.param(
+            {
+                OWN_VENDOR: _modules() + "# example.com/b v1.0.0 => ../b\n## explicit\n"
+                "# example.com/b => ../b\n# example.com/c v1.0.0 => example.com/d v1.2.0\n",
+                "svc/api/go.mod": API + "require example.com/b v1.0.0\n"
+                "replace (\n\texample.com/b => ../b\n"
+                "\texample.com/c v1.0.0 => example.com/d v1.2.0\n)\n",
+            },
+            id="replacements-that-agree",
+        ),
+        pytest.param(
+            {
+                OWN_VENDOR: _modules() + OTHER.replace("## explicit; go 1.20\n", ""),
+                "svc/api/go.mod": API.replace("1.27", "1.16"),
+            },
+            id="indirect-module-before-go-1.17",
+        ),
+        pytest.param(
+            {
+                "vendor/modules.txt": _modules(header=WORKSPACE + LOWER)
+                + "# example.com/b => ./svc/b\n# example.com/c => ./svc/lib/c\n",
+                "go.work": USE_BOTH,
+                "svc/lib/go.mod": LIB + "require golang.org/x/net v0.30.0\n"
+                "replace example.com/b => ../b\nreplace example.com/c => ./c\n",
+            },
+            id="workspace-with-a-lower-requirement-and-moved-replacements",
+        ),
         pytest.param(
             {"vendor/modules.txt": _modules(header=WORKSPACE), "go.work": USE_API},
             id="refreshed-workspace",
@@ -477,6 +570,27 @@ def test_a_go_pin_needs_exactly_the_pinned_version_in_the_vendor_directory(
         return
     with pytest.raises(UpgradeRefused, match=f"lists golang.org/x/net {vendored}, not v0.33.0;"):
         plan_upgrade(tmp_path, pin, hint="svc/api/go.mod")
+
+
+@pytest.mark.parametrize(
+    ("required", "vendored", "reason"),
+    [
+        ("v0.35.0", "v0.35.0", None),
+        ("v0.35.0", "v0.34.0", "lists golang.org/x/net v0.34.0, not v0.35.0"),
+        (None, "v0.33.0", None),
+        (None, "v0.34.0", "holds golang.org/x/net v0.34.0, not v0.33.0"),
+    ],
+    ids=["moved-on", "moved-on-stale", "indirect", "indirect-stale"],
+)
+def test_a_merged_go_pin_is_held_to_what_go_mod_requires_now(required, vendored, reason):
+    pin = Upgrade("golang", "golang.org/x/net", "0.34.0", "0.33.0", exact=True)
+    header = "module example.com/api\n\ngo 1.16\n\n"
+    text = header + (f"require golang.org/x/net {required}\n" if required else "")
+    listed = f"# golang.org/x/net {vendored}\n"
+    listed += "## explicit\n" if required else ""
+    files = {OWN_VENDOR: listed + "golang.org/x/net/html\n"}
+    problem = go_build_problem("svc/api/go.mod", text, pin, files.get)
+    assert problem is None if reason is None else problem and reason in problem
 
 
 def test_a_vendor_directory_without_its_module_list_is_not_planned(tmp_path):

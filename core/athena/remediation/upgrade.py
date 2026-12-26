@@ -45,6 +45,8 @@ GO_SUM = "go.sum"
 GO_WORK = "go.work"
 MAX_GO_WORK_MODULES = 100
 GO_VENDORED = "vendor/modules.txt"
+GO_VENDORS_SINCE = 14
+GO_REQUIRES_ALL_SINCE = 17
 
 _REQUIREMENTS_FILE = re.compile(
     r"^(?:[A-Za-z0-9_.-]*[-_])?requirements(?:[-_.][A-Za-z0-9_.-]*)?\.txt$"
@@ -627,9 +629,10 @@ def go_build_problem(
 
     project = directory = _parent(path)
     vendored = _join(project, GO_VENDORED)
-    listed = read(vendored) if _go_vendors_by_default(text) else None
-    if listed is not None:
-        problem = _go_vendor_problem(listed, upgrade, versions)
+    listed = None if _go_before(text, GO_VENDORS_SINCE) else read(vendored)
+    # Outside a workspace, Go ignores a vendor directory that was made for one.
+    if listed is not None and not _go_vendors_a_workspace(listed):
+        problem = _go_vendor_problem(listed, upgrade, versions, {project: text})
         if problem:
             return f"{vendored} {problem}"
 
@@ -653,26 +656,30 @@ def go_build_problem(
         members.add(member)
     if project not in members:
         return f"{work_path} does not use {project}, so Go does not build that project with it"
+    modules = {project: text}
+    for member in sorted(members - {project}):
+        found = read(_join(member, GO_MOD))
+        problem = _go_member_problem(_join(member, GO_MOD), found, package, versions, selected)
+        if problem or found is None:
+            return f"{work_path} uses {member}: {problem}"
+        modules[member] = found
+
     vendored = _join(directory, GO_VENDORED)
     listed = read(vendored)
     # Go ignores a vendor directory made for a single module here, but not because of the version
     # in go.work: toolchains since 1.22 use a workspace's vendor directory below `go 1.22` too.
     if listed is not None and _go_vendors_a_workspace(listed):
-        problem = _go_vendor_problem(listed, upgrade, versions)
+        problem = _go_vendor_problem(listed, upgrade, versions, modules, (directory, work))
         if problem:
             return f"{vendored} {problem}"
-    for member in sorted(members - {project}):
-        problem = _go_member_problem(_join(member, GO_MOD), package, versions, selected, read)
-        if problem:
-            return f"{work_path} uses {member}: {problem}"
     return None
 
 
-def _go_vendors_by_default(text: str) -> bool:
-    """Go builds from vendor/ unless go.mod names a version before 1.14."""
-    named = [args for _, verb, args in _go_directives(text) if verb == "go"]
-    early = [args for args in named if args and re.fullmatch(r"1\.(\d|1[0-3])(\.\d+)?", args[0])]
-    return not named or len(early) < len(named)
+def _go_before(text: str, minor: int) -> bool:
+    """Whether a go.mod names a Go version before 1.`minor`; without one, Go acts like a later."""
+    named = [args[0] for _, verb, args in _go_directives(text) if verb == "go" and args]
+    found = [re.match(r"1\.(\d+)", version) for version in named]
+    return bool(found) and all(match and int(match[1]) < minor for match in found)
 
 
 def _go_vendors_a_workspace(text: str) -> bool:
@@ -680,17 +687,38 @@ def _go_vendors_a_workspace(text: str) -> bool:
     return header.startswith("## ") and "workspace" in [e.strip() for e in header[3:].split(";")]
 
 
-def _go_vendor_problem(text: str, upgrade: Upgrade, versions: list[str]) -> str | None:
-    """Why a vendor/modules.txt does not list the package at the fixed version, or None.
+_GoModule = tuple[str, str]
+"""A module path and version; no version stands for all of them, or for a local directory."""
 
-    A pin usually goes back to an earlier version, so only the pinned one will do for it.
-    It proves what the vendor directory claims to hold, not that its source files match.
-    """
-    package = upgrade.package
-    found = []
+
+@dataclass(frozen=True)
+class _Vendored:
+    explicit: frozenset[_GoModule]
+    replaced: dict[_GoModule, _GoModule]
+    listed: dict[str, list[str]]
+    held: dict[str, list[str]]
+    """The versions of each module that the directory holds packages of."""
+
+
+def _go_vendored(text: str) -> _Vendored:
+    """Read a vendor/modules.txt as Go does, but refuse any line Go would skip over."""
+    explicit: set[_GoModule] = set()
+    replaced: dict[_GoModule, _GoModule] = {}
+    listed: dict[str, list[str]] = {}
+    held: dict[str, list[str]] = {}
+    module: _GoModule | None = None
     for number, line in enumerate(text.splitlines(), start=1):
         words = line.split()
-        if not words or line.startswith("## ") or (len(words) == 1 and words[0][0] != "#"):
+        if line.startswith("## "):
+            if module and "explicit" in [entry.strip() for entry in line[3:].split(";")]:
+                explicit.add(module)
+            continue
+        if not words:
+            continue
+        if len(words) == 1 and words[0][0] != "#":
+            path, version = module or ("", "")
+            if version and version not in held.setdefault(path, []):
+                held[path].append(version)
             continue
         old, arrow, new = " ".join(words[1:]).partition(" => ")
         sides = [old.split(), new.split()] if arrow else [old.split()]
@@ -700,45 +728,151 @@ def _go_vendor_problem(text: str, upgrade: Upgrade, versions: list[str]) -> str 
             or any(len(side) == 2 and not _GO_VERSION.fullmatch(side[1]) for side in sides)
             or (not arrow and len(sides[0]) != 2)
         ):
-            return f"cannot be read (line {number} is not understood)"
-        if all(side[0] != package for side in sides):
-            continue
+            raise UpgradeRefused(f"cannot be read (line {number} is not understood)")
+        module = _go_module(sides[0])
+        if module[1]:
+            listed.setdefault(module[0], []).append(module[1])
         if arrow:
-            return f"lists {package} as replaced, so its vendored copy may be another one"
-        found.append(sides[0][1])
-    if not found and versions:
-        return f"does not list {package}, so the vendored copy was not refreshed"
-    if upgrade.exact:
-        pinned = {go_version(v) for v in versions or [upgrade.to_version]}
-        for version in found:
-            if pinned != {version}:
-                return (
-                    f"lists {package} {version}, not {' or '.join(sorted(pinned))}; "
-                    "Go builds the vendored copy, which was not refreshed"
-                )
-        return None
-    for version in found:
-        for wanted in [upgrade.to_version, *versions]:
-            try:
-                older = compare(GOLANG, version.lstrip("v"), wanted.lstrip("v")) < 0
-            except UncomparableVersions:
-                older = True
-            if older:
-                return (
-                    f"lists {package} {version}, not {go_version(wanted)} or later; "
-                    "Go builds the vendored copy, which was not refreshed"
-                )
+            replaced[module] = _go_module(sides[1])
+    return _Vendored(frozenset(explicit), replaced, listed, held)
+
+
+def _go_module(words: list[str]) -> _GoModule:
+    return words[0], words[1] if len(words) == 2 else ""
+
+
+def _go_replacements(text: str, moved: Callable[[str], str]) -> dict[_GoModule, _GoModule]:
+    found: dict[_GoModule, _GoModule] = {}
+    for _, verb, arguments in _go_directives(text):
+        if verb != "replace":
+            continue
+        arrow = arguments.index("=>") if "=>" in arguments else 0
+        old, new = arguments[:arrow], arguments[arrow + 1 :]
+        if len(old) not in (1, 2) or len(new) not in (1, 2):
+            raise UpgradeRefused("cannot be compared with a replace line that is not understood")
+        target = _go_module(new) if len(new) == 2 else (moved(new[0]), "")
+        if found.setdefault(_go_module(old), target) != target:
+            raise UpgradeRefused(f"cannot be compared with two replacements of {old[0]}")
+    return found
+
+
+def _go_vendor_problem(
+    text: str,
+    upgrade: Upgrade,
+    versions: list[str],
+    modules: dict[str, str],
+    workspace: tuple[str, str] | None = None,
+) -> str | None:
+    """Why Go would not build the upgraded package from this vendor/modules.txt, or None.
+
+    `modules` holds the go.mod of every main module by its directory, and `workspace` the go.work
+    and its directory. Go refuses to build when any requirement or replacement in them differs
+    from the list, also of an unrelated module. A list that agrees shows what the vendor directory
+    claims to hold, not that its source files match.
+    """
+    try:
+        vendored = _go_vendored(text)
+        problem = _go_vendor_mismatch(vendored, modules, workspace)
+    except UpgradeRefused as exc:
+        return str(exc)
+    if problem:
+        return f"{problem}, so Go refuses to build from it"
+
+    package, target = upgrade.package, go_version(upgrade.to_version)
+    # A pin usually goes back to an earlier version, so a later one is no better than an older one.
+    accepted = versions or ([target] if upgrade.exact else [])
+    for version in vendored.held.get(package, []):
+        if accepted and version not in accepted:
+            wanted = " or ".join(accepted)
+        elif not upgrade.exact and _go_older(version, target):
+            wanted = f"{target} or later"
+        else:
+            continue
+        return f"holds {package} {version}, not {wanted}; Go builds the vendored copy"
+    return None
+
+
+def _go_older(version: str, than: str) -> bool:
+    try:
+        return compare(GOLANG, version.lstrip("v"), than.lstrip("v")) < 0
+    except UncomparableVersions:
+        return True
+
+
+def _go_vendor_mismatch(
+    vendored: _Vendored, modules: dict[str, str], workspace: tuple[str, str] | None
+) -> str | None:
+    """The first difference that Go's own vendor consistency check reports, or None."""
+    required: set[_GoModule] = set()
+    names: set[str] = set()
+    for directory, text in modules.items():
+        path = _join(directory, GO_MOD)
+        problem = _go_syntax_problem(text)
+        if problem:
+            raise UpgradeRefused(f"cannot be compared with {path} ({problem})")
+        names |= {args[0] for _, verb, args in _go_directives(text) if verb == "module" and args}
+        for module in _go_requirements(text):
+            required.add(module)
+            if module in vendored.explicit:
+                continue
+            name, version = module
+            others = vendored.listed.get(name, [])
+            if version in others:
+                return f"lists {name} {version} without marking it explicit; {path} requires it"
+            if others:
+                return f"lists {name} {', '.join(others)}, not {version}; {path} requires that one"
+            return f"does not list {name} {version}, which {path} requires"
+    # Since Go 1.17 the go.mod of a single module names everything it builds, indirect or not.
+    complete = workspace is None and not any(
+        _go_before(text, GO_REQUIRES_ALL_SINCE) for text in modules.values()
+    )
+    for name, version in ((name, v) for name, held in vendored.held.items() for v in held):
+        if (name, version) in required:
+            continue
+        if complete or (name, version) in vendored.explicit:
+            return f"holds {name} {version}, which no go.mod requires"
+
+    def moved(directory: str) -> Callable[[str], str]:
+        def relative(target: str) -> str:
+            """A local replacement as `go work vendor` writes it: relative to the go.work."""
+            if workspace is None or target.startswith("/"):
+                return target
+            path = posixpath.relpath(posixpath.join(directory, target), workspace[0])
+            return path if path.split("/")[0] in (".", "..") else f"./{path}"
+
+        return relative
+
+    first = _go_replacements(workspace[1], str) if workspace else {}
+    others = [_go_replacements(text, moved(directory)) for directory, text in modules.items()]
+
+    def replacement(module: _GoModule) -> _GoModule | None:
+        name, version = module
+        if name in names and not version:
+            return None
+        found = {
+            table.get(module) or table[(name, "")]
+            for table in ([first] if first.keys() & {module, (name, "")} else others)
+            if module in table or (name, "") in table
+        }
+        if len(found) > 1:
+            raise UpgradeRefused(f"cannot be compared with two replacements of {name}")
+        return next(iter(found), None)
+
+    for module in sorted({*first, *(m for table in others for m in table), *vendored.replaced}):
+        wanted, actual = replacement(module), vendored.replaced.get(module)
+        if wanted != actual:
+            name = " ".join(module).strip()
+            if actual is None:
+                return f"does not list {name} as replaced, but it is"
+            if wanted is None:
+                return f"lists {name} as replaced, but it is not"
+            return f"lists {name} as replaced by another target"
     return None
 
 
 def _go_member_problem(
-    path: str,
-    package: str,
-    versions: list[str],
-    selected: list[str],
-    read: Callable[[str], str | None],
+    path: str, text: str | None, package: str, versions: list[str], selected: list[str]
 ) -> str | None:
-    text = read(path)
     if text is None:
         return f"{path} is missing"
     problem = _go_syntax_problem(text)
