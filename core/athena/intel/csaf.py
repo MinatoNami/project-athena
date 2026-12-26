@@ -93,6 +93,7 @@ class IndexEntry:
     url: str
     hashes: tuple[str, ...] = field(default=(), compare=False)
     signature: str | None = field(default=None, compare=False)
+    later_page: bool = field(default=False, compare=False)
 
     @property
     def cursor(self) -> str:
@@ -220,12 +221,35 @@ def rolie_entries(feed: dict[str, Any], feed_url: str) -> list[IndexEntry]:
 
 
 def rolie_listing(feed: dict[str, Any], feed_url: str) -> tuple[list[IndexEntry], bool]:
+    """One page's documents, and whether they are certainly the whole listing."""
+    entries, understood = rolie_page(feed, feed_url)
+    return entries, understood and not next_page_links(feed)
+
+
+def next_page_links(feed: dict[str, Any]) -> list[Any]:
+    """The reference of every `next` link of a page, usable or not."""
+    envelope = feed.get("feed")
+    if not isinstance(envelope, dict):
+        return []
+    return [
+        link.get("href")
+        for link in _link_rows(envelope)
+        if str(link.get("rel") or "").lower() == "next"
+    ]
+
+
+def rolie_page(feed: dict[str, Any], feed_url: str) -> tuple[list[IndexEntry], bool]:
+    """One page's documents, and whether all of its rows and links were understood."""
     entries: list[IndexEntry] = []
     envelope = feed.get("feed")
     rows = envelope.get("entry") if isinstance(envelope, dict) else None
     if not isinstance(rows, list):
         return entries, False
-    complete = not _has_next_page(envelope)
+    links = envelope.get("link")
+    # A link that cannot be read may have been the one to the next page.
+    complete = links is None or (
+        isinstance(links, list) and all(isinstance(link, dict) for link in links)
+    )
     for entry in rows:
         if not isinstance(entry, dict):
             complete = False
@@ -267,10 +291,6 @@ def _absolute(base: str, reference: str) -> str | None:
 def _link_rows(holder: dict[str, Any]) -> list[dict[str, Any]]:
     links = holder.get("link")
     return [link for link in links if isinstance(link, dict)] if isinstance(links, list) else []
-
-
-def _has_next_page(envelope: dict[str, Any]) -> bool:
-    return any(link.get("rel") == "next" for link in _link_rows(envelope))
 
 
 def _links(entry: dict[str, Any], rel: str, feed_url: str) -> list[str]:

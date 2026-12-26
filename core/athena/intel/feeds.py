@@ -8,6 +8,7 @@ import re
 import tempfile
 import zipfile
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -195,6 +196,8 @@ CSAF_WELL_KNOWN = "https://{domain}/.well-known/csaf/provider-metadata.json"
 CSAF_SECURITY_TXT = "https://{domain}/.well-known/security.txt"
 CSAF_DNS = "https://csaf.data.security.{domain}"
 CSAF_MAX_DOCUMENT_BYTES = 32 << 20
+ROLIE_MAX_PAGES = 100
+ROLIE_MAX_REDIRECTS = 5
 
 
 class DocumentError(FeedError):
@@ -208,6 +211,10 @@ def _csaf_get(client: httpx.Client, url: str) -> httpx.Response:
         response = client.get(url)
     except httpx.HTTPError as exc:
         raise FeedError(f"CSAF {url}: {exc}") from exc
+    return _csaf_checked(response, url)
+
+
+def _csaf_checked(response: httpx.Response, url: str) -> httpx.Response:
     if response.status_code != 200:
         kind = DocumentError if response.status_code in (404, 410) else FeedError
         raise kind(f"CSAF {url}: HTTP {response.status_code}")
@@ -278,10 +285,75 @@ def csaf_document_listing(
         entries += found
         complete = complete and ok
     for feed_url in csaf.public_rolie_feeds(metadata):
-        found, ok = csaf.rolie_listing(_csaf_json(client, feed_url), feed_url)
+        found, ok = rolie_feed_listing(client, feed_url)
         entries += found
         complete = complete and ok
     return csaf.merge_index(entries), complete
+
+
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
+
+
+def _page_key(url: httpx.URL) -> str:
+    return str(url.copy_with(fragment=None))
+
+
+def _next_rolie_page(
+    client: httpx.Client, links: list[Any], page_url: httpx.URL, seen: set[str]
+) -> tuple[httpx.URL, dict[str, Any]]:
+    """Fetch the page a `next` link names, adding every URL visited on the way to `seen`.
+
+    Redirects are followed by hand, so each hop is checked before it is requested.
+    """
+    if len(links) != 1 or not isinstance(links[0], str) or not links[0].strip():
+        raise FeedError(f"CSAF {page_url}: unusable next link")
+    try:
+        url = page_url.join(links[0].strip())
+        for _ in range(ROLIE_MAX_REDIRECTS + 1):
+            if url.scheme != "https" or _origin(url) != _origin(page_url):
+                raise FeedError(f"CSAF {page_url}: next page {url} is on another origin")
+            if _page_key(url) in seen:
+                raise FeedError(f"CSAF {page_url}: next page {url} was already read")
+            seen.add(_page_key(url))
+            response = client.get(url, follow_redirects=False)
+            if response.next_request is None:
+                body = _csaf_checked(response, str(url)).content
+                return url, csaf_json_object(body, str(url))
+            url = response.next_request.url
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise FeedError(f"CSAF {page_url}: next page: {exc}") from exc
+    raise FeedError(f"CSAF {page_url}: next page redirects too often")
+
+
+def rolie_feed_listing(
+    client: httpx.Client, feed_url: str
+) -> tuple[list[csaf.IndexEntry], bool]:
+    """Every page of a ROLIE feed, and whether the walk reached the end and understood it all.
+
+    A first page that cannot be fetched raises. A later one ends the walk, and what was read
+    before it is kept. No request is conditional, so an unchanged page never hides a later one.
+    """
+    response = _csaf_get(client, feed_url)
+    page = csaf_json_object(response.content, feed_url)
+    asked = httpx.URL(feed_url)
+    url = response.url if _origin(response.url) == _origin(asked) else asked
+    seen = {_page_key(asked), _page_key(url)}
+    entries, complete = csaf.rolie_page(page, str(url))
+    pages = 1
+    while links := csaf.next_page_links(page):
+        try:
+            if pages >= ROLIE_MAX_PAGES:
+                raise FeedError(f"CSAF {feed_url}: more than {ROLIE_MAX_PAGES} pages")
+            url, page = _next_rolie_page(client, links, url, seen)
+        except FeedError as exc:
+            log.warning("intel.rolie_incomplete", feed=feed_url, pages=pages, error=str(exc))
+            return entries, False
+        pages += 1
+        found, understood = csaf.rolie_page(page, str(url))
+        entries += [replace(entry, later_page=True) for entry in found]
+        complete = complete and understood
+    return entries, complete
 
 
 def fetch_csaf_document(client: httpx.Client, url: str) -> dict[str, Any]:
