@@ -139,7 +139,7 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
                 retracted = retraction.documents
                 tally(retraction.outcomes)
             else:
-                skipped.append("listing: rows could not be read, retraction skipped")
+                skipped.append("listing: not read in full, retraction skipped")
             keys = csaf_integrity.ProviderKeys(client, metadata)
             with session_scope() as session:
                 fresh, failed = csaf_ledger.backlog(session, name, index)
