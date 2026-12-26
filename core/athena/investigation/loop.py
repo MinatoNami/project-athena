@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import time
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Any
 
 import structlog
@@ -11,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from athena.audit import record_isolated
 from athena.investigation.evidence import DeferredRequest, file_deferred, file_evidence_request
-from athena.investigation.tools import TOOL_DESCRIPTIONS, ToolError, call_tool
+from athena.investigation.tools import TOOL_DESCRIPTIONS, TOOLS, ToolError, call_tool
 from athena.investigation.verdict import (
     VERDICT_SCHEMA,
     MalformedVerdict,
@@ -107,6 +109,7 @@ class Investigation:
     denials: list[dict[str, Any]] = field(default_factory=list)
     evidence_requests: list[dict[str, Any]] = field(default_factory=list)
     scope: InvestigationScope | None = None
+    live_tools: list[str] = field(default_factory=list)
 
     @property
     def succeeded(self) -> bool:
@@ -276,6 +279,63 @@ def screening_key(screening: Screening, value: Any) -> Any:
     return {"complete": screening.complete, "rules": screening.rule_ids(), "screened": value}
 
 
+ToolCall = tuple[str, tuple[tuple[str, str], ...]]
+ToolSnapshot = dict[ToolCall, dict[str, Any]]
+
+
+def tool_call_key(name: str, arguments: dict[str, str]) -> ToolCall:
+    return name, tuple(sorted(arguments.items()))
+
+
+def snapshot_tools(
+    session: Session, *, asset_id: Any, component_id: Any, vulnerability_id: str
+) -> ToolSnapshot:
+    ids = {
+        "asset_id": str(asset_id),
+        "component_id": str(component_id),
+        "vulnerability_id": str(vulnerability_id),
+    }
+    answers: ToolSnapshot = {}
+    for name, tool in TOOLS.items():
+        parameters = [p for p in inspect.signature(tool).parameters.values() if p.name != "session"]
+        required = [p.name for p in parameters if p.default is p.empty]
+        if not set(required) <= set(ids):
+            continue
+        optional = [p.name for p in parameters if p.default is not p.empty and p.name in ids]
+        for size in range(len(optional) + 1):
+            for chosen in combinations(optional, size):
+                arguments = {key: ids[key] for key in (*required, *chosen)}
+                answers[tool_call_key(name, arguments)] = call_tool(session, name, arguments)
+    return answers
+
+
+def snapshot_screening(answers: ToolSnapshot, *, asset_id: Any) -> list[Any]:
+    keyed = []
+    for (name, arguments), answer in sorted(answers.items(), key=lambda item: item[0]):
+        value = str(asset_id) if "asset_id" in dict(arguments) else answer
+        key = screening_key(screen({name: answer}, source=f"tool:{name}"), value)
+        if key != "clean":
+            keyed.append([name, sorted(dict(arguments)), key])
+    return keyed
+
+
+def answer_tool(
+    session: Session,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    snapshot: ToolSnapshot | None,
+    result: Investigation,
+) -> dict[str, Any]:
+    if snapshot is not None:
+        answer = snapshot.get(tool_call_key(name, arguments))
+        if answer is not None:
+            return answer
+    answer = call_tool(session, name, arguments)
+    result.live_tools.append(name)
+    return answer
+
+
 class _Guard:
     def __init__(
         self, result: Investigation, *, subject: str, asset_id: str, vulnerability_id: str
@@ -398,6 +458,7 @@ def investigate(
     max_evidence_requests: int = 0,
     evidence_results: list[dict[str, Any]] | None = None,
     shown_evidence: list[dict[str, Any]] | None = None,
+    tool_snapshot: ToolSnapshot | None = None,
     scope: InvestigationScope | None = None,
 ) -> Investigation:
     started = time.monotonic()
@@ -536,7 +597,9 @@ def investigate(
                 continue
             ledger.record(name)
             try:
-                output = call_tool(session, name, arguments)
+                output = answer_tool(
+                    session, name, arguments, snapshot=tool_snapshot, result=result
+                )
                 tools_called.add(name)
                 if output.get("truncated") or len(_dump({name: output})) > MAX_QUOTED_CHARS:
                     incomplete_evidence.add(name)

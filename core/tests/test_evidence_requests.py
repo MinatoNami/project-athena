@@ -6,6 +6,7 @@ import re
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,7 +38,7 @@ from athena.investigation.evidence import (
     evidence_scope,
     file_evidence_request,
 )
-from athena.investigation.tools import TOOL_DESCRIPTIONS, TOOLS
+from athena.investigation.tools import TOOL_DESCRIPTIONS, TOOLS, ToolError, call_tool
 from athena.llm.policy import (
     CallLedger,
     EvidenceRequest,
@@ -876,6 +877,23 @@ def test_a_flagged_name_is_recorded_again_when_the_verdict_comes_from_the_cache(
     assert audits[1]["subject"] == f"finding:{finding.id}"
 
 
+def _service(estate, finding: Finding, process: str) -> Asset:
+    service = Asset(
+        kind="service",
+        identity_key=f"ev-svc-{uuid.uuid4().hex}",
+        display_name="nginx:443",
+        exposure="internet",
+        attributes={"port": 443, "process": process},
+    )
+    estate.session.add(service)
+    estate.session.flush()
+    estate.session.add(
+        AssetEdge(src_id=service.id, dst_id=finding.asset_id, relation="listens_on")
+    )
+    estate.session.flush()
+    return service
+
+
 @pytestmark_db
 @pytest.mark.parametrize("flagged_first", [False, True])
 def test_a_host_whose_tool_answers_are_flagged_does_not_share_a_verdict(
@@ -888,19 +906,7 @@ def test_a_host_whose_tool_answers_are_flagged_does_not_share_a_verdict(
     _answering(monkeypatch, lambda: None)
     findings = [_twin(estate, name) for name in (*CLEAN_NAMES, "web-03")]
     for i, finding in enumerate(findings):
-        service = Asset(
-            kind="service",
-            identity_key=f"ev-svc-{uuid.uuid4().hex}",
-            display_name="nginx:443",
-            exposure="internet",
-            attributes={"port": 443, "process": FLAGGED_NAME if i == 0 else "nginx"},
-        )
-        estate.session.add(service)
-        estate.session.flush()
-        estate.session.add(
-            AssetEdge(src_id=service.id, dst_id=finding.asset_id, relation="listens_on")
-        )
-    estate.session.flush()
+        _service(estate, finding, FLAGGED_NAME if i == 0 else "nginx")
 
     order = findings if flagged_first else [*findings[1:], findings[0]]
     statuses = [investigate_finding({"finding_id": str(f.id)})["status"] for f in order]
@@ -909,6 +915,162 @@ def test_a_host_whose_tool_answers_are_flagged_does_not_share_a_verdict(
         if flagged_first
         else ["investigated", "cached", "investigated"]
     )
+
+
+def _asking_for_ports(monkeypatch, during) -> list[str]:
+    prompts: list[str] = []
+
+    def complete_json(**kwargs):
+        prompts.append(kwargs["prompt"])
+        if "Called list_listening_ports" in kwargs["prompt"]:
+            reply = _verdict()
+        else:
+            if len(prompts) == 1:
+                during()
+            asset_id = kwargs["prompt"].split("asset_id=")[1].split(",")[0]
+            reply = {"tool": "list_listening_ports", "arguments": {"asset_id": asset_id}}
+        return reply, SimpleNamespace(prompt_tokens=1, completion_tokens=1, model="fake")
+
+    monkeypatch.setattr(loop, "complete_json", complete_json)
+    return prompts
+
+
+def _flag_in_answer(estate, finding: Finding):
+    estate.session.refresh(finding)
+    record = estate.session.get(InvestigationRecord, finding.investigation_id)
+    return record.signals["untrusted_instructions"]["value"]
+
+
+def _ask_again(estate, finding: Finding) -> str:
+    from athena.workers.investigate import investigate_finding
+
+    finding.investigation_id = None
+    finding.state = "discovered"
+    estate.session.flush()
+    return investigate_finding({"finding_id": str(finding.id)})["status"]
+
+
+@pytestmark_db
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("nginx", FLAGGED_NAME), (FLAGGED_NAME, "nginx")],
+    ids=["clean_then_flagged", "flagged_then_clean"],
+)
+def test_a_process_name_that_changes_mid_investigation_never_splits_the_verdict_from_its_key(
+    ingest_session, monkeypatch, before, after
+):
+    from athena.workers.investigate import investigate_finding
+
+    estate = ingest_session
+    monkeypatch.setattr(loop, "record_isolated", lambda **kw: None)
+    changed, peer = (_twin(estate, name) for name in CLEAN_NAMES)
+    service = _service(estate, changed, before)
+    _service(estate, peer, "nginx")
+
+    def rename():
+        service.attributes = {**service.attributes, "process": after}
+        estate.session.flush()
+
+    prompts = _asking_for_ports(monkeypatch, rename)
+    was_flagged = before == FLAGGED_NAME
+
+    assert investigate_finding({"finding_id": str(changed.id)})["status"] == "investigated"
+    assert (FLAGGED_NAME in prompts[1]) is was_flagged
+    assert _flag_in_answer(estate, changed) is was_flagged
+
+    status = investigate_finding({"finding_id": str(peer.id)})["status"]
+    assert status == ("investigated" if was_flagged else "cached")
+    assert _flag_in_answer(estate, peer) is False
+
+    assert _ask_again(estate, changed) == ("cached" if was_flagged else "investigated")
+    assert _flag_in_answer(estate, changed) is not was_flagged
+
+
+@pytestmark_db
+def test_a_verdict_that_used_a_live_tool_answer_is_kept_but_never_shared(
+    ingest_session, monkeypatch
+):
+    from athena.workers import investigate as worker
+
+    estate = ingest_session
+    findings = [_twin(estate, name) for name in CLEAN_NAMES]
+    for finding in findings:
+        _service(estate, finding, "nginx")
+
+    def without_ports(session, **ids):
+        answers = loop.snapshot_tools(session, **ids)
+        return {k: v for k, v in answers.items() if k[0] != "list_listening_ports"}
+
+    monkeypatch.setattr(worker, "snapshot_tools", without_ports)
+    _asking_for_ports(monkeypatch, lambda: None)
+
+    for finding in findings:
+        result = worker.investigate_finding({"finding_id": str(finding.id)})
+        assert result["status"] == "investigated"
+        assert _flag_in_answer(estate, finding) is False
+    assert _ask_again(estate, findings[0]) == "investigated"
+
+
+@pytestmark_db
+def test_the_snapshot_answers_every_call_policy_allows(estate):
+    ids = {
+        "asset_id": str(estate.asset.id),
+        "component_id": str(estate.component.id),
+        "vulnerability_id": estate.finding.vulnerability_id,
+    }
+    snapshot = loop.snapshot_tools(estate.session, **ids)
+    answered = set()
+    for name in TOOLS:
+        for size in range(len(ids) + 1):
+            for chosen in combinations(ids, size):
+                arguments = {key: ids[key] for key in chosen}
+                try:
+                    live = call_tool(estate.session, name, arguments)
+                except ToolError as exc:
+                    assert "wrong arguments" in str(exc)
+                    continue
+                key = loop.tool_call_key(name, arguments)
+                assert snapshot[key].keys() == live.keys()
+                answered.add(key)
+    assert answered == set(snapshot)
+    assert {name for name, _ in answered} == set(TOOLS)
+    assert len([name for name, _ in answered if name == "query_events"]) == 2
+
+
+@pytestmark_db
+@pytest.mark.parametrize("target", ["asset_wide_events", "advisory"])
+def test_the_key_covers_text_from_every_tool_call(ingest_session, monkeypatch, target):
+    from athena.investigation.sources import use_event_source
+    from athena.workers.investigate import _load, investigate_finding
+
+    estate = ingest_session
+    monkeypatch.setattr(loop, "record_isolated", lambda **kw: None)
+    _answering(monkeypatch, lambda: None)
+    findings = [_twin(estate, name) for name in CLEAN_NAMES]
+    clean = _load(str(findings[0].id))["fingerprint"]
+
+    class Events:
+        name = "fake"
+
+        def query(self, session, *, asset_id, vulnerability_id, limit):
+            text = "ok" if vulnerability_id else FLAGGED_NAME
+            return {"source": "none", "reason": text}
+
+    if target == "advisory":
+        estate.session.get(
+            Vulnerability, estate.finding.vulnerability_id
+        ).details = FLAGGED_NAME
+        estate.session.flush()
+    else:
+        use_event_source(Events())
+    try:
+        assert _load(str(findings[0].id))["fingerprint"] != clean
+        statuses = [investigate_finding({"finding_id": str(f.id)})["status"] for f in findings]
+    finally:
+        use_event_source(None)
+    assert statuses == [
+        "investigated", "cached" if target == "advisory" else "investigated"
+    ]
 
 
 def test_a_result_with_nothing_that_fits_is_left_out_rather_than_claimed():
