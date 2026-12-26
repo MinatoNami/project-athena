@@ -17,6 +17,7 @@ from athena.config import get_settings
 CLIENT_IP_HEADER = "x-athena-client-ip"
 FORWARDED_FOR_HEADER = "x-forwarded-for"
 LIMITER_STATE_ATTR = "auth_rate_limiter"
+ENROL_LIMITER_STATE_ATTR = "node_enrol_rate_limiter"
 TRUSTED_PROXIES_STATE_ATTR = "trusted_proxies"
 CLIENT_IP_REQUEST_ATTR = "athena_client_ip"
 IPV6_BUCKET_PREFIX = 64
@@ -217,11 +218,39 @@ def install(state: object) -> None:
             settings.auth_rate_limit_attempts, settings.auth_rate_limit_window_seconds
         ),
     )
+    setattr(
+        state,
+        ENROL_LIMITER_STATE_ATTR,
+        SlidingWindowLimiter(
+            settings.node_enrol_rate_limit_attempts,
+            settings.node_enrol_rate_limit_window_seconds,
+        ),
+    )
 
 
 def auth_rate_limit(request: Request) -> None:
+    _enforce(
+        request,
+        LIMITER_STATE_ATTR,
+        audit_action="AUTH_RATE_LIMITED",
+        refusal="Too many sign-in attempts from this address; try again later",
+    )
+
+
+def node_enrol_rate_limit(request: Request) -> None:
+    """Runs as a dependency, before the body is read, so a refusal never looks at
+    or consumes the enrolment token. Its budget is separate from sign-in's."""
+    _enforce(
+        request,
+        ENROL_LIMITER_STATE_ATTR,
+        audit_action="NODE_ENROL_RATE_LIMITED",
+        refusal="Too many enrolment attempts from this address; try again later",
+    )
+
+
+def _enforce(request: Request, limiter_attr: str, *, audit_action: str, refusal: str) -> None:
     ip = client_ip(request)
-    limiter: SlidingWindowLimiter = getattr(request.app.state, LIMITER_STATE_ATTR)
+    limiter: SlidingWindowLimiter = getattr(request.app.state, limiter_attr)
     bucket = bucket_for(ip)
     verdict = limiter.hit(bucket)
     if verdict.allowed:
@@ -229,7 +258,7 @@ def auth_rate_limit(request: Request) -> None:
     if verdict.newly_tripped:
         record_isolated(
             actor="anonymous",
-            action="AUTH_RATE_LIMITED",
+            action=audit_action,
             subject=f"ip:{bucket}",
             detail={
                 "ip": ip,
@@ -241,6 +270,6 @@ def auth_rate_limit(request: Request) -> None:
         )
     raise HTTPException(
         status.HTTP_429_TOO_MANY_REQUESTS,
-        "Too many sign-in attempts from this address; try again later",
+        refusal,
         headers={"Retry-After": str(verdict.retry_after)},
     )

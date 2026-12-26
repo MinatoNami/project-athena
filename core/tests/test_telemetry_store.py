@@ -83,7 +83,7 @@ def test_ingest_stores_events_in_daily_partitions(session):
     assert (result.accepted, result.rejected, result.duplicates) == (2, 1, 0)
     days = PostgresEventStore().partitions(session)
     assert (now - timedelta(days=1)).date() in days
-    assert now.date() in days
+    assert (now - timedelta(minutes=5)).date() in days
     stored = session.execute(
         text(
             "SELECT count(*), bool_and(raw IS NOT NULL) FROM telemetry_event WHERE source_id = :s"

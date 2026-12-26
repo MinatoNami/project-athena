@@ -69,6 +69,7 @@ def indicator_schedule() -> list[tuple[str, int, str, dict]]:
 
 
 NODE_SWEEP_INTERVAL = 60
+NODE_STATUS_SWEEP_INTERVAL = 60
 NONCE_SWEEP_INTERVAL = 300
 CORRELATION_SWEEP_INTERVAL = 300
 IMAGE_SWEEP_INTERVAL = 600
@@ -96,6 +97,18 @@ def _sweep_nodes(session, last_run: dict[str, float], now: float) -> None:
         created = enqueue_collection(session, node)
         if created:
             log.info("scheduler.node_collection", node=str(node.id), tasks=created)
+
+
+def _sweep_node_status(session, last_run: dict[str, float], now: float) -> None:
+    if now - last_run.get("node-status-sweep", 0) < NODE_STATUS_SWEEP_INTERVAL:
+        return
+    last_run["node-status-sweep"] = now
+
+    from athena.queue import enqueue
+    from athena.workers.node_status_jobs import STATUS_SWEEP_KIND
+
+    minute = int(time.time() // NODE_STATUS_SWEEP_INTERVAL)
+    enqueue(session, kind=STATUS_SWEEP_KIND, key=str(minute), priority=3, max_attempts=1)
 
 
 def _sweep_correlation(session, last_run: dict[str, float], now: float) -> None:
@@ -346,6 +359,7 @@ def run() -> None:
 
                 now = time.monotonic()
                 _sweep_nodes(session, last_run, now)
+                _sweep_node_status(session, last_run, now)
                 _sweep_nonces(session, last_run, now)
                 _sweep_idempotency_keys(session, last_run, now)
                 _sweep_correlation(session, last_run, now)

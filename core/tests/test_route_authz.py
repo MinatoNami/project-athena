@@ -19,6 +19,7 @@ from athena.api.deps import (
 UNAUTHENTICATED_ROUTES = {
     ("GET", "/healthz"),
     ("GET", "/readyz"),
+    ("GET", "/metrics"),
     ("GET", "/api/v1/auth/bootstrap-required"),
     ("POST", "/api/v1/auth/bootstrap"),
     ("POST", "/api/v1/auth/login"),

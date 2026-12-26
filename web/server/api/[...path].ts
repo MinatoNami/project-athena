@@ -14,7 +14,11 @@ export default defineEventHandler(async (event) => {
     return { detail: refusal }
   }
 
-  const path = getRouterParam(event, 'path') || ''
+  const path = safeProxyPath(getRouterParam(event, 'path') || '')
+  if (path === null) {
+    setResponseStatus(event, 404)
+    return { detail: 'Not found' }
+  }
   const target = `${config.athenaApiUrl}/api/v1/${path}${getRequestURL(event).search}`
 
   const cookie = getHeader(event, 'cookie')

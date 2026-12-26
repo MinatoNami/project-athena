@@ -750,8 +750,9 @@ def test_a_delayed_older_observation_does_not_overwrite_a_newer_one(session, mon
     assert "newer" in stale["reason"]
 
     assert [r.path for r in _rows(session, HostFile, host)] == [f"{SITE}/new.pth"]
-    assert older.scan_run_id is None
     assert newer.scan_run_id is not None
+    # Covered by the newer run, so fleet health does not count it as a failed collection.
+    assert older.scan_run_id == newer.scan_run_id
 
 
 def _node_and_tasks(session, monkeypatch, capability, results):
