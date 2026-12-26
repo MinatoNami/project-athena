@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
 import subprocess
 import threading
@@ -34,6 +36,8 @@ STOP_POLL = 0.2
 
 
 NO_NETWORK = "none"
+REDACTED = "[redacted]"
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 PROXY_ENV = (
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
     "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
@@ -119,6 +123,7 @@ class SandboxSpec:
     workdir: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     tmpfs_size: str = "256m"
+    secret_env: dict[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         check_network_declaration(self)
@@ -139,6 +144,15 @@ def check_network_declaration(spec: SandboxSpec) -> None:
             f"sandbox environment may not set proxy variables ({', '.join(reserved)}); "
             "the runner sets them from the declared allowlist"
         )
+    secret_names = set(spec.secret_env)
+    clashing = sorted(secret_names & (set(spec.env) | set(PROXY_ENV)))
+    if clashing:
+        raise UndeclaredEgress(
+            f"sandbox secrets may not reuse environment or proxy names ({', '.join(clashing)})"
+        )
+    malformed = sorted(name for name in secret_names if not _ENV_NAME.fullmatch(name))
+    if malformed:
+        raise SandboxError(f"sandbox secret names must be plain identifiers: {malformed}")
 
 
 def operator_policy(settings: Settings | None = None) -> OperatorPolicy:
@@ -194,6 +208,8 @@ def docker_arguments(
         args += mount.as_args()
     for key, value in {**spec.env, **(extra_env or {})}.items():
         args += ["-e", f"{key}={value}"]
+    for key in spec.secret_env:
+        args += ["-e", key]
     if spec.workdir:
         args += ["-w", spec.workdir]
     args.append(spec.image)
@@ -363,7 +379,11 @@ def _run_container(
 
     try:
         proc = subprocess.run(  # noqa: S603, S607
-            args, capture_output=True, timeout=spec.timeout, check=False
+            args,
+            capture_output=True,
+            timeout=spec.timeout,
+            check=False,
+            env={**os.environ, **spec.secret_env} if spec.secret_env else None,
         )
     except subprocess.TimeoutExpired:
         log.warning("sandbox.timeout", container=name, image=spec.image, timeout=spec.timeout)
@@ -383,6 +403,7 @@ def _run_container(
     truncated = len(proc.stdout) > MAX_OUTPUT_BYTES
     stdout = proc.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace")
     stderr = proc.stderr[-8192:].decode("utf-8", "replace")
+    stdout, stderr = redact_secrets(stdout, spec), redact_secrets(stderr, spec)
 
     if truncated:
         log.warning("sandbox.output_truncated", image=spec.image, limit=MAX_OUTPUT_BYTES)
@@ -390,6 +411,13 @@ def _run_container(
     return SandboxResult(
         exit_code=proc.returncode, stdout=stdout, stderr=stderr, truncated=truncated
     )
+
+
+def redact_secrets(text: str, spec: SandboxSpec) -> str:
+    for value in sorted(spec.secret_env.values(), key=len, reverse=True):
+        if value:
+            text = text.replace(value, REDACTED)
+    return text
 
 
 def sandbox_available() -> bool:

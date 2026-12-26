@@ -428,6 +428,89 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
         connection.execute(text("DELETE FROM sandbox_run WHERE id = :id"), {"id": run_id})
 
 
+INDICATOR_INSERT = (
+    "INSERT INTO indicator (source, source_ref, type, value, confidence, valid_from,"
+    " valid_until, asserted_at, content_hash) VALUES ('misp', 'role-probe', 'ipv4',"
+    " '192.0.2.1', 50, now(), now() + interval '1 day', now(), 'x')"
+)
+
+
+def test_the_worker_writes_indicators_and_matches_but_never_deletes_them(role_engines):
+    with role_engines[WORKER].connect() as connection:
+        connection.execute(text(INDICATOR_INSERT))
+        connection.execute(text("UPDATE indicator SET confidence = confidence"))
+        connection.execute(text("UPDATE indicator_match SET confidence = confidence"))
+        connection.rollback()
+    _denied(role_engines[WORKER], "DELETE FROM indicator")
+    _denied(role_engines[WORKER], "DELETE FROM indicator_match")
+
+
+@pytest.mark.parametrize("role", [API, SCHEDULER, SIGNER, EXECUTOR, EGRESS_PROXY])
+def test_only_the_worker_writes_indicators(role_engines, role):
+    _denied(role_engines[role], INDICATOR_INSERT)
+    _denied(role_engines[role], "UPDATE indicator_match SET retracted_at = now()")
+
+
+def test_the_api_reads_indicators_and_matches(role_engines):
+    _allowed(role_engines[API], "SELECT 1 FROM indicator LIMIT 1")
+    _allowed(role_engines[API], "SELECT 1 FROM indicator_match LIMIT 1")
+
+
+def test_only_the_worker_may_create_or_drop_telemetry_partitions(role_engines, engine):
+    today = datetime.now(UTC).date()
+    for role in (API, SCHEDULER, SIGNER, EXECUTOR, EGRESS_PROXY):
+        _denied(role_engines[role], "SELECT telemetry_ensure_partition(:d)", {"d": today})
+        _denied(
+            role_engines[role],
+            "SELECT telemetry_drop_partitions_before(:d)",
+            {"d": today - timedelta(days=400)},
+        )
+    with role_engines[WORKER].connect() as connection:
+        name = connection.execute(
+            text("SELECT telemetry_ensure_partition(:d)"), {"d": today}
+        ).scalar_one()
+        connection.commit()
+    assert name == f"telemetry_event_{today:%Y%m%d}"
+    with engine.connect() as connection:
+        public = connection.execute(
+            text(
+                "SELECT bool_or(has_function_privilege('public', p.oid, 'EXECUTE')) "
+                "FROM pg_proc p WHERE p.proname LIKE 'telemetry_%'"
+            )
+        ).scalar_one()
+    assert public is False
+
+
+@pytest.mark.parametrize(
+    ("role", "statement"),
+    [
+        (WORKER, "CREATE TABLE telemetry_part.smuggled (id int)"),
+        (WORKER, "DROP TABLE telemetry_event"),
+        (WORKER, "DELETE FROM telemetry_event"),
+        (
+            WORKER,
+            "INSERT INTO telemetry_batch (id, source_id, format, records, record_count, "
+            "received_by) VALUES (gen_random_uuid(), 's', 'tetragon', '[]', 0, 'x')",
+        ),
+        (API, "INSERT INTO telemetry_source (source_id, format) VALUES ('s', 'tetragon')"),
+        (API, "UPDATE telemetry_source SET accepted = 0"),
+        (API, "DELETE FROM telemetry_coverage"),
+        (SCHEDULER, "SELECT 1 FROM telemetry_event LIMIT 1"),
+    ],
+)
+def test_telemetry_tables_follow_least_privilege(role_engines, role, statement):
+    _denied(role_engines[role], statement)
+
+
+def test_the_api_stages_batches_and_reads_events(role_engines):
+    _allowed(
+        role_engines[API],
+        "INSERT INTO telemetry_batch (id, source_id, format, records, record_count, received_by) "
+        "VALUES (gen_random_uuid(), 's', 'tetragon', '[]', 0, 'x') RETURNING id",
+    )
+    _allowed(role_engines[API], "SELECT id FROM telemetry_event LIMIT 1")
+
+
 MANDATE_INSERT = (
     "INSERT INTO investigation_mandate (mandate_id, finding_id, key_id, canonical_body, "
     "signature, issued_at, expires_at) VALUES (gen_random_uuid(), gen_random_uuid(), 'k', "

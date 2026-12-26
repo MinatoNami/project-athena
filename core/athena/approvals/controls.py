@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from athena.approvals.plans import IRREVERSIBLE_ACTIONS
+from athena.approvals.plans import IRREVERSIBLE_ACTIONS, RUNTIME_POLICY_ACTIONS
 
 RECOMMEND_ONLY = 0
 ONE_CLICK = 1
@@ -21,7 +21,10 @@ WINDOW_KINDS = (MAINTENANCE, FREEZE)
 STALE_REVISION = "the finding or advisory was revised since the dry run"
 STALE_FINDING = "the finding no longer exists"
 ISOLATE_CONTAINER = "host.container_isolate"
-LEVEL_CAPS: dict[str, int] = {ISOLATE_CONTAINER: ONE_CLICK}
+LEVEL_CAPS: dict[str, int] = {
+    ISOLATE_CONTAINER: ONE_CLICK,
+    **{action: ONE_CLICK for action in sorted(RUNTIME_POLICY_ACTIONS)},
+}
 
 
 class DeferredLevel(ValueError):
@@ -90,8 +93,8 @@ def configure_autonomy(
     cap = LEVEL_CAPS.get(action_class)
     if cap is not None and level > cap:
         raise ValueError(
-            f"{action_class} is capped at level {cap}: isolation runs only under a grant an "
-            "approver signs, never automatically (decision 6.3)"
+            f"{action_class} is capped at level {cap}: it runs only under a grant an approver "
+            "signs, never automatically (decision 6.3)"
         )
     if action_class in IRREVERSIBLE_ACTIONS and level > ONE_CLICK:
         raise ValueError(f"{action_class} is irreversible: autonomy level 0 or 1 only")
@@ -209,6 +212,12 @@ def _active(session: Session, kind: str, action_class: str, now: datetime) -> li
 
 
 def staleness(session: Session, change: Any) -> str | None:
+    if getattr(change, "action", None) in RUNTIME_POLICY_ACTIONS:
+        from athena.runtime.deployments import staleness as runtime_staleness
+
+        stale = runtime_staleness(session, change)
+        if stale is not None:
+            return stale
     if change.finding_id is None:
         return None
     row = session.execute(

@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+import structlog
+
+from athena.audit import record
+from athena.cloud.accounts import open_credential
+from athena.cloud.ingest import ingest
+from athena.db.base import session_scope
+from athena.db.models import CloudAccount, CloudCredential
+from athena.inventory.service import finish_scan, start_scan
+from athena.queue import publish
+from athena.queue.registry import handler
+from athena.scanners import prowler
+from athena.scanners.sandbox import SandboxError
+
+log = structlog.get_logger(__name__)
+
+SCAN_CLOUD = "scan.cloud"
+TOOL = "prowler"
+SCAN_KIND = "cloud"
+
+
+@handler(SCAN_CLOUD)
+def scan_cloud(payload: dict[str, Any]) -> dict[str, Any]:
+    account_id = payload["cloud_account_id"]
+    with session_scope() as session:
+        account = session.get(CloudAccount, account_id)
+        if account is None:
+            raise LookupError(f"No such cloud account {account_id}")
+        if not account.enabled:
+            return {"status": "skipped", "reason": "cloud account is disabled"}
+        credential = session.get(CloudCredential, account.credential_id)
+        if credential is None:
+            raise LookupError(f"Cloud account {account_id} has no credential")
+        secret = open_credential(credential)
+        provider, account_ref, regions = (
+            account.provider,
+            account.account_ref,
+            list(account.regions),
+        )
+
+    try:
+        run = prowler.scan(
+            provider=provider, account_ref=account_ref, regions=regions, secret=secret
+        )
+    except SandboxError as exc:
+        _finish(account_id, status="failed", error=str(exc)[:500], version=None, stats={})
+        return {"status": "failed", "reason": str(exc)[:200]}
+
+    if run.records is None:
+        status = "timeout" if run.result.timed_out else "failed"
+        _finish(account_id, status=status, error=run.problem, version=None, stats={})
+        return {"status": status, "reason": run.problem}
+
+    status = "succeeded" if run.complete else "partial"
+    with session_scope() as session:
+        account = session.get(CloudAccount, account_id)
+        scan = start_scan(session, asset=None, kind=SCAN_KIND, tool=TOOL, tool_version=run.version)
+        outcome = ingest(
+            session, account, run.records, complete=run.complete, scan_run_id=str(scan.id)
+        )
+        stats = {
+            **outcome.stats(),
+            "cloud_account_id": str(account.id),
+            "sandbox_run": str(run.result.egress_run) if run.result.egress_run else None,
+        }
+        finish_scan(session, scan, status=status, stats=stats, error=run.problem)
+        _stamp(session, account, scan.id, status)
+        record(
+            session,
+            actor="system:worker",
+            action="CLOUD_SCANNED",
+            subject=f"cloud_account:{account.id}",
+            detail={
+                "status": status,
+                "scan_run_id": str(scan.id),
+                "created": outcome.created,
+                "resolved": outcome.resolved,
+                "unverified": outcome.unverified,
+                "priority": outcome.priority,
+            },
+        )
+    log.info("cloud.scanned", account=str(account_id), status=status)
+    return {"status": status, **outcome.stats()}
+
+
+def _stamp(session, account: CloudAccount, scan_id, status: str) -> None:
+    account.last_scan_at = datetime.now(UTC)
+    account.last_scan_status = status
+    account.last_scan_run_id = scan_id
+    publish(session, topic="cloud", subject_id=str(account.id))
+
+
+def _finish(
+    account_id: str, *, status: str, error: str | None, version: str | None, stats: dict
+) -> None:
+    with session_scope() as session:
+        account = session.get(CloudAccount, account_id)
+        scan = start_scan(session, asset=None, kind=SCAN_KIND, tool=TOOL, tool_version=version)
+        finish_scan(
+            session,
+            scan,
+            status=status,
+            stats={**stats, "cloud_account_id": str(account_id)},
+            error=error,
+        )
+        if account is not None:
+            _stamp(session, account, scan.id, status)
+        record(
+            session,
+            actor="system:worker",
+            action="CLOUD_SCAN_FAILED",
+            subject=f"cloud_account:{account_id}",
+            detail={"status": status, "scan_run_id": str(scan.id), "error": (error or "")[:300]},
+        )
+    log.warning("cloud.scan_failed", account=str(account_id), error=error)

@@ -1,6 +1,6 @@
 # Athena — Milestones and Checkpoints
 
-**Status:** Draft · **Version:** 0.3 · **Date:** 28 November 2026
+**Status:** Draft · **Version:** 0.4 · **Date:** 21 December 2026
 **Related:** [PRD](../Athena%20—%20Product%20Requirements%20Document.md) · [Technical Design](TECHNICAL_DESIGN.md) · [Web UI](WEB_UI.md)
 
 ---
@@ -31,7 +31,8 @@ M4  Remediation Preparation      4w   ███
 M5  Approval → Verify   ★ MVP    4w   ███        ── 24w to MVP
 M6  Operability & Trust          5w   ████
 M7  Breadth (PRD Phase 2)        8w   ██████
-M8  Scale & Hardening            8w   ██████     ── 45w total
+M8  Scale & Hardening            8w   ██████     ── 45w
+M9  Runtime Evidence & Posture  10w   ███████    ── 55w total
 ```
 
 M1 is the hard serialisation point — nothing downstream is meaningful without a real inventory. Work after M2 can partially overlap, and UI work runs alongside from M1.
@@ -241,7 +242,7 @@ Extend surface coverage now the loop is trustworthy — and not before.
 
 **Decision point.** *Which of these earned its place?* Network patrol is a large surface with uncertain differentiation (PRD §52, Q5). Be willing to cut it.
 
-**Status, 28 November 2026.** A slice is built: Gitleaks and Trivy scans of the repository working tree. Landed: flagging `.pth` files whose import lines run at every Python start-up (993a130, 5a774dd). The security agent plan adds more identify breadth (its Phase 2) in parallel with closing the trust loop; see [decision 0001](decisions/0001-prd-scope-amendment.md) for the proposed scope change.
+**Status, 28 November 2026.** A slice is built: Gitleaks and Trivy scans of the repository working tree. Landed: flagging `.pth` files whose import lines run at every Python start-up (993a130, 5a774dd). The security agent plan adds more identify breadth (its Phase 2) in parallel with closing the trust loop; [decision 0001](decisions/0001-prd-scope-amendment.md), accepted on 21 December 2026, moves runtime evidence and cloud posture into M9.
 
 ---
 
@@ -261,6 +262,28 @@ Extend surface coverage now the loop is trustworthy — and not before.
 8. An air-gapped install runs a full patrol from an imported bundle with no internet access.
 
 **Status, 28 November 2026.** Not started.
+
+---
+
+# M9 — Runtime Evidence, Detection and Cloud Posture · 10w
+
+Added on 21 December 2026 by [decision 0001](decisions/0001-prd-scope-amendment.md). It is the security agent plan's Phase 5, and it starts only after M5's approval loop and the plan's Phase 1 acceptance tests pass on the fixture estate. Detection is evidence for investigation, not a SIEM. Runtime control happens only through executor grants.
+
+**Scope.** Telemetry ingestion from Tetragon (the default sensor), Falco, Suricata, Zeek and osquery, normalised to OCSF 1.10 · a daily-partitioned Postgres event store behind an interface, with short retention, a volume budget per source and a per-source watermark · a Sigma detection worker whose matches become detection findings tagged with ATT&CK ids and are investigated · indicator intel from MISP (the user's own instance), OpenCTI and CISA STIX, with its own confidence and expiry · the ATT&CK and D3FEND catalogues · cloud posture with Prowler in the sandbox, read-only credentials and cloud resources as assets · Tetragon TracingPolicy virtual patching as a granted executor action, observe mode first · incident close-out reports, MTTR and time to mitigate, and telemetry coverage.
+
+### ✅ Checkpoint
+
+1. A telemetry source that stops sending shows as a gap in coverage, not as quiet.
+2. Log content carrying a prompt injection reaches investigation only as screened, untrusted data.
+3. A Sigma rule match on the fixture estate produces a detection finding with ATT&CK ids, investigated rather than alerted raw; a suppression silences it only in scope.
+4. A withdrawn indicator retracts its matches.
+5. A failed or partial Prowler run resolves nothing; Prowler's fixers are never invoked.
+6. A TracingPolicy is generated and validated in observe mode; enforcement happens only under a grant, with rollback.
+7. A closed incident produces a close-out report with its audit-chain timeline, actions, evidence, ATT&CK techniques and D3FEND countermeasures.
+
+**Decision point.** *Does runtime evidence change verdicts?* If detection findings rarely alter an investigation's outcome, shrink the sensor surface rather than grow it.
+
+**Status, 21 December 2026.** Built on `phase/5`: telemetry ingestion and the event store, the Sigma detection worker, indicator intel with ATT&CK and D3FEND, Prowler cloud posture, close-out reports with MTTR and time to mitigate, and observe-mode TracingPolicy generation. TracingPolicy enforcement is now a granted executor action through the node helper, with rollback. Open: no checkpoint has been demonstrated against the fixture estate, and enforcement has not run against a live Tetragon.
 
 ---
 
@@ -284,7 +307,7 @@ Apply at **every** milestone. A red gate means incomplete.
 # Deliberately not in this plan
 
 ```text
-Cloud asset inventory · attack-path analysis · fleet-wide remediation   PRD Phase 3
+Attack-path analysis · fleet-wide remediation    PRD Phase 3 (cloud asset inventory moved to M9)
 Windows nodes                          after macOS proves the abstraction
 Multi-tenancy                          not planned
 Managed hosted offering                a business decision, not an engineering one

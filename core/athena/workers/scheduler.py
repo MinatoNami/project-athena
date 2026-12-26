@@ -29,10 +29,14 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("correlate-stale", HOUR, "correlate.stale", {}),
     ("suppression-review", HOUR, "suppression.review", {}),
     ("notify-dispatch", 5 * 60, "notify.dispatch", {}),
+    ("telemetry-retention", HOUR, "telemetry.retention", {}),
+    ("detection-rule-sync", HOUR, "detect.sync_rules", {}),
+    ("detection-sweep", 15 * 60, "detect.sweep", {}),
     ("evidence-sweep", 60, "evidence.sweep", {}),
     ("selfwatch", 15 * 60, "selfwatch.evaluate", {}),
     ("reporting-deadlines", 5 * 60, "reporting.remind", {}),
     ("connector-observations", 60, "connector.observations", {}),
+    ("runtime-deployments", 60, "runtime.deployments", {}),
 ]
 
 
@@ -45,6 +49,18 @@ def csaf_schedule() -> list[tuple[str, int, str, dict]]:
         (f"intel-csaf-{provider_key(provider)}", HOUR, "intel.poll.csaf", {"provider": provider})
         for provider in get_settings().csaf_provider_list
     ]
+
+
+def indicator_schedule() -> list[tuple[str, int, str, dict]]:
+    from athena.config import get_settings
+
+    settings = get_settings()
+    out: list[tuple[str, int, str, dict]] = []
+    if settings.misp_url and settings.misp_api_key:
+        out.append(("intel-misp", HOUR, "intel.poll.misp", {}))
+    if settings.opencti_url and settings.opencti_token:
+        out.append(("intel-opencti", HOUR, "intel.poll.opencti", {}))
+    return out
 
 
 NODE_SWEEP_INTERVAL = 60
@@ -334,7 +350,9 @@ def run() -> None:
                 _reconcile_changes_once(session, last_run)
                 _sweep_changes(session, last_run, now)
                 _sweep_playbooks(session, last_run, now)
-                for name, interval, kind, payload in (*SCHEDULE, *csaf_schedule()):
+                for name, interval, kind, payload in (
+                    *SCHEDULE, *csaf_schedule(), *indicator_schedule()
+                ):
                     if now - last_run.get(name, 0) < interval:
                         continue
                     last_run[name] = now

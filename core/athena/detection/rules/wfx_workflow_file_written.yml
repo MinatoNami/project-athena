@@ -1,0 +1,30 @@
+title: CI workflow file written by an unexpected process
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a07
+status: test
+description: The wfx-loot campaign pushed workflow injection from hijacked accounts. A write to a .github/workflows file by anything other than git or an editor is tampering until shown otherwise.
+references:
+  - https://www.aikido.dev/blog/compromised-github-accounts-push-ci-secret-stealer-to-tens-of-thousands-of-repositories
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.initial-access
+  - attack.t1195.002
+logsource:
+  category: file_event
+detection:
+  workflow:
+    TargetFilename|contains: /.github/workflows/
+    TargetFilename|endswith:
+      - .yml
+      - .yaml
+  expected:
+    Image|endswith:
+      - /git
+      - /git-remote-https
+      - /code
+      - /vim
+      - /nvim
+  condition: workflow and not expected
+falsepositives:
+  - Code generators that write workflow files on purpose
+level: high

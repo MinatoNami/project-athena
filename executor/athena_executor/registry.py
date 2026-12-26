@@ -15,6 +15,7 @@ from athena_executor.actions.forge import ROLLBACK_WINDOW, ForgePullRequests, Op
 from athena_executor.actions.host import HOST_HEALTH_WINDOW, host_actions
 from athena_executor.actions.noop import NoopAction, fixed_health
 from athena_executor.actions.secrets import CredentialRevokeAction, SecretValidateAction
+from athena_executor.actions.sensor import sensor_actions
 from athena_executor.http import TransportFactory, proxied
 
 
@@ -68,6 +69,7 @@ def default_registry(
         CredentialRevokeAction(REVOKE, transports),
         CredentialRevokeAction(ROTATE, transports),
         *host_actions(host_health_window),
+        *sensor_actions(),
     ]
     if host is not None:
         actions.append(IndicatorBlockAction(host, health_window=host_health_window))

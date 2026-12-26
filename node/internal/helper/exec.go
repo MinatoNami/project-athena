@@ -23,6 +23,7 @@ var binaries = map[string][]string{
 	"dpkg-query": {"/usr/bin/dpkg-query"},
 	"dnf":        {"/usr/bin/dnf"},
 	"rpm":        {"/usr/bin/rpm", "/bin/rpm"},
+	"tetra":      {"/usr/bin/tetra", "/usr/local/bin/tetra"},
 }
 
 var commandEnv = []string{

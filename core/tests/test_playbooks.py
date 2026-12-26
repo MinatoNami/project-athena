@@ -41,6 +41,17 @@ def test_every_shipped_action_step_is_mapped_and_tagged():
                 assert step.action in EXECUTOR_ACTIONS
 
 
+def test_the_playbook_d3fend_list_agrees_with_the_pinned_intel_mapping():
+    from athena.intel import d3fend
+
+    catalogue = d3fend_catalogue()
+    pinned = {c.id: c.name for c in d3fend.mapping()}
+    assert catalogue["version"] == d3fend.version()
+    shared = sorted(set(catalogue["techniques"]) & set(pinned))
+    assert len(shared) >= 10
+    assert {k: catalogue["techniques"][k] for k in shared} == {k: pinned[k] for k in shared}
+
+
 def test_the_malicious_package_playbook_covers_the_plan():
     steps = shipped_playbooks()[MALICIOUS].steps.values()
     assert {s.action for s in steps if s.kind == "executor"} == {"secret.rotate", "package.pin"}

@@ -15,6 +15,8 @@ dependencies = [
     "cryptography>=44.0",
     "structlog>=24.4",
     "httpx>=0.28",
+    "pysigma==2.5.0",
+    "google-re2==1.1.20261208",
     "cel-expr-python==0.1.4",
 ]
 
@@ -35,7 +37,8 @@ include = ["athena*"]
 
 [tool.setuptools.package-data]
 "athena.llm" = ["rules/*.toml", "rules/NOTICE-atr.md", "policies/*.toml"]
-"athena.intel" = ["attack_data/*.toml", "attack_data/*.md"]
+"athena.intel" = ["data/*.json", "data/*.toml", "data/*.md"]
+"athena.detection" = ["rules/*.yml"]
 "athena.playbooks" = ["d3fend.toml", "NOTICE-d3fend.md", "shipped/*.json"]
 "athena.export" = ["schemas/*.json", "schemas/*.md"]
 

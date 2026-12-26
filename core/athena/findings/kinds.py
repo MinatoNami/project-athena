@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -12,7 +13,9 @@ from sqlalchemy.orm import Session
 
 from athena.db.models import FINDING_KINDS, VULNERABILITY, Finding
 
-RESERVED_KINDS = frozenset({"detection", "incident"})
+DETECTION = "detection"
+INCIDENT = "incident"
+RESERVED_KINDS = frozenset({DETECTION, INCIDENT})
 RECORDABLE_KINDS = frozenset(FINDING_KINDS) - RESERVED_KINDS - {VULNERABILITY}
 
 VULNERABILITY_FINDING = 2002
@@ -106,9 +109,45 @@ def _validate(spec: FindingSpec) -> None:
 
 
 def record_finding(session: Session, spec: FindingSpec) -> tuple[Finding, str]:
+    _validate(spec)
+    return _upsert(session, spec)
+
+
+def record_detection(
+    session: Session,
+    spec: FindingSpec,
+    merge: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+) -> tuple[Finding, str]:
+    if spec.kind != DETECTION:
+        raise ValueError("record_detection records detection findings only")
+    if spec.subject.is_empty():
+        raise ValueError("A finding needs at least one subject")
+    if spec.severity not in SEVERITIES:
+        raise ValueError(f"Unknown severity {spec.severity!r}")
+    if not spec.key:
+        raise ValueError("A finding needs a stable key")
+    return _upsert(session, spec, merge)
+
+
+def record_incident(session: Session, spec: FindingSpec) -> tuple[Finding, str]:
+    if spec.kind != INCIDENT:
+        raise ValueError("record_incident records incident findings only")
+    if spec.subject.is_empty():
+        raise ValueError("A finding needs at least one subject")
+    if spec.severity not in SEVERITIES:
+        raise ValueError(f"Unknown severity {spec.severity!r}")
+    if not spec.key:
+        raise ValueError("A finding needs a stable key")
+    return _upsert(session, spec)
+
+
+def _upsert(
+    session: Session,
+    spec: FindingSpec,
+    merge: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+) -> tuple[Finding, str]:
     from athena.audit import record
 
-    _validate(spec)
     identity = fingerprint(spec.kind, spec.subject, spec.key)
     now = datetime.now(UTC)
     existing = session.execute(
@@ -141,7 +180,7 @@ def record_finding(session: Session, spec: FindingSpec) -> tuple[Finding, str]:
 
     existing.title = spec.title
     existing.severity = spec.severity
-    existing.detail = spec.detail
+    existing.detail = merge(existing.detail or {}, spec.detail) if merge else spec.detail
     existing.last_evaluated_at = now
     if existing.state == "resolved":
         existing.state = "regressed"
@@ -201,3 +240,43 @@ def resolve_absent(
             detail={"kind": finding.kind, "fingerprint": finding.fingerprint},
         )
     return resolved
+
+
+def resolve_observed_clean(
+    session: Session,
+    *,
+    kind: str,
+    subject: Subject,
+    key: str,
+    evidence: dict[str, Any] | None = None,
+) -> Finding | None:
+    from athena.audit import record
+
+    if kind == VULNERABILITY or kind not in RECORDABLE_KINDS:
+        raise ValueError(f"Finding kind {kind!r} is not resolved here")
+    if subject.is_empty():
+        raise ValueError("Resolving needs a subject to scope it")
+    identity = fingerprint(kind, subject, key)
+    finding = session.execute(
+        select(Finding)
+        .where(
+            Finding.kind == kind,
+            Finding.fingerprint == identity,
+            Finding.state.notin_(CLOSED_STATES),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if finding is None:
+        return None
+    now = datetime.now(UTC)
+    finding.state = "resolved"
+    finding.state_changed_at = now
+    finding.last_evaluated_at = now
+    record(
+        session,
+        actor="system:findings",
+        action="FINDING_RESOLVED",
+        subject=f"finding:{finding.id}",
+        detail={"kind": kind, "fingerprint": identity, "observed_clean": evidence or {}},
+    )
+    return finding

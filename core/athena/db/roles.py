@@ -21,6 +21,7 @@ SANDBOX_RUNNER = "athena_sandbox_runner"
 MIGRATE = "athena_migrate"
 MIGRATE_PASSWORD_FILE = "migrate_db_password"  # noqa: S105
 EXECUTOR_EGRESS = "athena_executor_egress"
+APPLICATION_SCHEMAS = ("public", "telemetry_part")
 
 SERVICE_ROLES: dict[str, str] = {
     "api": API,
@@ -229,40 +230,40 @@ def enable_login(bind: Connection, role: str, password: str) -> None:
 def _owned_objects(bind: Connection) -> list[str]:
     relations = bind.execute(
         text(
-            "SELECT c.relkind, quote_ident(c.relname) AS name FROM pg_class c "
+            "SELECT c.relkind, format('%I.%I', n.nspname, c.relname) AS name FROM pg_class c "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') "
+            "WHERE n.nspname = ANY(:schemas) AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') "
             "AND pg_get_userbyid(c.relowner) <> :owner "
             "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass "
-            "AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e')) "
-            "ORDER BY c.relname"
+            "AND d.objid = c.oid AND d.refobjid <> c.oid AND d.deptype IN ('a', 'i', 'e')) "
+            "ORDER BY n.nspname, c.relname"
         ),
-        {"owner": MIGRATE},
+        {"owner": MIGRATE, "schemas": list(APPLICATION_SCHEMAS)},
     ).all()
     kinds = {"r": "TABLE", "p": "TABLE", "v": "VIEW", "m": "MATERIALIZED VIEW"}
     kinds |= {"S": "SEQUENCE", "f": "FOREIGN TABLE"}
-    statements = [f"ALTER {kinds[row.relkind]} public.{row.name}" for row in relations]
+    statements = [f"ALTER {kinds[row.relkind]} {row.name}" for row in relations]
     routines = bind.execute(
         text(
             "SELECT p.oid::regprocedure::text AS signature FROM pg_proc p "
             "JOIN pg_namespace n ON n.oid = p.pronamespace "
-            "WHERE n.nspname = 'public' AND pg_get_userbyid(p.proowner) <> :owner "
+            "WHERE n.nspname = ANY(:schemas) AND pg_get_userbyid(p.proowner) <> :owner "
             "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass "
             "AND d.objid = p.oid AND d.deptype = 'e') ORDER BY 1"
         ),
-        {"owner": MIGRATE},
+        {"owner": MIGRATE, "schemas": list(APPLICATION_SCHEMAS)},
     ).scalars()
     statements.extend(f"ALTER ROUTINE {signature}" for signature in routines)
     types = bind.execute(
         text(
             "SELECT format('%I.%I', n.nspname, t.typname) FROM pg_type t "
             "JOIN pg_namespace n ON n.oid = t.typnamespace "
-            "WHERE n.nspname = 'public' AND t.typtype IN ('e', 'd', 'r', 'm') "
+            "WHERE n.nspname = ANY(:schemas) AND t.typtype IN ('e', 'd', 'r', 'm') "
             "AND pg_get_userbyid(t.typowner) <> :owner "
             "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass "
             "AND d.objid = t.oid AND d.deptype = 'e') ORDER BY 1"
         ),
-        {"owner": MIGRATE},
+        {"owner": MIGRATE, "schemas": list(APPLICATION_SCHEMAS)},
     ).scalars()
     statements.extend(f"ALTER TYPE {name}" for name in types)
     return statements
@@ -284,7 +285,15 @@ def bootstrap_migrate_role(bind: Connection, password: str) -> dict[str, object]
     bind.exec_driver_sql(
         f"GRANT CONNECT, CREATE, TEMPORARY ON DATABASE {_quote_any(database)} TO {quoted}"
     )
-    bind.exec_driver_sql(f"ALTER SCHEMA public OWNER TO {quoted}")
+    schemas = bind.execute(
+        text(
+            "SELECT quote_ident(nspname) FROM pg_namespace WHERE nspname = ANY(:schemas) "
+            "AND pg_get_userbyid(nspowner) <> :owner ORDER BY 1"
+        ),
+        {"owner": MIGRATE, "schemas": list(APPLICATION_SCHEMAS)},
+    ).scalars()
+    for schema in schemas:
+        bind.exec_driver_sql(f"ALTER SCHEMA {schema} OWNER TO {quoted}")
     transferred = _owned_objects(bind)
     for statement in transferred:
         bind.exec_driver_sql(f"{statement} OWNER TO {quoted}")
@@ -313,8 +322,9 @@ def migration_owner_status(bind: Connection) -> dict[str, object]:
             "SELECT DISTINCT r.rolname, r.rolsuper FROM pg_class c "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
             "JOIN pg_roles r ON r.oid = c.relowner "
-            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') ORDER BY r.rolname"
-        )
+            "WHERE n.nspname = ANY(:schemas) AND c.relkind IN ('r', 'p') ORDER BY r.rolname"
+        ),
+        {"schemas": list(APPLICATION_SCHEMAS)},
     ).all()
     return {
         "owners": [row.rolname for row in rows],

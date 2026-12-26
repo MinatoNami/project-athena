@@ -29,6 +29,7 @@ const items = computed(() => [
   { to: '/metrics', label: 'Metrics', glyph: 'metrics' },
   { to: '/reports', label: 'Reports', glyph: 'activity' },
   { to: '/activity', label: 'Activity', glyph: 'activity' },
+  { to: '/coverage', label: 'Coverage', glyph: 'assets' },
   ...(showsAdminNav(me.value)
     ? [
         { to: '/users', label: 'Users', glyph: 'users' },

@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from athena import __version__
+from athena.api.bodylimit import BodyLimit
 from athena.api.deps import REQUEST_SESSION_ATTR
 from athena.api.events import broker
 from athena.api.idempotency import idempotent
@@ -19,13 +20,17 @@ from athena.api.routers import (
     audit,
     auth,
     changes,
+    closeout,
+    cloud,
     code,
     control,
+    detection,
     events,
     executor,
     exports,
     findings,
     health,
+    indicators,
     jobs,
     metrics,
     nodes,
@@ -35,8 +40,10 @@ from athena.api.routers import (
     proposals,
     remediation,
     reports,
+    runtime_policies,
     selfwatch,
     suppressions,
+    telemetry,
     users,
 )
 
@@ -87,13 +94,22 @@ def create_app() -> FastAPI:
         return response
 
     app.middleware("http")(idempotent)
+    # Added last so it runs first: no other middleware reads a body before it is limited.
+    app.add_middleware(BodyLimit, limits=telemetry.BODY_LIMITS)
 
     app.include_router(health.router)
     for r in (
         auth.router, assets.router, findings.router, nodes.router,
         jobs.router, audit.router, events.router, suppressions.router,
         notifications.router, metrics.router, exports.router, code.router,
-        users.router, control.router, notify_channels.router, remediation.router,
+        users.router, control.router, notify_channels.router,
+        runtime_policies.router,
+        closeout.router,
+        indicators.router,
+        cloud.router,
+        telemetry.router,
+        detection.router,
+        remediation.router,
         approvals.router, proposals.router, executor.router, changes.router,
         selfwatch.router, playbooks.router,
         reports.router,
