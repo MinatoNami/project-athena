@@ -129,9 +129,12 @@ def _build_problem(client: ForgeClient, run: Any, commit: str) -> str | None:
     def read(path: str) -> str | None:
         return client.read_file(run.target, commit, path)
 
+    def kind(path: str) -> str | None:
+        return client.path_kind(run.target, commit, path)
+
     path = GO_MOD if run.project_dir in ("", ".") else f"{run.project_dir}/{GO_MOD}"
     text = read(path)
-    return go_build_problem(path, text, upgrade, read) if text is not None else None
+    return go_build_problem(path, text, upgrade, read, kind) if text is not None else None
 
 
 def _check_scan(client: ForgeClient, run: Any, commit: Any) -> dict[str, Any]:
