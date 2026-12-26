@@ -426,6 +426,23 @@ def _raw_event(engine, detail: dict, *, action="CHANGE_APPLIED", subject=None) -
         s.commit()
 
 
+def _observed(change: dict) -> dict:
+    return {
+        "target": change["target"],
+        "operation": "remove" if change["action"] == POLICY_REMOVE else "apply",
+        **{k: change[k] for k in ("policy_id", "policy_version", "content_hash", "mode")},
+    }
+
+
+def _recovered(engine, change: dict, result: str = "verified", **detail) -> None:
+    _raw_event(
+        engine,
+        {"action": change["action"], "result": result, **detail},
+        action="CHANGE_RECOVERED",
+        subject=f"change_record:{change['id']}",
+    )
+
+
 def _drain(engine) -> None:
     while any(_sweep(engine).values()):
         pass
@@ -471,6 +488,82 @@ def test_events_that_name_no_policy_are_marked_once_and_do_not_block(
     assert _sweep(engine) == {"recorded": 0, "skipped": 4}
     assert _sweep(engine) == {"recorded": 1, "skipped": 0}
     assert _sweep(engine) == {"recorded": 0, "skipped": 0}
+    assert _status(engine, policy_id) == "observing"
+
+
+def test_a_recovered_apply_and_removal_are_recorded_once_and_can_be_rolled_back(
+    engine, people, node
+):
+    operator = _client(people["operator"][1])
+    policy_id = _validated(operator, _unique("vp"), "/etc/shadow")["id"]
+
+    def state() -> dict:
+        with Session(engine) as s:
+            return node_states(s, uuid.UUID(policy_id))[str(node)]
+
+    _drain(engine)
+    change = _change(engine, _request(operator, policy_id, node).json())
+    _recovered(engine, change, observation=_observed(change))
+    assert _sweep(engine) == {"recorded": 1, "skipped": 0}
+    held = state()
+    assert (held["state"], held["mode"], held["policy_version"], held["content_hash"]) == (
+        "present",
+        "observe",
+        1,
+        change["content_hash"],
+    )
+    assert _status(engine, policy_id) == "observing"
+
+    enforce = _deploy(engine, operator, policy_id, node, enforce_actions=SIGKILL)
+    assert state()["mode"] == "enforce"
+    _executor_event(engine, enforce["id"], POLICY_APPLY, {}, kind="ROLLED_BACK")
+    _sweep(engine)
+    assert (state()["mode"], _status(engine, policy_id)) == ("observe", "observing")
+
+    removal = _change(engine, _request(operator, policy_id, node, operation="remove").json())
+    _recovered(engine, removal, observation=_observed(removal))
+    assert _sweep(engine) == {"recorded": 1, "skipped": 0}
+    assert (state()["state"], _status(engine, policy_id)) == ("absent", "removed")
+
+    _executor_event(engine, removal["id"], POLICY_REMOVE, {}, kind="ROLLED_BACK")
+    assert _sweep(engine) == {"recorded": 1, "skipped": 0}
+    assert (state()["state"], _status(engine, policy_id)) == ("present", "observing")
+    _executor_event(engine, change["id"], POLICY_APPLY, {}, kind="ROLLED_BACK")
+    assert _sweep(engine) == {"recorded": 1, "skipped": 0}
+    assert (state()["state"], _status(engine, policy_id)) == ("absent", "removed")
+
+
+def test_a_change_reported_twice_is_recorded_once(engine, people, node):
+    operator = _client(people["operator"][1])
+    policy_id = _validated(operator, _unique("vp"), "/etc/shadow")["id"]
+    _drain(engine)
+    change = _change(engine, _request(operator, policy_id, node).json())
+    _recovered(engine, change, observation=_observed(change))
+    _applied(engine, change)
+    assert _sweep(engine) == {"recorded": 1, "skipped": 1}
+    _executor_event(engine, change["id"], POLICY_APPLY, {}, kind="ROLLED_BACK")
+    _recovered(engine, change, observation=_observed(change))
+    assert _sweep(engine) == {"recorded": 1, "skipped": 1}
+    assert _sweep(engine) == {"recorded": 0, "skipped": 0}
+    assert _status(engine, policy_id) == "removed"
+
+
+@pytest.mark.parametrize("result", ["rolled_back", "rollback_failed", "needs_human", "verified"])
+def test_a_recovery_without_a_verified_observation_deploys_and_blocks_nothing(
+    engine, people, node, monkeypatch, result
+):
+    _drain(engine)
+    monkeypatch.setattr(deployments, "BATCH", 3)
+    operator = _client(people["operator"][1])
+    policy_id = _validated(operator, _unique("vp"), "/etc/shadow")["id"]
+    change = _change(engine, _request(operator, policy_id, node).json())
+    # A verified recovery logged before recoveries carried an observation has none.
+    extra = {} if result == "verified" else {"observation": _observed(change)}
+    for _ in range(3):
+        _recovered(engine, change, result, **extra)
+    assert _sweep(engine) == {"recorded": 0, "skipped": 0}
+    assert _status(engine, policy_id) == "validated"
+    _deploy(engine, operator, policy_id, node)
     assert _status(engine, policy_id) == "observing"
 
 

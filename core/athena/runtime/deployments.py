@@ -40,8 +40,9 @@ _STATES = text(
 # would be selected again by each sweep, and BATCH of them would hide all later events.
 _EXECUTOR_EVENTS = text(
     "SELECT seq, action, subject, detail FROM audit_event "
-    "WHERE action IN ('CHANGE_APPLIED', 'CHANGE_ROLLED_BACK') AND actor = :actor "
-    "AND at > now() - CAST(:window AS interval) AND detail ->> 'action' = ANY(:actions) "
+    "WHERE action IN ('CHANGE_APPLIED', 'CHANGE_RECOVERED', 'CHANGE_ROLLED_BACK') "
+    "AND actor = :actor AND at > now() - CAST(:window AS interval) "
+    "AND detail ->> 'action' = ANY(:actions) "
     "AND (action = 'CHANGE_ROLLED_BACK' OR (detail ->> 'result' = 'verified' "
     "AND jsonb_typeof(detail -> 'observation') = 'object')) "
     "AND seq NOT IN (SELECT CAST(detail ->> 'audit_seq' AS bigint) FROM audit_event "
@@ -50,8 +51,10 @@ _EXECUTOR_EVENTS = text(
     "ORDER BY seq LIMIT :n"
 )
 _APPLIED_FOR = text(
-    "SELECT seq, detail FROM audit_event WHERE action = 'CHANGE_APPLIED' AND actor = :actor "
-    "AND subject = :subject AND detail ->> 'result' = 'verified' AND detail ? 'observation' "
+    "SELECT seq, detail FROM audit_event "
+    "WHERE action IN ('CHANGE_APPLIED', 'CHANGE_RECOVERED') AND actor = :actor "
+    "AND subject = :subject AND detail ->> 'result' = 'verified' "
+    "AND jsonb_typeof(detail -> 'observation') = 'object' "
     "ORDER BY seq DESC LIMIT 1"
 )
 _CHANGE_PARAMETERS = text("SELECT parameters FROM change_record WHERE id = :id")
@@ -140,6 +143,25 @@ def _previous_state(
     return previous
 
 
+def _recorded(history: Sequence[Mapping[str, Any]], node_id: str, change: str) -> bool:
+    return any(
+        entry.get("node_id") == node_id
+        and entry.get("change_record") == change
+        and entry.get("operation") in ("apply", "remove")
+        for entry in history
+    )
+
+
+def _skip(session: Session, row: Any, reason: str) -> None:
+    record(
+        session,
+        actor=SWEEP_ACTOR,
+        action=DEPLOYMENT_SKIPPED,
+        subject=str(row.subject),
+        detail={"audit_seq": row.seq, "event": row.action, "reason": reason},
+    )
+
+
 def _settle(
     session: Session, policy: RuntimePolicy, source_seq: int, change: str, state: dict
 ) -> None:
@@ -209,7 +231,7 @@ def _settle_other_versions(
 
 def _observation(session: Session, row: Any) -> Mapping[str, Any] | None:
     detail = row.detail if isinstance(row.detail, Mapping) else {}
-    if row.action == "CHANGE_APPLIED":
+    if row.action != "CHANGE_ROLLED_BACK":
         observation = detail.get("observation")
         return observation if isinstance(observation, Mapping) else None
     applied = session.execute(
@@ -245,24 +267,18 @@ def record_deployments(session: Session) -> dict[str, int]:
             except ValueError:
                 policy = None
         if policy is None or node_id is None:
-            record(
-                session,
-                actor=SWEEP_ACTOR,
-                action=DEPLOYMENT_SKIPPED,
-                subject=str(row.subject),
-                detail={
-                    "audit_seq": row.seq,
-                    "event": row.action,
-                    "reason": "the event names no known runtime policy and node",
-                },
-            )
+            _skip(session, row, "the event names no known runtime policy and node")
             counts["skipped"] += 1
             continue
         change = str(row.subject)
+        history = deployment_history(session, policy.id)
         if row.action == "CHANGE_ROLLED_BACK":
-            history = deployment_history(session, policy.id)
             before = _previous_state(history, node_id, change)
             state = _restored(before, node_id)
+        elif _recorded(history, node_id, change):
+            _skip(session, row, "the change was already recorded on that node")
+            counts["skipped"] += 1
+            continue
         else:
             removing = observation.get("operation") == "remove"
             state = {
