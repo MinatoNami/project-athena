@@ -176,6 +176,9 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
                     else:
                         rejected.append(f"{entry.url}: {integrity.detail}")
                         fail(entry, csaf_ledger.REJECTED, integrity.detail)
+                except feeds.RedirectRefused as exc:
+                    rejected.append(f"{entry.url}: {exc}")
+                    fail(entry, csaf_ledger.REJECTED, str(exc))
                 except (csaf.CsafError, feeds.DocumentError) as exc:
                     skipped.append(f"{entry.url}: {exc}")
                     fail(entry, csaf_ledger.UNREADABLE, str(exc))

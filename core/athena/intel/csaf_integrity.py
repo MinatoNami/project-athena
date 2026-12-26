@@ -66,6 +66,7 @@ class ProviderKeys:
         self._client = client
         self._pins = csaf.pinned_keys(metadata)
         self._keys: list[bytes] | None = None
+        self._refused: str | None = None
 
     @property
     def fingerprints(self) -> set[str]:
@@ -73,8 +74,15 @@ class ProviderKeys:
 
     def keys(self) -> list[bytes]:
         if self._keys is None:
-            fetched = (feeds.fetch_csaf_optional(self._client, url) for url, _ in self._pins)
-            self._keys = [key for key in fetched if key]
+            self._keys = []
+            for url, _ in self._pins:
+                try:
+                    key = feeds.fetch_csaf_key(self._client, url)
+                except feeds.RedirectRefused as exc:
+                    self._refused = str(exc)
+                    continue
+                if key:
+                    self._keys.append(key)
         return self._keys
 
     def verify(self, document: bytes, signature: bytes) -> openpgp.Verdict:
@@ -82,7 +90,10 @@ class ProviderKeys:
             return openpgp.Verdict(
                 openpgp.UNVERIFIED, "the provider publishes no pinned key fingerprint"
             )
-        return openpgp.verify_detached(document, signature, self.keys(), self.fingerprints)
+        verdict = openpgp.verify_detached(document, signature, self.keys(), self.fingerprints)
+        if verdict.status == openpgp.UNVERIFIED and self._refused:
+            return openpgp.Verdict(openpgp.BAD, f"a provider key was refused: {self._refused}")
+        return verdict
 
 
 def check(
@@ -93,9 +104,12 @@ def check(
     *,
     require_signature: bool,
 ) -> Integrity:
-    hashes = [
-        (algorithm, feeds.fetch_csaf_optional(client, url))
-        for algorithm, url in csaf.hash_urls(entry)
-    ]
-    signature = feeds.fetch_csaf_optional(client, csaf.signature_url(entry))
+    try:
+        hashes = [
+            (algorithm, feeds.fetch_csaf_companion(client, url))
+            for algorithm, url in csaf.hash_urls(entry)
+        ]
+        signature = feeds.fetch_csaf_companion(client, csaf.signature_url(entry))
+    except feeds.RedirectRefused as exc:
+        return Integrity(REJECTED, f"a hash or signature redirect was refused: {exc}")
     return assess(document, hashes, signature, keys.verify, require_signature=require_signature)

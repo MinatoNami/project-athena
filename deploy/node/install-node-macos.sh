@@ -64,10 +64,36 @@ stop_daemon() {
         daemon_loaded || return 0
         sleep 0.5
     done
+    return 1
+}
+
+refuse_running() {
     echo "the running $LABEL daemon did not stop; its files were not changed or removed." >&2
     echo "  stop it with: sudo launchctl bootout system/$LABEL" >&2
     echo "  then run this again, or restart the Mac first if it still does not stop" >&2
-    return 1
+    exit 1
+}
+
+# The daemon's process ID, or nothing unless launchd says it is running now.
+daemon_pid() {
+    launchctl print "system/${LABEL}" 2>/dev/null \
+        | awk '/^\tstate = /{state=$3} /^\tpid = /{pid=$3} END{if (state == "running") print pid}' || true
+}
+
+# KeepAlive restarts a daemon that crashes, so being loaded, or running once, proves nothing: the
+# same process must stay up for 15 seconds.
+daemon_stays_up() {
+    local pid=""
+    for _ in {1..20}; do
+        pid="$(daemon_pid)"
+        [[ -z "$pid" ]] || break
+        sleep 0.5
+    done
+    [[ -n "$pid" ]] || return 1
+    for _ in {1..30}; do
+        sleep 0.5
+        [[ "$(daemon_pid)" == "$pid" ]] || return 1
+    done
 }
 
 # Earlier installs put the agent here, where a Homebrew user may be able to replace it.
@@ -82,8 +108,9 @@ remove_legacy_binary() {
 }
 
 if (( UNINSTALL )); then
-    stop_daemon || exit 1
+    stop_daemon || refuse_running
     rm -f "$PLIST_DST" "$BIN_DST" "$PROVENANCE_DST"
+    rm -rf "$ROOT_DIR"/previous-install.*
     remove_legacy_binary
     rmdir "$BIN_DIR" "$ROOT_DIR" 2>/dev/null || true
     if (( PURGE )); then
@@ -140,7 +167,6 @@ require_root_only_path() {
 # Replaces a file by rename, so there is never a half-written one and a link is never followed.
 place() {
     local mode="$1" src="$2" dst="$3"
-    [[ ! -d "$dst" ]] || { echo "$dst is a directory; remove it and run this again" >&2; exit 1; }
     install -m "$mode" -o root -g wheel "$src" "$dst.new"
     mv -f "$dst.new" "$dst"
 }
@@ -148,14 +174,71 @@ place() {
 # Everything is staged and checked here first; an existing install is untouched until it passes.
 # /tmp, not TMPDIR: under sudo TMPDIR can belong to the user, who could swap the staged copy.
 STAGE="$(mktemp -d /tmp/athena-node.XXXXXXXX)"
-RESTART_OLD=0
+INSTALLED=("$BIN_DST" "$PROVENANCE_DST" "$PLIST_DST")
+BACKUP=""       # root-only copy of the files above, as they were before this run
+HAD=" "         # which of them existed
+WAS_LOADED=0
+ROLL_BACK=0     # set from before the old daemon is stopped until the new one is confirmed
+
+put_back() {
+    local dst="$1" saved
+    saved="$BACKUP/$(basename "$dst")"
+    rm -f "$dst.new"
+    if [[ "$HAD" == *" $dst "* ]]; then
+        cp -pP "$saved" "$dst.new" && mv -f "$dst.new" "$dst"
+    else
+        rm -f "$dst"
+    fi
+}
+
+# Returns nonzero, having said why, unless everything is as it was before this run.
+roll_back() {
+    local dst ok=1
+    echo "the install did not finish; restoring what was there before" >&2
+    if daemon_loaded && ! stop_daemon; then
+        echo "  could not stop the new daemon" >&2
+        ok=0
+    fi
+    for dst in "${INSTALLED[@]}"; do
+        put_back "$dst" || { echo "  could not restore $dst" >&2; ok=0; }
+    done
+    if (( ok && WAS_LOADED )); then
+        if launchctl bootstrap system "$PLIST_DST" && daemon_stays_up; then
+            echo "  the earlier daemon is running again" >&2
+        else
+            echo "  the earlier files are back, but the earlier daemon is not running" >&2
+            ok=0
+        fi
+    elif (( ok )); then
+        echo "  no daemon was running before, so none was started" >&2
+    fi
+    if [[ -s "$STATE_DIR/node.json" ]] && (( ! ENROLLED )); then
+        echo "  this Mac is now enrolled and keeps its identity: run this again without --token" >&2
+    fi
+    (( ok ))
+}
+
 cleanup() {
+    local code=$?
+    # A second signal must not interrupt the restore.
+    trap '' INT TERM HUP PIPE
+    set +e
     rm -rf "$STAGE"
-    (( RESTART_OLD )) || return 0
-    echo "  the install did not finish; starting the daemon again from $PLIST_DST" >&2
-    launchctl bootstrap system "$PLIST_DST" || true
+    if (( ROLL_BACK )) && ! roll_back; then
+        echo "RESTORE FAILED: this Mac may have no working athena-node daemon." >&2
+        echo "  the earlier files are kept in $BACKUP; log: $LOG_FILE" >&2
+        echo "  once they are back in place: sudo launchctl bootstrap system $PLIST_DST" >&2
+    elif [[ -n "$BACKUP" ]]; then
+        rm -rf "$BACKUP"
+        rmdir "$BIN_DIR" "$ROOT_DIR" "$STATE_DIR" 2>/dev/null
+    fi
+    exit "$code"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 141' PIPE
 STAGED_BIN="$STAGE/athena-node"
 # cat, not cp: a browser's quarantine attribute must not follow the binary into the daemon.
 cat "$BINARY" > "$STAGED_BIN"
@@ -185,11 +268,24 @@ plutil -lint "$STAGE/daemon.plist" >/dev/null
 require_root_only_path "$(dirname "$PLIST_DST")"
 require_root_only_path "$BIN_DIR" create
 
-# Nothing is replaced until the old daemon is gone. If a later step fails, it is started again.
-WAS_LOADED=0
+for dst in "${INSTALLED[@]}"; do
+    [[ ! -d "$dst" ]] || { echo "$dst is a directory; remove it and run this again" >&2; exit 1; }
+done
+
+# From here until the new daemon is confirmed, any exit puts the earlier files back together.
+BACKUP="$(mktemp -d "$ROOT_DIR/previous-install.XXXXXXXX")"
+for dst in "${INSTALLED[@]}"; do
+    if [[ -e "$dst" || -L "$dst" ]]; then
+        cp -pP "$dst" "$BACKUP/"
+        HAD="$HAD$dst "
+    fi
+done
 if daemon_loaded; then WAS_LOADED=1; fi
-stop_daemon || exit 1
-if (( WAS_LOADED )) && [[ -f "$PLIST_DST" ]]; then RESTART_OLD=1; fi
+ROLL_BACK=1
+if ! stop_daemon; then
+    ROLL_BACK=0
+    refuse_running
+fi
 place 0755 "$STAGED_BIN" "$BIN_DST"
 place 0644 "$STAGE/provenance" "$PROVENANCE_DST"
 install -d -m 0700 -o root -g wheel "$STATE_DIR"
@@ -202,16 +298,15 @@ else
 fi
 
 place 0644 "$STAGE/daemon.plist" "$PLIST_DST"
-RESTART_OLD=0
 launchctl bootstrap system "$PLIST_DST"
-remove_legacy_binary
 launchctl enable "system/${LABEL}"
-
-sleep 2
-if grep -q "state = running" < <(launchctl print "system/${LABEL}" 2>/dev/null); then
-    echo "  athena-node is running as a launch daemon; log: $LOG_FILE"
-else
-    echo "  athena-node did not start; last log lines:" >&2
+echo "  started; checking that it stays up"
+if ! daemon_stays_up; then
+    echo "  athena-node did not stay running; last log lines:" >&2
     tail -n 20 "$LOG_FILE" >&2 || true
     exit 1
 fi
+ROLL_BACK=0
+echo "  athena-node is running as a launch daemon; log: $LOG_FILE"
+# Only now: until here, going back to an earlier layout needed this binary.
+remove_legacy_binary

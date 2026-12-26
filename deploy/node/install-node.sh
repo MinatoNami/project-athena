@@ -125,8 +125,161 @@ BUNDLE="${BUNDLE:-$BIN_SRC.sigstore.json}"
 # Everything is staged and checked here first; nothing on the host changes until
 # every input has passed.
 STAGE="$(mktemp -d)"
-STAGED_PROVENANCE=""
-trap 'rm -rf "$STAGE" ${STAGED_PROVENANCE:+"$STAGED_PROVENANCE"}' EXIT
+STATE_DIR=/var/lib/athena-node
+CONFIG_DIR=/etc/athena-node
+DROPIN_DIR=/etc/systemd/system/athena-node.service.d
+UNITS=(athena-node)
+# Every file this run may replace. Add a file here before placing it anywhere below.
+INSTALLED=(
+    /usr/local/bin/athena-node
+    /etc/systemd/system/athena-node.service
+    "$CONFIG_DIR/binary-provenance"
+    "$DROPIN_DIR/docker.conf"
+    "$AUTH_JOURNAL_DST"
+    "$USER_PATHS_DST"
+    "$USER_PATHS_LIST"
+)
+if (( WITH_HELPER )); then
+    UNITS+=(athena-helper)
+    INSTALLED+=(
+        /usr/local/bin/athena-helper
+        /etc/systemd/system/athena-helper.service
+        /etc/athena-helper/grant.pub
+        /etc/athena-helper/helper.json
+        "$DROPIN_DIR/helper.conf"
+    )
+fi
+BACKUP=""        # root-only copy of the files above, as they were before this run
+HAD=" "          # which of them existed
+NEW_DIRS=""      # directories this run created, innermost first
+WAS_RUNNING=()   # units that were active
+WAS_RETRYING=()  # units that systemd was still trying to start
+WAS_ENABLED=" "  # units that start at boot
+ENABLING=0       # set once this run may have enabled a unit
+ENROLLED_NOW=0
+ROLL_BACK=0      # set from before the first file is replaced until the new services are confirmed
+
+active_state() { systemctl show -p ActiveState "$1.service" 2>/dev/null | sed -n 's/^ActiveState=//p'; }
+
+# "unit=PID" for each unit, or nonzero unless systemd says that all of them are running now.
+running_pids() {
+    local unit pid
+    for unit in "$@"; do
+        pid="$(systemctl show -p ActiveState -p MainPID "$unit.service" 2>/dev/null \
+            | awk -F= '/^ActiveState=/{state=$2} /^MainPID=/{pid=$2} END{if (state == "active" && pid > 0) print pid}')"
+        [[ -n "$pid" ]] || return 1
+        echo "$unit=$pid"
+    done
+}
+
+# Restart=always restarts a service that crashes, so being active once proves nothing: the same
+# processes must stay up for 15 seconds.
+stay_up() {
+    local pids=""
+    for _ in {1..20}; do
+        if pids="$(running_pids "$@")"; then break; fi
+        pids=""
+        sleep 0.5
+    done
+    [[ -n "$pids" ]] || return 1
+    for _ in {1..30}; do
+        sleep 0.5
+        [[ "$(running_pids "$@")" == "$pids" ]] || return 1
+    done
+}
+
+make_dir() {
+    [[ -d "$1" ]] || NEW_DIRS="$1 $NEW_DIRS"
+    install -d "${@:2}" "$1"
+}
+
+# Replaces a file by rename, so there is never a half-written one and a link is never followed.
+place() {
+    local mode="$1" src="$2" dst="$3"
+    install -m "$mode" -o root -g root "$src" "$dst.new"
+    mv -fT "$dst.new" "$dst"
+}
+
+put_back() {
+    local dst="$1" saved
+    saved="$BACKUP/$(basename "$dst")"
+    rm -f "$dst.new"
+    if [[ "$HAD" == *" $dst "* ]]; then
+        cp -pP "$saved" "$dst.new" && mv -fT "$dst.new" "$dst"
+    else
+        rm -f "$dst"
+    fi
+}
+
+# Returns nonzero, having said why, unless everything is as it was before this run.
+roll_back() {
+    local unit dst ok=1
+    echo "the install did not finish; restoring what was there before" >&2
+    for unit in "${UNITS[@]}"; do
+        systemctl stop "$unit.service" 2>/dev/null
+        case "$(active_state "$unit")" in
+            inactive|failed) ;;
+            *) echo "  could not stop $unit" >&2; ok=0 ;;
+        esac
+        # While the unit file is still there: systemd needs it to find what to undo.
+        if (( ENABLING )) && [[ "$WAS_ENABLED" != *" $unit "* ]]; then
+            systemctl disable "$unit.service" >/dev/null 2>&1 \
+                || { echo "  could not disable $unit" >&2; ok=0; }
+        fi
+    done
+    for dst in "${INSTALLED[@]}"; do
+        put_back "$dst" || { echo "  could not restore $dst" >&2; ok=0; }
+    done
+    systemctl daemon-reload || { echo "  systemd could not reload its units" >&2; ok=0; }
+    for unit in "${UNITS[@]}"; do
+        systemctl reset-failed "$unit.service" 2>/dev/null
+    done
+    if (( ok && ${#WAS_RETRYING[@]} )); then
+        systemctl start "${WAS_RETRYING[@]}" 2>/dev/null
+        echo "  started again, but not staying up before this run either: ${WAS_RETRYING[*]}" >&2
+    fi
+    if (( ok && ${#WAS_RUNNING[@]} )); then
+        if systemctl start "${WAS_RUNNING[@]}" && stay_up "${WAS_RUNNING[@]}"; then
+            echo "  running again as before: ${WAS_RUNNING[*]}" >&2
+        else
+            echo "  the earlier files are back, but not everything is running that was: ${WAS_RUNNING[*]}" >&2
+            ok=0
+        fi
+    elif (( ok && ! ${#WAS_RETRYING[@]} )); then
+        echo "  no service was running before, so none was started" >&2
+    fi
+    if [[ -s "$STATE_DIR/node.json" ]] && (( ENROLLED_NOW || ! ALREADY_ENROLLED )); then
+        if [[ "$USER_PATHS_MODE" == set && "$WANTED_USER_PATHS" != "$CURRENT_USER_PATHS" ]]; then
+            echo "  this host is now enrolled and keeps its identity, but the per-user paths were not kept:" >&2
+            echo "  run this again with a fresh --token to opt in to them, or without --user-path and --token" >&2
+        else
+            echo "  this host is now enrolled and keeps its identity: run this again without --token" >&2
+        fi
+    fi
+    (( ok ))
+}
+
+cleanup() {
+    local code=$? dir
+    # A second signal must not interrupt the restore.
+    trap '' INT TERM HUP PIPE
+    set +e
+    rm -rf "$STAGE"
+    if (( ROLL_BACK )) && ! roll_back; then
+        echo "RESTORE FAILED: this host may have no working ${UNITS[*]}." >&2
+        echo "  the earlier files are kept in $BACKUP; its original-paths lists where each belongs" >&2
+        echo "  once they are back in place: systemctl daemon-reload && systemctl restart ${UNITS[*]}" >&2
+    else
+        [[ -z "$BACKUP" ]] || rm -rf "$BACKUP"
+        for dir in $NEW_DIRS; do rmdir "$dir" 2>/dev/null; done
+    fi
+    exit "$code"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 141' PIPE
 STAGED_BIN="$STAGE/athena-node"
 STAGED_HELPER="$STAGE/athena-helper"
 STAGED_GRANT_KEY="$STAGE/grant.pub"
@@ -178,32 +331,53 @@ fi
 
 [[ $EUID -eq 0 ]] || { echo "run as root: the agent needs a service account and a unit file" >&2; exit 1; }
 
+for dst in "${INSTALLED[@]}"; do
+    if [[ -d "$dst" ]]; then
+        echo "$dst is a directory; remove it and run this again" >&2
+        exit 1
+    fi
+done
+for unit in "${UNITS[@]}"; do
+    case "$(active_state "$unit")" in
+        active|reloading) WAS_RUNNING+=("$unit") ;;
+        activating) WAS_RETRYING+=("$unit") ;;
+        "") echo "systemd did not say whether $unit is running; nothing was changed" >&2; exit 1 ;;
+    esac
+    if [[ "$(systemctl is-enabled "$unit.service" 2>/dev/null)" == enabled ]]; then
+        WAS_ENABLED="$WAS_ENABLED$unit "
+    fi
+done
+
 if ! id athena-node >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin athena-node
     echo "  created service account athena-node"
 fi
 
-install -m 0755 "$STAGED_BIN" /usr/local/bin/athena-node
-install -m 0644 "$UNIT_SRC" /etc/systemd/system/athena-node.service
-install -d -m 0700 -o athena-node -g athena-node /var/lib/athena-node
+# The agent owns its state directory, so root must not write there: a planted symlink would be
+# followed. The provenance record and the backup live where the agent cannot write or replace them.
+make_dir "$CONFIG_DIR" -m 0755 -o root -g root
 
-# The agent owns /var/lib/athena-node, so root must not write there: a planted symlink would be
-# followed. The provenance record lives where the agent cannot write or replace it.
-install -d -m 0755 -o root -g root /etc/athena-node
-STAGED_PROVENANCE="$(mktemp /etc/athena-node/.binary-provenance.XXXXXX)"
-printf '%s\n' "$PROVENANCE" > "$STAGED_PROVENANCE"
-chmod 0644 "$STAGED_PROVENANCE"
-mv -f "$STAGED_PROVENANCE" /etc/athena-node/binary-provenance
-# Earlier installs left a copy in the agent's directory. rm drops the name, never a link's target.
-rm -f /var/lib/athena-node/binary-provenance \
-    || echo "  could not remove the old /var/lib/athena-node/binary-provenance; ignore its contents" >&2
+# From here until the new services are confirmed, any exit puts the earlier files back together.
+BACKUP="$(mktemp -d "$CONFIG_DIR/previous-install.XXXXXXXX")"
+for dst in "${INSTALLED[@]}"; do
+    if [[ -e "$dst" || -L "$dst" ]]; then
+        cp -pP "$dst" "$BACKUP/"
+        echo "$dst" >> "$BACKUP/original-paths"
+        HAD="$HAD$dst "
+    fi
+done
+ROLL_BACK=1
+
+place 0755 "$STAGED_BIN" /usr/local/bin/athena-node
+place 0644 "$UNIT_SRC" /etc/systemd/system/athena-node.service
+printf '%s\n' "$PROVENANCE" > "$STAGE/provenance"
+place 0644 "$STAGE/provenance" "$CONFIG_DIR/binary-provenance"
+make_dir "$STATE_DIR" -m 0700 -o athena-node -g athena-node
 
 case "$USER_PATHS_MODE" in
     set)
-        install -d -m 0755 /etc/athena-node
-        printf '%s\n' "$WANTED_USER_PATHS" > "$USER_PATHS_LIST.tmp"
-        chmod 0644 "$USER_PATHS_LIST.tmp"
-        mv "$USER_PATHS_LIST.tmp" "$USER_PATHS_LIST"
+        printf '%s\n' "$WANTED_USER_PATHS" > "$STAGE/user-paths"
+        place 0644 "$STAGE/user-paths" "$USER_PATHS_LIST"
         ;;
     clear)
         rm -f "$USER_PATHS_LIST"
@@ -216,40 +390,41 @@ else
     echo "  enrolling with $CORE"
     runuser -u athena-node -- env ATHENA_NODE_STATE=/var/lib/athena-node \
         /usr/local/bin/athena-node enrol --core "$CORE" --token "$TOKEN"
+    ENROLLED_NOW=1
 fi
 
-install -d -m 0755 /etc/systemd/system/athena-node.service.d
+make_dir "$DROPIN_DIR" -m 0755
 if [[ -n "$DOCKER_PROXY" ]]; then
-    printf '[Service]\nEnvironment=DOCKER_HOST=%s\n' "$DOCKER_PROXY" \
-        > /etc/systemd/system/athena-node.service.d/docker.conf
+    printf '[Service]\nEnvironment=DOCKER_HOST=%s\n' "$DOCKER_PROXY" > "$STAGE/docker.conf"
     echo "  container inventory via $DOCKER_PROXY (read-only; no docker group)"
 else
-    printf '[Service]\nEnvironment=DOCKER_HOST=\n' \
-        > /etc/systemd/system/athena-node.service.d/docker.conf
+    printf '[Service]\nEnvironment=DOCKER_HOST=\n' > "$STAGE/docker.conf"
     echo "  container inventory disabled; the gap will be reported, not hidden"
 fi
+place 0644 "$STAGE/docker.conf" "$DROPIN_DIR/docker.conf"
 
 if (( WITH_HELPER )); then
     # A first enrolment only now has the node-task key that the grant key must differ from.
     helper_validate \
         || { echo "the helper refused this node's identity; the helper was not installed" >&2; exit 1; }
-    install -m 0755 "$STAGED_HELPER" /usr/local/bin/athena-helper
-    install -m 0644 "$HELPER_UNIT_SRC" /etc/systemd/system/athena-helper.service
-    install -d -m 0755 /etc/athena-helper
-    install -m 0644 "$STAGED_GRANT_KEY" /etc/athena-helper/grant.pub
-    install -m 0644 "$STAGED_CONFIG" /etc/athena-helper/helper.json
+    place 0755 "$STAGED_HELPER" /usr/local/bin/athena-helper
+    place 0644 "$HELPER_UNIT_SRC" /etc/systemd/system/athena-helper.service
+    make_dir /etc/athena-helper -m 0755
+    place 0644 "$STAGED_GRANT_KEY" /etc/athena-helper/grant.pub
+    place 0644 "$STAGED_CONFIG" /etc/athena-helper/helper.json
     /usr/local/bin/athena-helper check --config /etc/athena-helper/helper.json \
         || { echo "the helper refused its configuration; not enabling it" >&2; exit 1; }
     printf '[Service]\nEnvironment=ATHENA_HELPER_SOCKET=/run/athena-helper/helper.sock\nReadWritePaths=-/run/athena-helper\n' \
-        > /etc/systemd/system/athena-node.service.d/helper.conf
-    echo "  privileged helper installed (opt-in); review /etc/athena-helper/helper.json"
+        > "$STAGE/helper.conf"
+    place 0644 "$STAGE/helper.conf" "$DROPIN_DIR/helper.conf"
+    echo "  privileged helper files installed (opt-in); review /etc/athena-helper/helper.json"
 fi
 
 case "$AUTH_JOURNAL" in
     on)
         getent group systemd-journal >/dev/null \
             || { echo "this host has no systemd-journal group; authentication events cannot be enabled" >&2; exit 1; }
-        install -m 0644 "$AUTH_JOURNAL_SRC" "$AUTH_JOURNAL_DST"
+        place 0644 "$AUTH_JOURNAL_SRC" "$AUTH_JOURNAL_DST"
         echo "  authentication events enabled: the agent may read the system journal (group systemd-journal)"
         ;;
     off)
@@ -268,8 +443,8 @@ esac
 case "$USER_PATHS_MODE" in
     set)
         BIND_LIST="$(printf -- '-%s ' "${SORTED_USER_PATHS[@]}")"
-        sed "s|@USER_PATHS@|${BIND_LIST% }|" "$USER_PATHS_TEMPLATE" > "$USER_PATHS_DST"
-        chmod 0644 "$USER_PATHS_DST"
+        sed "s|@USER_PATHS@|${BIND_LIST% }|" "$USER_PATHS_TEMPLATE" > "$STAGE/user-paths.conf"
+        place 0644 "$STAGE/user-paths.conf" "$USER_PATHS_DST"
         echo "  per-user paths opted in, read-only (recorded on enrolment):"
         printf '    %s\n' "${SORTED_USER_PATHS[@]}"
         echo "  each file must be readable by athena-node, e.g. setfacl -m u:athena-node:r FILE"
@@ -287,27 +462,27 @@ case "$USER_PATHS_MODE" in
 esac
 
 systemctl daemon-reload
-systemctl enable athena-node >/dev/null
-systemctl restart athena-node
-if (( WITH_HELPER )); then
-    systemctl enable athena-helper >/dev/null
-    systemctl restart athena-helper
-fi
-
-sleep 1
-if systemctl is-active --quiet athena-node; then
-    echo "  athena-node is active, version $(/usr/local/bin/athena-node version)"
-else
-    echo "  athena-node FAILED to start:" >&2
-    systemctl --no-pager --lines=10 status athena-node >&2 || true
+for unit in "${UNITS[@]}"; do
+    systemctl restart "$unit.service"
+done
+echo "  started; checking that everything stays up"
+if ! stay_up "${UNITS[@]}"; then
+    echo "  not everything stayed running:" >&2
+    for unit in "${UNITS[@]}"; do
+        systemctl --no-pager --lines=10 status "$unit.service" >&2 || true
+    done
     exit 1
 fi
-if (( WITH_HELPER )); then
-    if systemctl is-active --quiet athena-helper; then
-        echo "  athena-helper is active, version $(/usr/local/bin/athena-helper version)"
-    else
-        echo "  athena-helper FAILED to start:" >&2
-        systemctl --no-pager --lines=10 status athena-helper >&2 || true
-        exit 1
-    fi
-fi
+# Only now, so that a host that restarts in the middle does not start an unconfirmed first install.
+ENABLING=1
+for unit in "${UNITS[@]}"; do
+    systemctl enable "$unit.service" >/dev/null
+done
+ROLL_BACK=0
+NEW_DIRS=""
+for unit in "${UNITS[@]}"; do
+    echo "  $unit is active, version $("/usr/local/bin/$unit" version)"
+done
+# Earlier installs left a copy in the agent's directory. rm drops the name, never a link's target.
+rm -f "$STATE_DIR/binary-provenance" \
+    || echo "  could not remove the old $STATE_DIR/binary-provenance; ignore its contents" >&2

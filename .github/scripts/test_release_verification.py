@@ -551,6 +551,435 @@ def docker_available():
     )
 
 
+# A systemd that remembers what it was told. How a service behaves is written in its binary as
+# FAULT-<name>, so the earlier and the new one can differ.
+SYSTEMCTL = textwrap.dedent(
+    """\
+    #!/bin/bash
+    sd=/tmp/sd; etc=/etc/systemd/system; wants=$etc/multi-user.target.wants
+    mkdir -p $sd $wants
+    command="$1"; shift
+    units=(); pid_asked=0
+    for arg in "$@"; do
+        case "$arg" in MainPID) pid_asked=1 ;; ActiveState|-*) ;; *) units+=("${arg%.service}") ;; esac
+    done
+    [[ "$command" == show || "$command" == is-enabled ]] || echo "systemctl $command ${units[*]}" >> /tmp/calls
+    on_disk() { cat $etc/athena-*.service $etc/athena-node.service.d/*.conf 2>/dev/null | sha256sum; }
+    fault() { grep -aos "FAULT-[a-z]*" "/usr/local/bin/$1"; }
+    [[ "$command" != daemon-reload ]] || { on_disk > $sd/loaded; exit 0; }
+    code=0
+    for unit in "${units[@]}"; do
+        case "$command" in
+            start|restart)
+                [[ "$(on_disk)" == "$(cat $sd/loaded 2>/dev/null)" ]] || echo "STALE $unit" >> /tmp/calls
+                [[ -f $etc/$unit.service ]] || { echo "no unit $unit" >&2; exit 5; }
+                echo "starting $unit $(grep -aos 'name=[a-z]*' /usr/local/bin/$unit)" >> /tmp/calls
+                fault="$(fault $unit)"
+                [[ "$fault" != FAULT-start ]] || { echo failed > $sd/$unit; exit 1; }
+                [[ "$fault" != FAULT-nobackup ]] || { mv /etc/athena-node/previous-install.*/athena-node /tmp/lost; exit 1; }
+                echo up > $sd/$unit; echo 0 > $sd/$unit.polls
+                case "$fault" in
+                    FAULT-term) kill -TERM $PPID ;;
+                    FAULT-int) kill -INT $PPID ;;
+                    FAULT-hup) kill -HUP $PPID ;;
+                    FAULT-jam) touch $sd/$unit.stuck ;;
+                esac ;;
+            stop) [[ -e $sd/$unit.stuck ]] || echo down > $sd/$unit ;;
+            enable)
+                ln -sf $etc/$unit.service $wants/$unit.service
+                [[ "$(fault $unit)" != FAULT-enable ]] || code=1 ;;
+            disable)
+                [[ -f $etc/$unit.service ]] || exit 1
+                rm -f "/etc/systemd/system/multi-user.target.wants/$unit.service" ;;
+            is-enabled)
+                if [[ "$(readlink $etc/$unit.service)" == /dev/null ]]; then echo masked; code=1
+                elif [[ -L $wants/$unit.service ]]; then echo enabled
+                else echo disabled; code=1; fi ;;
+            show)
+                [[ ! -e $sd/mute ]] || exit 1
+                state=inactive; pid=0
+                if [[ "$(cat $sd/$unit 2>/dev/null)" == up ]]; then
+                    n=$(cat $sd/$unit.polls)
+                    (( ! pid_asked )) || echo $(( n + 1 )) > $sd/$unit.polls
+                    state=active; pid=100
+                    case "$(fault $unit)" in
+                        FAULT-exits|FAULT-jam) (( n < 6 )) || { state=activating; pid=0; } ;;
+                        FAULT-loops) pid=$(( 100 + n / 6 )) ;;
+                        FAULT-never) state=activating; pid=0 ;;
+                    esac
+                elif [[ "$(cat $sd/$unit 2>/dev/null)" == failed ]]; then state=failed
+                fi
+                echo "MainPID=$pid"; echo "ActiveState=$state" ;;
+        esac
+    done
+    exit $code
+    """
+)
+
+
+@unittest.skipUnless(docker_available(), "docker is not running")
+class InstallNodeRollbackTests(unittest.TestCase):
+    """Runs the installer as root in a throwaway container where the new services fail."""
+
+    PREPARE = "cat > /usr/local/bin/systemctl <<'STUB'\n" + SYSTEMCTL + "STUB\n" + textwrap.dedent(
+        """\
+        set -eu
+        printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/sleep
+        chmod 0755 /usr/local/bin/systemctl /usr/local/bin/sleep
+        mkdir -p /etc/systemd/system
+        touch /tmp/calls
+        program() { cat > "/tmp/$1" <<END
+        #!/bin/bash
+        # name=$2
+        echo "$2 $1 \\$1" >> /tmp/calls
+        [[ ! -e "/tmp/refuse-\\$1" ]] || exit 1
+        [[ "\\$1" != enrol ]] || echo '{"id":"$2"}' > "\\$ATHENA_NODE_STATE/node.json"
+        END
+        chmod 0755 "/tmp/$1"; }
+        both() { program agent "$1"; program helper "$1"; chmod 0666 /tmp/calls; echo "key $1" > /tmp/grant.pub; }
+        installer() {
+            local code=0
+            bash /deploy/node/install-node.sh --binary /tmp/agent --skip-verify test "$@" || code=$?
+            echo "exit: $code"
+        }
+        fault() { echo "# FAULT-$2" >> "$1"; }
+        ENROL="--core https://core.example --token t"
+        HELPER="--with-helper --helper-binary /tmp/helper --grant-public-key /tmp/grant.pub"
+        # Everything a restore must bring back: files with owner, mode and time, and the services.
+        snapshot() {
+            find /usr/local/bin/athena-* /etc/systemd/system /etc/athena-* \\( -type f -o -type l \\) \\
+                -exec stat -c '%n %U:%G %a %N' {} + -exec sha256sum {} + 2>/dev/null | sort
+            find /usr/local/bin/athena-* /etc/systemd/system/athena-* /etc/athena-* -type f \\
+                -exec stat -c '%n %Y' {} + 2>/dev/null | sort
+            find /etc/systemd/system/athena-* /etc/athena-* -type d 2>/dev/null | sort
+            for unit in athena-node athena-helper; do
+                echo "$unit $(systemctl is-enabled $unit) $(systemctl show -p ActiveState $unit | tail -n 1)"
+            done
+        }
+        before() { snapshot > /tmp/before; : > /tmp/calls; }
+        after() { snapshot > /tmp/after; diff /tmp/before /tmp/after > /tmp/diff && echo UNCHANGED || cat /tmp/diff; }
+        both new
+        """
+    )
+    # An enrolled host that runs an earlier agent and helper, whose settings an admin has changed.
+    CURRENT = textwrap.dedent(
+        """\
+        both old
+        installer $ENROL $HELPER > /dev/null
+        echo '{"protected_hosts":["10.0.0.1"]}' > /etc/athena-helper/helper.json
+        chmod 0640 /etc/athena-helper/helper.json
+        for file in /etc/systemd/system/athena-{node,helper}.service \\
+            /etc/systemd/system/athena-node.service.d/{docker,helper}.conf; do echo '# earlier' >> $file; done
+        find /etc/athena-* /etc/systemd/system /usr/local/bin/athena-* -type f -exec touch -d 2020-01-01 {} +
+        systemctl daemon-reload
+        both new
+        """
+    )
+    REPORT = textwrap.dedent(
+        """\
+
+        echo "calls:"; cat /tmp/calls
+        echo "identity: $(cat /var/lib/athena-node/node.json 2>/dev/null)"
+        echo "staged: $(ls -d /tmp/tmp.* 2>/dev/null)"
+        echo "backup: $(cd /etc/athena-node 2>/dev/null && stat -c '%n %U %a' previous-install.* 2>/dev/null)"
+        echo "backup holds: $(ls /etc/athena-node/previous-install.* 2>/dev/null | tr '\\n' ' ')"
+        """
+    )
+    FAULTS = {
+        "start": 1, "exits": 1, "loops": 1, "never": 1, "enable": 1,
+        "term": 143, "int": 130, "hup": 129,
+    }
+
+    def run_install(self, script, code=0):
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "docker", "run", "--rm", "--network", "none",
+                "-v", f"{REPO_ROOT / 'deploy'}:/deploy:ro", InstallNodeAsRootTests.IMAGE,
+                "bash", "-c", self.PREPARE + script + "\nset +e\n" + self.REPORT,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertIn(f"exit: {code}\n", result.stdout, result.stdout + result.stderr)
+        self.assertIn("staged: \n", result.stdout)
+        self.assertNotIn("STALE", result.stdout)
+        if "RESTORE FAILED" not in result.stderr:
+            self.assertIn("backup: \n", result.stdout)
+        return result
+
+    def assert_restored(self, result):
+        self.assertIn("UNCHANGED\n", result.stdout, result.stdout + result.stderr)
+        self.assertNotIn("RESTORE FAILED", result.stderr)
+
+    def last_started(self, result, unit):
+        return re.findall(rf"^starting {unit} name=(\w+)$", result.stdout, re.M)[-1]
+
+    def test_an_install_is_enabled_only_after_it_stayed_up(self):
+        for options, units in (("", ["node"]), ("$HELPER", ["node", "helper"])):
+            with self.subTest(units=units):
+                result = self.run_install(f"installer $ENROL {options}; snapshot")
+                calls = result.stdout.split("calls:")[1]
+                for unit in units:
+                    self.assertIn(f"athena-{unit} enabled ActiveState=active", result.stdout)
+                    self.assertIn(f"athena-{unit} is active, version", result.stdout)
+                self.assertLess(calls.rindex("restart"), calls.index("systemctl enable"))
+                self.assertNotIn("systemctl stop", calls)
+                self.assertNotIn(".new", result.stdout)
+
+    def test_an_upgrade_replaces_everything_together(self):
+        result = self.run_install(
+            self.CURRENT + "before; installer $HELPER; after; cat /etc/athena-helper/*"
+        )
+        for unit in ("athena-node", "athena-helper"):
+            self.assertEqual(self.last_started(result, unit), "new")
+        self.assertIn("{}\n", result.stdout)
+        self.assertIn("key new\n", result.stdout)
+        self.assertNotIn("protected_hosts", result.stdout)
+        self.assertIn('identity: {"id":"old"}', result.stdout)
+
+    def test_an_upgrade_that_does_not_stay_up_restores_both_services(self):
+        for failing in ("agent", "helper"):
+            for name, code in self.FAULTS.items():
+                with self.subTest(failing=failing, fault=name):
+                    result = self.run_install(
+                        self.CURRENT + f"fault /tmp/{failing} {name}; before; installer $HELPER; after",
+                        code,
+                    )
+                    self.assert_restored(result)
+                    self.assertIn("running again as before: athena-node athena-helper", result.stderr)
+                    for unit in ("athena-node", "athena-helper"):
+                        self.assertEqual(self.last_started(result, unit), "old")
+                    self.assertNotIn("without --token", result.stderr)
+
+    def test_an_agent_upgrade_never_touches_an_installed_helper(self):
+        result = self.run_install(
+            self.CURRENT + "fault /tmp/agent exits; before; installer; after", 1
+        )
+        self.assert_restored(result)
+        self.assertNotIn("athena-helper", result.stdout.split("calls:")[1])
+
+    def test_a_failure_at_any_file_restores_everything(self):
+        files = (
+            "athena-node", "athena-node.service", "binary-provenance", "docker.conf",
+            "athena-helper", "athena-helper.service", "grant.pub", "helper.json", "helper.conf",
+        )
+        for tool in ("install", "mv"):
+            for name in files:
+                with self.subTest(tool=tool, file=name):
+                    broken = (
+                        f"real=$(command -v {tool}); cp $real /usr/bin/{tool}.real\n"
+                        f"printf '#!/bin/bash\\n[[ \"$*\" != *\"/{name}.new\"* || -e /tmp/broke ]] "
+                        f"|| {{ touch /tmp/broke; exit 1; }}\\nexec {tool}.real \"$@\"\\n' > $real\n"
+                    )
+                    result = self.run_install(
+                        self.CURRENT + broken + "before; installer $HELPER; after", 1
+                    )
+                    self.assert_restored(result)
+                    self.assertNotRegex(result.stdout, r"starting \S+ name=new")
+
+    # Settings only this installer's opt-in options write, as an earlier run and an admin left them.
+    OPTED_IN = CURRENT + textwrap.dedent(
+        """\
+        getent group systemd-journal > /dev/null || groupadd systemd-journal
+        both old
+        installer $ENROL $HELPER --auth-journal --user-path /home/a/.old.json > /dev/null
+        for file in /etc/systemd/system/athena-node.service.d/{auth-journal,user-paths}.conf; do
+            echo '# earlier' >> $file; chmod 0600 $file; touch -d 2020-01-01 $file
+        done
+        touch -d 2020-01-01 /etc/athena-node/user-paths
+        systemctl daemon-reload
+        both new
+        """
+    )
+    NOT_OPTED_IN = CURRENT + "getent group systemd-journal > /dev/null || groupadd systemd-journal\n"
+    OPT_IN = "$ENROL $HELPER --auth-journal --user-path /home/a/.new.json"
+    OPT_OUT = "$HELPER --no-auth-journal --no-user-paths"
+
+    def test_a_failed_upgrade_restores_the_opt_in_settings(self):
+        cases = {
+            "existed, replaced": (self.OPTED_IN, self.OPT_IN),
+            "existed, removed": (self.OPTED_IN, self.OPT_OUT),
+            "existed, not mentioned": (self.OPTED_IN, "$HELPER"),
+            "did not exist": (self.NOT_OPTED_IN, self.OPT_IN),
+        }
+        for name, (setup, options) in cases.items():
+            for fault, code in (("exits", 1), ("term", 143)):
+                with self.subTest(name, fault=fault):
+                    result = self.run_install(
+                        setup + f"fault /tmp/agent {fault}; before; installer {options}; after\n"
+                        "ls /etc/athena-node /etc/systemd/system/athena-node.service.d", code
+                    )
+                    self.assert_restored(result)
+                    listing = result.stdout.split("UNCHANGED\n")[1].split("calls:")[0]
+                    for file in ("auth-journal.conf", "user-paths.conf", "user-paths\n"):
+                        (self.assertNotIn if name == "did not exist" else self.assertIn)(file, listing)
+
+    def test_a_failure_at_an_opt_in_file_restores_everything(self):
+        for name in ("auth-journal.conf", "user-paths.conf", "user-paths"):
+            for setup in (self.OPTED_IN, self.NOT_OPTED_IN):
+                with self.subTest(file=name, existed=setup is self.OPTED_IN):
+                    broken = (
+                        "real=$(command -v mv); cp $real /usr/bin/mv.real\n"
+                        f"printf '#!/bin/bash\\n[[ \"$*\" != *\"/{name}.new\"* || -e /tmp/broke ]] "
+                        "|| { touch /tmp/broke; exit 1; }\\nexec mv.real \"$@\"\\n' > $real\n"
+                    )
+                    result = self.run_install(
+                        setup + broken + f"before; installer {self.OPT_IN}; after; ls /tmp/broke", 1
+                    )
+                    self.assert_restored(result)
+                    self.assertIn("/tmp/broke\n", result.stdout)
+
+    def test_the_opt_in_settings_are_replaced_and_removed_by_a_good_upgrade(self):
+        result = self.run_install(
+            self.OPTED_IN + f"installer {self.OPT_IN}; cat /etc/athena-node/user-paths\n"
+            f"stat -c '%n %U %a' /etc/athena-node/user-paths /etc/systemd/system/athena-node.service.d/*\n"
+            f"echo REMOVING; installer {self.OPT_OUT}; ls /etc/athena-node /etc/systemd/system/athena-node.service.d"
+        )
+        kept, removed = result.stdout.split("REMOVING")
+        self.assertIn("/home/a/.new.json\n", kept)
+        self.assertNotIn("/home/a/.old.json", kept)
+        for file in ("auth-journal.conf", "user-paths.conf"):
+            self.assertIn(f"athena-node.service.d/{file} root 644\n", kept)
+            self.assertNotIn(file, removed)
+        self.assertNotIn("\nuser-paths\n", removed)
+
+    def test_changed_user_paths_need_a_fresh_token_after_a_failure(self):
+        failed = f"fault /tmp/agent exits; installer {self.OPT_IN}"
+        result = self.run_install(self.NOT_OPTED_IN + failed, 1)
+        self.assertIn("run this again with a fresh --token", result.stderr)
+        self.assertNotIn("run this again without --token", result.stderr)
+        again = f"\nboth new; installer {self.OPT_IN}; cat /etc/athena-node/user-paths"
+        result = self.run_install(self.NOT_OPTED_IN + failed + again)
+        self.assertIn("exit: 1\n", result.stdout)
+        self.assertIn("/home/a/.new.json\n", result.stdout)
+
+    def test_a_helper_that_refuses_its_configuration_restores_everything(self):
+        result = self.run_install(
+            self.CURRENT + "touch /tmp/refuse-check; before; installer $HELPER; after", 1
+        )
+        self.assertIn("the helper refused its configuration", result.stderr)
+        self.assert_restored(result)
+
+    def test_services_are_put_back_as_they_were(self):
+        setups = {
+            "stopped": "systemctl stop athena-node athena-helper",
+            "disabled": "systemctl disable athena-node athena-helper",
+            "stopped and disabled": "systemctl disable athena-node; systemctl stop athena-node",
+            "masked": "systemctl disable athena-helper; systemctl stop athena-helper; "
+                      "ln -sf /dev/null /etc/systemd/system/athena-helper.service; systemctl daemon-reload",
+        }
+        for name, setup in setups.items():
+            for fault in ("exits", "enable"):
+                with self.subTest(name, fault=fault):
+                    result = self.run_install(
+                        self.CURRENT + f"{setup}\nfault /tmp/helper {fault}\n"
+                        "before; installer $HELPER; after", 1
+                    )
+                    self.assert_restored(result)
+                    if name == "stopped":
+                        self.assertIn("no service was running before", result.stderr)
+                        self.assertNotRegex(result.stdout, r"starting \S+ name=old")
+
+    def test_a_service_that_was_already_crashing_does_not_fail_the_restore(self):
+        result = self.run_install(
+            self.CURRENT + "fault /usr/local/bin/athena-node never; fault /tmp/agent exits\n"
+            "before; installer; after", 1
+        )
+        self.assert_restored(result)
+        self.assertIn("not staying up before this run either: athena-node", result.stderr)
+
+    def test_a_failed_first_install_leaves_only_the_identity(self):
+        for name, code in self.FAULTS.items():
+            with self.subTest(fault=name):
+                result = self.run_install(
+                    f"fault /tmp/helper {name}; before; installer $ENROL $HELPER; after", code
+                )
+                self.assert_restored(result)
+                self.assertIn('identity: {"id":"new"}', result.stdout)
+                self.assertIn("run this again without --token", result.stderr)
+
+    def test_a_first_install_that_cannot_enrol_leaves_nothing(self):
+        result = self.run_install(
+            "touch /tmp/refuse-enrol; before; installer $ENROL $HELPER; after; ls /var/lib", 1
+        )
+        self.assert_restored(result)
+        self.assertIn("identity: \n", result.stdout)
+        self.assertNotIn("without --token", result.stderr)
+        self.assertNotRegex(result.stdout, r"(?m)^athena-node$")
+
+    def test_adding_a_helper_that_fails_leaves_the_agent_as_it_was(self):
+        result = self.run_install(
+            "both old; installer $ENROL > /dev/null; both new; fault /tmp/helper exits\n"
+            "before; installer $HELPER; after", 1
+        )
+        self.assert_restored(result)
+        self.assertEqual(self.last_started(result, "athena-node"), "old")
+
+    def test_a_failed_install_can_be_run_again_without_a_token(self):
+        result = self.run_install(
+            "fault /tmp/agent exits; installer $ENROL; both new; installer; snapshot"
+        )
+        self.assertIn("athena-node enabled ActiveState=active", result.stdout)
+        self.assertEqual(result.stdout.count("agent enrol"), 1)
+
+    def test_a_new_identity_is_kept_when_a_second_enrolment_is_rolled_back(self):
+        result = self.run_install(
+            self.CURRENT + "fault /tmp/agent exits; before; installer $ENROL; after", 1
+        )
+        self.assert_restored(result)
+        self.assertIn('identity: {"id":"new"}', result.stdout)
+        self.assertIn("run this again without --token", result.stderr)
+
+    def test_a_restore_that_fails_says_so_and_keeps_the_backup(self):
+        cases = {
+            "not everything is running that was: athena-node athena-helper":
+                "fault /usr/local/bin/athena-helper loops; fault /tmp/agent exits",
+            "could not restore /usr/local/bin/athena-node": "fault /tmp/agent nobackup",
+            "could not stop athena-node": "fault /tmp/agent jam",
+        }
+        for reason, setup in cases.items():
+            with self.subTest(reason=reason):
+                result = self.run_install(self.CURRENT + setup + "\ninstaller $HELPER", 1)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("RESTORE FAILED", result.stderr)
+                self.assertNotIn("running again as before", result.stderr)
+                self.assertRegex(result.stdout, r"backup: previous-install\.\w+ root 700\n")
+                if "could not restore" not in reason:
+                    self.assertIn(
+                        "backup holds: athena-helper athena-helper.service athena-node "
+                        "athena-node.service binary-provenance docker.conf grant.pub helper.conf "
+                        "helper.json original-paths ",
+                        result.stdout,
+                    )
+
+    def test_a_host_that_cannot_be_restored_is_refused_before_anything_changes(self):
+        setups = {
+            "is a directory": "mv /usr/local/bin/athena-helper /tmp/moved; mkdir /usr/local/bin/athena-helper",
+            "did not say whether athena-node is running": "touch /tmp/sd/mute",
+        }
+        for reason, setup in setups.items():
+            with self.subTest(reason=reason):
+                result = self.run_install(
+                    self.CURRENT + f"{setup}\nbefore; installer $HELPER; after", 1
+                )
+                self.assertIn(reason, result.stderr)
+                self.assert_restored(result)
+                self.assertNotIn("systemctl", result.stdout.split("calls:")[1])
+
+    def test_a_link_at_a_replaced_path_is_restored_and_its_target_kept(self):
+        link = (
+            "mv /usr/local/bin/athena-node /opt/agent; ln -s /opt/agent /usr/local/bin/athena-node\n"
+            "sha256sum /opt/agent > /tmp/sum\n"
+        )
+        result = self.run_install(
+            self.CURRENT + link + "fault /tmp/agent exits; before; installer; after\n"
+            "sha256sum -c /tmp/sum", 1
+        )
+        self.assert_restored(result)
+        self.assertIn("/opt/agent: OK", result.stdout)
+
+
 @unittest.skipUnless(docker_available(), "docker is not running")
 class VerifyAsRootTests(unittest.TestCase):
     """As root, the shared verifier runs only tools that no other account can replace."""
@@ -664,12 +1093,12 @@ class InstallNodeAsRootTests(unittest.TestCase):
     """Runs the installer as root in a throwaway container, with systemd and the agent stubbed."""
 
     IMAGE = "debian:12-slim"
-    PREPARE = textwrap.dedent(
+    PREPARE = "cat > /usr/local/bin/systemctl <<'STUB'\n" + SYSTEMCTL + "STUB\n" + textwrap.dedent(
         """\
         set -eu
-        printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/systemctl
         printf '#!/bin/sh\\nexit 0\\n' > /tmp/agent
-        chmod 0755 /usr/local/bin/systemctl /tmp/agent
+        cp /tmp/agent /usr/local/bin/sleep
+        chmod 0755 /usr/local/bin/systemctl /usr/local/bin/sleep /tmp/agent
         mkdir -p /etc/systemd/system
         printf 'root only\\n' > /etc/victim
         chmod 0600 /etc/victim
@@ -756,11 +1185,32 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         stub /usr/bin/cosign 'echo "cosign $*" >> /tmp/calls; [[ ! -e /tmp/reject ]]'
         stub /usr/bin/sleep 'exit 0'
         stub /usr/bin/launchctl '
-            echo "launchctl $*" >> /tmp/calls
+            [[ "$1" == print ]] || echo "launchctl $*" >> /tmp/calls
             case "$1" in
-                bootstrap) touch /tmp/loaded ;;
+                bootstrap)
+                    program="$(grep -o "/[^<]*athena-node" "$3" | head -n 1)"
+                    name="$(grep -o "name=[a-z]*" "$program")"
+                    fault="$(grep -o "FAULT-[a-z]*" "$program")"
+                    echo "starting $name" >> /tmp/calls
+                    [[ "$fault" != FAULT-bootstrap ]] || exit 5
+                    [[ "$fault" != FAULT-nobackup ]] || { rm /Library/Athena/previous-install.*/*; exit 5; }
+                    echo "$fault" > /tmp/loaded; echo 0 > /tmp/prints
+                    case "$fault" in FAULT-term) kill -TERM $PPID ;; FAULT-int) kill -INT $PPID ;; esac
+                    [[ "$fault" != FAULT-jam ]] || touch /tmp/stuck ;;
                 bootout) [[ -e /tmp/stuck ]] || rm /tmp/loaded ;;
-                print) [[ -e /tmp/loaded ]] && echo "state = running" ;;
+                print)
+                    [[ -e /tmp/loaded ]] || exit 113
+                    n=$(( $(cat /tmp/prints 2>/dev/null || echo 0) + 1 )); echo $n > /tmp/prints
+                    state=running; pid=100
+                    case "$(cat /tmp/loaded)" in
+                        FAULT-exits|FAULT-jam) (( n < 6 )) || state="spawn scheduled" ;;
+                        FAULT-loops) pid=$(( 100 + n / 6 )) ;;
+                        FAULT-never) state="not running" ;;
+                    esac
+                    printf "system/x = {\\n\\tstate = %s\\n" "$state"
+                    [[ "$state" != running ]] || printf "\\tpid = %s\\n" "$pid"
+                    # An endpoint inside the service has a state of its own.
+                    printf "\\tendpoints = {\\n\\t\\tstate = running\\n\\t\\tpid = 7\\n\\t}\\n}\\n" ;;
             esac'
         agent() { stub "$1" '# MACHO
             name='"$2"'
@@ -804,6 +1254,8 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         sed 's/^/identity: /' "/Library/Application Support/athena-node/node.json" 2>/dev/null
         [ -e /usr/local/bin/athena-node ] && echo "legacy: present" || echo "legacy: gone"
         echo "staged: $(ls -d /tmp/athena-node.* 2>/dev/null)"
+        echo "backup: $(cd /Library/Athena 2>/dev/null && ls -d previous-install.* 2>/dev/null)"
+        echo "backup holds: $(ls /Library/Athena/previous-install.* 2>/dev/null | tr '\\n' ' ')"
         """
     )
 
@@ -820,6 +1272,8 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         )
         self.assertIn(f"exit: {code}\n", result.stdout, result.stdout + result.stderr)
         self.assertIn("staged: \n", result.stdout)
+        if "RESTORE FAILED" not in result.stderr:
+            self.assertIn("backup: \n", result.stdout)
         return result
 
     def assert_installed(self, result):
@@ -952,14 +1406,117 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
                     self.assert_nothing_replaced(result)
                     self.assertNotIn("removed the agent", result.stdout)
 
-    def test_an_upgrade_that_fails_after_the_stop_starts_the_old_daemon_again(self):
+    def test_a_directory_in_the_way_is_refused_before_the_daemon_is_stopped(self):
         blocked = "mkdir -p /Library/Athena/bin/athena-node\n"
         result = self.run_mac(self.LEGACY + blocked + "installer $BINARY", code=1)
-        self.assertIn("starting the daemon again", result.stderr)
-        self.assertIn("plist: /usr/local/bin/athena-node\n", result.stdout)
-        self.assertIn("legacy: present", result.stdout)
-        calls = result.stdout.split("calls:")[1]
-        self.assertLess(calls.index("launchctl bootout"), calls.index("launchctl bootstrap"))
+        self.assertIn("is a directory", result.stderr)
+        self.assert_legacy_untouched(result)
+
+    # The Mac is enrolled and runs the current layout; the plist differs from the one placed next.
+    CURRENT = textwrap.dedent(
+        """\
+        agent /tmp/athena-node-darwin-arm64 old
+        installer $ENROL $BINARY > /dev/null
+        echo '<!-- earlier -->' >> /Library/LaunchDaemons/com.athena.node.plist
+        : > /tmp/calls
+        agent /tmp/athena-node-darwin-arm64 new
+        """
+    )
+    FAULTS = {"bootstrap": 5, "exits": 1, "loops": 1, "never": 1, "term": 143, "int": 130}
+
+    @staticmethod
+    def fault(name):
+        return f"echo '# FAULT-{name}' >> /tmp/athena-node-darwin-arm64\n"
+
+    def assert_restored(self, result):
+        self.assertIn("the earlier daemon is running again", result.stderr, result.stdout)
+        sums = re.findall(r"^sum: (.*)$", result.stdout, re.M)
+        self.assertEqual(len(sums), 2, result.stdout)
+        self.assertEqual(sums[0], sums[1])
+        started = re.findall(r"^starting name=(\w+)$", result.stdout, re.M)
+        self.assertEqual(started[-1], "old")
+        self.assertNotIn(".new", result.stdout)
+        self.assertNotIn("is running as a launch daemon", result.stdout.split("sum:")[1])
+
+    def test_an_upgrade_whose_daemon_does_not_stay_up_is_rolled_back(self):
+        for layout, install in (("legacy", self.LEGACY), ("current", self.CURRENT)):
+            for name, code in self.FAULTS.items():
+                with self.subTest(layout=layout, fault=name):
+                    result = self.run_mac(
+                        self.SUMS + install + self.fault(name) + "sums; installer $BINARY; sums", code
+                    )
+                    self.assert_restored(result)
+                    if layout == "legacy":
+                        self.assertIn("legacy: present", result.stdout)
+                        self.assertNotIn("/Library/Athena root", result.stdout)
+
+    def test_a_failure_after_the_binary_is_placed_is_rolled_back(self):
+        for target in ("binary-provenance", "com.athena.node.plist"):
+            with self.subTest(target=target):
+                broken = (
+                    "real=$(command -v install); mv $real /usr/bin/install.real\n"
+                    "printf '#!/bin/bash\\n[[ \"$*\" != *" + target + ".new ]] || exit 1\\n"
+                    "exec install.real \"$@\"\\n' > $real; chmod 0755 $real\n"
+                )
+                result = self.run_mac(
+                    self.SUMS + self.CURRENT + broken + "sums; installer $BINARY; sums", code=1
+                )
+                self.assert_restored(result)
+                self.assertNotIn("starting name=new", result.stdout)
+
+    def test_a_failed_first_install_leaves_only_the_identity(self):
+        for name, code in self.FAULTS.items():
+            with self.subTest(fault=name):
+                result = self.run_mac(self.fault(name) + "installer $ENROL $BINARY", code)
+                self.assertNotIn("/Library/Athena root", result.stdout)
+                self.assertNotIn("plist:", result.stdout)
+                self.assertIn("identity: {}", result.stdout)
+                self.assertIn("run this again without --token", result.stderr)
+                self.assertEqual(result.stdout.count("launchctl bootstrap"), 1)
+
+    def test_a_first_install_that_cannot_enrol_leaves_nothing(self):
+        fails = "sed -i 's/^ *echo .*agent.*/[[ $1 != enrol ]] || exit 1/' /tmp/athena-node-darwin-arm64\n"
+        result = self.run_mac(fails + "installer $ENROL $BINARY; ls -A '/Library/Application Support'", 1)
+        self.assertNotIn("/Library/Athena root", result.stdout)
+        self.assertNotIn("identity:", result.stdout)
+        self.assertNotIn("without --token", result.stderr)
+        self.assertNotRegex(result.stdout, r"(?m)^athena-node$")
+
+    def test_a_failed_install_can_be_run_again_without_a_token(self):
+        good = "agent /tmp/athena-node-darwin-arm64 new\n"
+        result = self.run_mac(self.fault("exits") + "installer $ENROL $BINARY\n" + good
+                              + "installer $BINARY")
+        self.assert_installed(result)
+        self.assertEqual(result.stdout.count("agent enrol"), 1)
+
+    def test_a_restore_that_fails_says_so_and_keeps_the_backup(self):
+        old = "echo '# FAULT-{}' >> /Library/Athena/bin/athena-node\n"
+        cases = {
+            "but the earlier daemon is not running": old.format("bootstrap") + self.fault("exits"),
+            "the earlier daemon is not running": old.format("exits") + self.fault("exits"),
+            "could not restore /Library/Athena/bin/athena-node": self.fault("nobackup"),
+            "could not stop the new daemon": self.fault("jam"),
+        }
+        for reason, setup in cases.items():
+            with self.subTest(reason=reason):
+                code = 5 if "nobackup" in setup else 1
+                result = self.run_mac(self.CURRENT + setup + "installer $BINARY", code)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("RESTORE FAILED", result.stderr)
+                self.assertNotIn("running again", result.stderr)
+                self.assertRegex(result.stdout, r"backup: previous-install\.\w+\n")
+                if "could not restore" not in reason:
+                    self.assertIn(
+                        "backup holds: athena-node binary-provenance com.athena.node.plist",
+                        result.stdout,
+                    )
+
+    def test_uninstall_deletes_a_kept_backup(self):
+        jam = self.fault("jam") + "installer $BINARY > /dev/null; rm /tmp/stuck; installer --uninstall"
+        result = self.run_mac(self.CURRENT + jam)
+        self.assertRegex(result.stderr, "RESTORE FAILED")
+        self.assertIn("backup: \n", result.stdout)
+        self.assertNotIn("/Library/Athena root", result.stdout)
 
     def test_cosign_from_a_homebrew_directory_is_never_run(self):
         brew = "install -d -o brew /opt/homebrew/bin; mv /usr/bin/cosign /opt/homebrew/bin/cosign\n"
