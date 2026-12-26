@@ -157,7 +157,19 @@ within 30 seconds, an upgrade or uninstall ends with an error and leaves those f
 
 An upgrade counts as done only once the new daemon has kept the same process for 15 seconds. If
 anything fails or is interrupted before that, the earlier binary, provenance record and plist are
-restored together and the earlier daemon is started again. A first install that fails is removed,
+restored together and the earlier daemon is started again.
+
+The earlier daemon is started again only if its executable, as named in its own launch daemon file,
+is a regular file that only root can change, in directories that only root can change. The directories
+on the `PATH` in that file, where the agent looks for tools such as `docker`, must be root-only too.
+After an upgrade from `/usr/local/bin` this is often not so: a Homebrew user may own that directory or
+`/opt/homebrew/bin`, and could have replaced what the daemon runs as root. The installer then leaves the daemon stopped, says why,
+and keeps its launch daemon file out of `/Library/LaunchDaemons`, because launchd would start it at
+the next restart. To repair it, run the installer again with a signed binary. The Mac stays enrolled,
+so no `--token` is needed. The old launch daemon file is kept in `/Library/Athena/previous-install.*`
+for reference only; do not put it back.
+
+A first install that fails is removed,
 except for an identity that was already enrolled: run the installer again without `--token`. If the
 restore itself fails, the installer says so and keeps the earlier files in
 `/Library/Athena/previous-install.*`. `--uninstall` deletes them.

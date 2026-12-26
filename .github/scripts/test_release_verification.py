@@ -1181,6 +1181,17 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         stub "$(command -v uname)" 'echo Darwin'
         stub /usr/bin/file 'printf "%s: " "$1"; grep -q MACHO "$1" && echo "Mach-O 64-bit" || echo data'
         stub /usr/bin/plutil 'exit 0'
+        mkdir -p /usr/libexec
+        stub /usr/libexec/PlistBuddy '
+            case "$2" in
+                "Print :Program") key=Program; tag="" ;;
+                "Print :ProgramArguments:0") key=ProgramArguments; tag="<array>\\s*" ;;
+                "Print :EnvironmentVariables:PATH") key=PATH; tag="" ;;
+                *) exit 1 ;;
+            esac
+            KEY="$key" TAG="$tag" perl -0777 -ne "
+                if (m{<key>\\$ENV{KEY}</key>\\s*\\$ENV{TAG}<string>(.*?)</string>}s) { print qq(\\$1\\n); exit 0 }
+                exit 1" "$3"'
         stub /usr/bin/logger 'echo "logger $*" >> /tmp/calls'
         stub /usr/bin/cosign 'echo "cosign $*" >> /tmp/calls; [[ ! -e /tmp/reject ]]'
         stub /usr/bin/sleep 'exit 0'
@@ -1236,10 +1247,15 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         chown brew /usr/local/bin /usr/local/bin/athena-node
         install -d -m 0700 "/Library/Application Support/athena-node"
         echo '{"id":"kept"}' > "/Library/Application Support/athena-node/node.json"
-        echo /usr/local/bin/athena-node > /Library/LaunchDaemons/com.athena.node.plist
+        sed -e 's#@BIN@#/usr/local/bin/athena-node#' \
+            -e 's#:/sbin<#:/sbin:/usr/local/bin:/opt/homebrew/bin<#' \
+            -e 's#@STATE@#/Library/Application Support/athena-node#' \
+            /deploy/node/com.athena.node.plist > /Library/LaunchDaemons/com.athena.node.plist
         touch /tmp/loaded
         """
     )
+    # The same, on a Mac where only root can write to /usr/local/bin.
+    LEGACY_ROOT_ONLY = LEGACY + "chown root:wheel /usr/local/bin /usr/local/bin/athena-node\n"
     REPORT = textwrap.dedent(
         """\
 
@@ -1272,7 +1288,7 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         )
         self.assertIn(f"exit: {code}\n", result.stdout, result.stdout + result.stderr)
         self.assertIn("staged: \n", result.stdout)
-        if "RESTORE FAILED" not in result.stderr:
+        if "RESTORE FAILED" not in result.stderr and "NOT RESTORED" not in result.stderr:
             self.assertIn("backup: \n", result.stdout)
         return result
 
@@ -1439,7 +1455,7 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         self.assertNotIn("is running as a launch daemon", result.stdout.split("sum:")[1])
 
     def test_an_upgrade_whose_daemon_does_not_stay_up_is_rolled_back(self):
-        for layout, install in (("legacy", self.LEGACY), ("current", self.CURRENT)):
+        for layout, install in (("legacy", self.LEGACY_ROOT_ONLY), ("current", self.CURRENT)):
             for name, code in self.FAULTS.items():
                 with self.subTest(layout=layout, fault=name):
                     result = self.run_mac(
@@ -1449,6 +1465,122 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
                     if layout == "legacy":
                         self.assertIn("legacy: present", result.stdout)
                         self.assertNotIn("/Library/Athena root", result.stdout)
+
+    def assert_left_stopped(self, result, reason):
+        self.assertIn(reason, result.stderr, result.stdout)
+        self.assertIn("the earlier daemon was NOT started again", result.stderr)
+        self.assertIn("NOT RESTORED", result.stderr)
+        self.assertIn("run this installer again with a signed athena-node", result.stderr)
+        self.assertNotIn("RESTORE FAILED", result.stderr)
+        self.assertNotIn("running again", result.stderr)
+        self.assertNotIn("launchctl bootstrap system", result.stderr)
+        self.assertNotRegex(result.stdout, r"starting name=(old|evil)")
+        # Nothing for launchd to start at the next restart; the old file is kept for reference.
+        self.assertNotIn("plist:", result.stdout)
+        self.assertRegex(result.stdout, r"backup: previous-install\.\w+\n")
+        self.assertIn("backup holds: com.athena.node.plist \n", result.stdout)
+        self.assertNotIn("bin holds:", result.stdout)
+        self.assertIn("legacy: present", result.stdout)
+
+    def test_a_legacy_daemon_in_a_user_owned_directory_is_not_started_again(self):
+        for name, code in self.FAULTS.items():
+            with self.subTest(fault=name):
+                result = self.run_mac(self.LEGACY + self.fault(name) + "installer $BINARY", code)
+                self.assert_left_stopped(result, "/usr/local/bin is owned by uid")
+                self.assertIn('identity: {"id":"kept"}', result.stdout)
+                self.assertIn("this Mac stays enrolled", result.stderr)
+
+    def test_a_legacy_plist_is_removed_even_if_the_new_one_was_never_placed(self):
+        blocked = (
+            "real=$(command -v install); mv $real /usr/bin/install.real\n"
+            "printf '#!/bin/bash\\n[[ \"$*\" != *binary-provenance.new ]] || exit 1\\n"
+            "exec install.real \"$@\"\\n' > $real; chmod 0755 $real\n"
+        )
+        for loaded in ("", "rm /tmp/loaded\n"):
+            with self.subTest(loaded=not loaded):
+                stub = "sed -i 's/rm .tmp.loaded/rm -f \\/tmp\\/loaded/' /usr/bin/launchctl\n"
+                result = self.run_mac(self.LEGACY + stub + loaded + blocked + "installer $BINARY", 1)
+                self.assert_left_stopped(result, "/usr/local/bin is owned by uid")
+                self.assertNotIn("starting", result.stdout)
+
+    def swap(self, command):
+        """The new daemon fails; the legacy agent is replaced once its daemon has been stopped."""
+        return (
+            f"cat > /tmp/swap <<'SWAP'\n{command}\nSWAP\n"
+            "sed -i 's#bootout) #bootout) bash /tmp/swap; #' /usr/bin/launchctl\n"
+            "agent /home/brew/evil evil; chown brew /home/brew/evil\n"
+        ) + self.fault("exits")
+
+    def test_a_legacy_binary_swapped_while_the_daemon_is_stopped_is_not_run(self):
+        swaps = {
+            "user-owned directory": (
+                self.LEGACY, "runuser -u brew -- cp --remove-destination /home/brew/evil /usr/local/bin/athena-node",
+                "/usr/local/bin is owned by uid"),
+            "user-owned file": (
+                self.LEGACY_ROOT_ONLY, "cp -p --remove-destination /home/brew/evil /usr/local/bin/athena-node",
+                "/usr/local/bin/athena-node is owned by uid"),
+            "link": (
+                self.LEGACY_ROOT_ONLY, "ln -sf /home/brew/evil /usr/local/bin/athena-node",
+                "/usr/local/bin/athena-node is a symbolic link"),
+        }
+        for name, (layout, command, reason) in swaps.items():
+            with self.subTest(name):
+                result = self.run_mac(
+                    layout + self.swap(command) + "installer $BINARY; grep -h name= /usr/local/bin/athena-node", 1
+                )
+                self.assert_left_stopped(result, reason)
+                self.assertIn("name=evil", result.stdout)
+
+    def test_a_saved_plist_is_started_only_if_all_it_runs_is_root_only(self):
+        plist = "/Library/LaunchDaemons/com.athena.node.plist"
+        program = f"sed -i 's#<dict>#<dict><key>Program</key><string>%s</string>#;t' {plist}\n"
+        argument = f"sed -i 's#<string>/usr/local/bin/athena-node#<string>%s#' {plist}\n"
+        acl = "echo %s > /tmp/acl-dir; echo ' 0: user:brew allow add_file,write' > /tmp/acl-entry\n"
+        opt = "install -d /opt/a; cp /usr/local/bin/athena-node /opt/a/\n"
+        user = opt + "chown brew /opt/a\n"
+        cases = {
+            "/opt/a is owned by uid": user + program % "/opt/a/athena-node",
+            "/usr/local/bin is owned by uid":
+                "chown brew /usr/local/bin\n" + opt + program % "/opt/a/athena-node",
+            "/usr/local/bin has an access control entry": acl % "/usr/local/bin",
+            "/usr/local/bin/athena-node has an access control entry": acl % "/usr/local/bin/athena-node",
+            "/usr/local is writable by group or others": "chmod 0775 /usr/local\n",
+            "/usr/local/bin/athena-node is writable by group": "chmod 0775 /usr/local/bin/athena-node\n",
+            "/opt/b is a symbolic link": opt + "ln -s /opt/a /opt/b\n" + argument % "/opt/b/athena-node",
+            "/usr/local/bin/athena-node is not an executable file": "rm /usr/local/bin/athena-node; "
+                "mkdir /usr/local/bin/athena-node\n",
+            "'athena-node' is not an absolute path": argument % "athena-node",
+            "/opt/homebrew/bin is owned by uid": "install -d -o brew /opt/homebrew/bin\n",
+            "/opt/homebrew/bin is a symbolic link": "mkdir /opt/homebrew; ln -s /home/brew /opt/homebrew/bin\n",
+            "/opt is writable by group": "chmod 0775 /opt\n",
+            "'.' is not an absolute path": f"sed -i 's#:/opt/homebrew/bin<#:.<#' {plist}\n",
+            "/bin/sh is not an athena-node": argument % "/bin/sh",
+            "does not say what it runs": f"echo junk > {plist}\n",
+            "its launch daemon file is not a regular file":
+                f"cp {plist} /home/brew/p; ln -sf /home/brew/p {plist}\n",
+            "its launch daemon file is owned by uid": f"chown brew {plist}\n",
+        }
+        for reason, setup in cases.items():
+            with self.subTest(reason=reason):
+                result = self.run_mac(
+                    self.LEGACY_ROOT_ONLY + setup + self.fault("exits") + "installer $BINARY", 1
+                )
+                self.assert_left_stopped(result, reason)
+        with self.subTest("a root-only Program"):
+            result = self.run_mac(
+                self.SUMS + self.LEGACY_ROOT_ONLY + opt + program % "/opt/a/athena-node"
+                + self.fault("exits") + "sums; installer $BINARY; sums", 1
+            )
+            self.assert_restored(result)
+
+    def test_a_daemon_left_stopped_is_repaired_by_a_good_install(self):
+        result = self.run_mac(
+            self.LEGACY + self.fault("exits") + "installer $BINARY\n"
+            "agent /tmp/athena-node-darwin-arm64 new\ninstaller $BINARY; rm -r /Library/Athena/previous-install.*"
+        )
+        self.assert_installed(result)
+        self.assertIn('identity: {"id":"kept"}', result.stdout)
+        self.assertNotIn("agent enrol", result.stdout)
 
     def test_a_failure_after_the_binary_is_placed_is_rolled_back(self):
         for target in ("binary-provenance", "com.athena.node.plist"):
