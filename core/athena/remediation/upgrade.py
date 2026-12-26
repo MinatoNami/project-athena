@@ -57,6 +57,7 @@ _GO_REQUIRE = re.compile(
     r"^(?P<lead>\s*(?:require\s+)?)(?P<module>[^\s()]+)(?P<gap>\s+)(?P<version>v[^\s/]+)"
     r"(?P<tail>\s*(?://.*)?)$"
 )
+_GO_TOKEN = re.compile(r'//.*|"[^"]*"|`[^`]*`|[()]|(?:(?!//)[^\s()"`])+')
 
 
 class UpgradeRefused(ValueError):
@@ -528,23 +529,42 @@ def go_version(version: str) -> str:
     return version if version.startswith("v") else f"v{version}"
 
 
+def _go_directives(text: str) -> Iterator[tuple[int, str, list[str]]]:
+    """Each go.mod directive as (line index, verb, arguments), inline or inside a block."""
+    block: str | None = None
+    for index, line in enumerate(text.splitlines()):
+        tokens = [t.strip('"`') for t in _GO_TOKEN.findall(line) if not t.startswith("//")]
+        if not tokens:
+            continue
+        if block is not None:
+            if tokens[0] == ")":
+                block = None
+            else:
+                yield index, block, tokens
+        elif tokens[1:] == ["("]:
+            block = tokens[0]
+        else:
+            yield index, tokens[0], tokens[1:]
+
+
 def _go_requirements(text: str) -> Iterator[tuple[str, str]]:
-    in_block = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if in_block:
-            if stripped.startswith(")"):
-                in_block = False
-                continue
-            match = _GO_REQUIRE.match(line)
-            if match:
-                yield match["module"], match["version"]
-        elif stripped.startswith("require") and stripped.rstrip().endswith("("):
-            in_block = True
-        elif stripped.startswith("require "):
-            match = _GO_REQUIRE.match(line)
-            if match:
-                yield match["module"], match["version"]
+    for _, verb, arguments in _go_directives(text):
+        if verb == "require" and len(arguments) == 2:
+            yield arguments[0], arguments[1]
+
+
+def _go_override(text: str, module: str, version: str) -> str | None:
+    """Why requiring `version` of the module does not decide what is built, or None.
+
+    A replacement limited to one version counts too: go.mod alone does not say which version the
+    build selects.
+    """
+    for _, verb, arguments in _go_directives(text):
+        if verb == "replace" and module in arguments:
+            return f"replaces {module}; the replacement decides its version"
+        if verb == "exclude" and arguments == [module, go_version(version)]:
+            return f"excludes {module} {go_version(version)}; Go ignores a requirement on it"
+    return None
 
 
 def go_requirements(text: str) -> dict[str, str]:
@@ -553,25 +573,20 @@ def go_requirements(text: str) -> dict[str, str]:
 
 def go_mod_edit(text: str, upgrade: Upgrade, *, path: str) -> str:
     module, target = upgrade.package, go_version(upgrade.to_version)
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("replace") and f" {module} " in f" {stripped} ":
-            raise UpgradeRefused(f"{path} replaces {module}; the replacement decides its version")
+    override = _go_override(text, module, target)
+    if override:
+        raise UpgradeRefused(f"{path} {override}")
+    required = {
+        index
+        for index, verb, arguments in _go_directives(text)
+        if verb == "require" and arguments[:1] == [module]
+    }
     out = []
-    in_block = False
     edited = 0
-    for line in text.splitlines(keepends=True):
+    for index, line in enumerate(text.splitlines(keepends=True)):
         body = line.rstrip("\r\n")
         ending = line[len(body) :]
-        stripped = body.strip()
-        candidate = in_block or stripped.startswith("require ")
-        if in_block and stripped.startswith(")"):
-            in_block = False
-            candidate = False
-        elif not in_block and stripped.startswith("require") and stripped.endswith("("):
-            in_block = True
-            candidate = False
-        match = _GO_REQUIRE.match(body) if candidate else None
+        match = _GO_REQUIRE.match(body) if index in required else None
         if match and match["module"] == module:
             body = f"{match['lead']}{module}{match['gap']}{target}{match['tail']}"
             edited += 1
@@ -631,12 +646,11 @@ def declared_floors(relative: str, text: str, upgrade: Upgrade) -> list[str | No
             ]
             return [match["version"] if match else None for match in found]
         if name == GO_MOD:
-            if any(
-                line.strip().startswith("replace") and f" {package} " in f" {line.strip()} "
-                for line in text.splitlines()
-            ):
-                return [None]
-            return [v.removeprefix("v") for m, v in _go_requirements(text) if m == package]
+            return [
+                None if _go_override(text, package, version) else version.removeprefix("v")
+                for module, version in _go_requirements(text)
+                if module == package
+            ]
         if name == PYPROJECT:
             requirements = [r for _, r in _pyproject_requirements(tomllib.loads(text), package)]
         else:
