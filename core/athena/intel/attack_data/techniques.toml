@@ -1,0 +1,76 @@
+catalogue = "MITRE ATT&CK Enterprise"
+attack_version = "20.1"
+retrieved = "2026-12-21"
+source = "https://attack.mitre.org/"
+copyright = "© 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation."
+license = "https://attack.mitre.org/resources/legal-and-branding/terms-of-use/"
+
+[[technique]]
+id = "T1190"
+name = "Exploit Public-Facing Application"
+tactics = ["initial-access"]
+
+[[technique]]
+id = "T1189"
+name = "Drive-by Compromise"
+tactics = ["initial-access"]
+
+[[technique]]
+id = "T1195.002"
+name = "Supply Chain Compromise: Compromise Software Supply Chain"
+tactics = ["initial-access"]
+
+[[technique]]
+id = "T1078"
+name = "Valid Accounts"
+tactics = ["stealth", "persistence", "privilege-escalation", "initial-access"]
+
+[[technique]]
+id = "T1059"
+name = "Command and Scripting Interpreter"
+tactics = ["execution"]
+
+[[technique]]
+id = "T1203"
+name = "Exploitation for Client Execution"
+tactics = ["execution"]
+
+[[technique]]
+id = "T1505.003"
+name = "Server Software Component: Web Shell"
+tactics = ["persistence"]
+
+[[technique]]
+id = "T1068"
+name = "Exploitation for Privilege Escalation"
+tactics = ["privilege-escalation"]
+
+[[technique]]
+id = "T1552"
+name = "Unsecured Credentials"
+tactics = ["credential-access"]
+
+[[technique]]
+id = "T1110"
+name = "Brute Force"
+tactics = ["credential-access"]
+
+[[technique]]
+id = "T1557"
+name = "Adversary-in-the-Middle"
+tactics = ["credential-access", "collection"]
+
+[[technique]]
+id = "T1210"
+name = "Exploitation of Remote Services"
+tactics = ["lateral-movement"]
+
+[[technique]]
+id = "T1005"
+name = "Data from Local System"
+tactics = ["collection"]
+
+[[technique]]
+id = "T1499.004"
+name = "Endpoint Denial of Service: Application or System Exploitation"
+tactics = ["impact"]

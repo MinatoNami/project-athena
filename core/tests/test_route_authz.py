@@ -47,6 +47,13 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/notify/channels"),
     ("POST", "/api/v1/notify/channels/{channel_id}/disable"),
     ("POST", "/api/v1/notify/channels/{channel_id}/test"),
+    ("POST", "/api/v1/change-records"),
+    ("POST", "/api/v1/change-records/{record_id}/approval-challenge"),
+    ("POST", "/api/v1/change-records/{record_id}/approvals"),
+    ("POST", "/api/v1/signer/enrolments/challenge"),
+    ("POST", "/api/v1/signer/enrolments"),
+    ("POST", "/api/v1/grants/{grant_id}/revoke"),
+    ("POST", "/api/v1/executor/credentials"),
 }
 
 MUTATION_WORDS = {"apply", "rotate", "block", "isolate", "revoke", "execute", "delete"}
@@ -206,6 +213,9 @@ READ_ROUTES = [
     "/api/v1/code-findings",
     "/api/v1/export/openvex",
     "/api/v1/control",
+    "/api/v1/selfwatch/baselines",
+    "/api/v1/selfwatch/drift",
+    "/api/v1/selfwatch/destinations",
 ]
 
 DENIED_ONLY_ROUTES = ["/api/v1/events"]

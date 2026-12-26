@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import os
-from urllib.parse import unquote, urlsplit
+import secrets
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import pytest
 
@@ -67,3 +68,51 @@ def session(engine):
         s.rollback()
     finally:
         s.close()
+
+
+def _dsn_for(dsn: str, user: str, password: str) -> str:
+    parts = urlsplit(dsn)
+    host = parts.hostname or "localhost"
+    port = f":{parts.port}" if parts.port else ""
+    netloc = f"{quote(user, safe='')}:{quote(password, safe='')}@{host}{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+@pytest.fixture(scope="module")
+def role_engines(engine, tmp_path_factory):
+    from sqlalchemy import create_engine, text
+
+    from athena.db.roles import SERVICE_ROLES, provision_logins
+
+    secrets_dir = tmp_path_factory.mktemp("role-secrets")
+    passwords = {}
+    for service, role in SERVICE_ROLES.items():
+        password = secrets.token_urlsafe(24)
+        (secrets_dir / f"{service}_db_password").write_text(password + "\n", encoding="utf-8")
+        passwords[role] = password
+
+    with engine.begin() as connection:
+        outcome = provision_logins(connection, secrets_dir)
+    assert outcome == {"enabled": sorted(SERVICE_ROLES.values()), "skipped": []}
+
+    engines = {
+        role: create_engine(_dsn_for(engine.url.render_as_string(hide_password=False), role, pw))
+        for role, pw in passwords.items()
+    }
+    yield engines
+    for made in engines.values():
+        made.dispose()
+    with engine.begin() as connection:
+        for role in SERVICE_ROLES.values():
+            connection.execute(text(f'ALTER ROLE "{role}" NOLOGIN'))
+
+
+@pytest.fixture(autouse=True)
+def test_mandate_signer(monkeypatch):
+    import athena.workers.investigate as worker
+    from tests.mandate_signer import InMemoryMandateSigner
+
+    signer = InMemoryMandateSigner()
+    monkeypatch.setattr(worker, "mandate_signer", lambda: signer)
+    monkeypatch.setattr(worker, "mandate_verifier", signer.verifier)
+    return signer

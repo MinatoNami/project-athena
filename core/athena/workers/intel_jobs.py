@@ -19,7 +19,10 @@ from athena.intel.ingest import (
     upsert_advisory,
 )
 from athena.intel.osv import parse_many
-from athena.investigation.compromise import open_compromise_assessments
+from athena.investigation.compromise import (
+    enqueue_automated_assessments,
+    open_compromise_assessments,
+)
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
 
@@ -163,6 +166,9 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+KEV_ASSESSMENT_BATCH = 200
+
+
 @handler("intel.poll.kev")
 def poll_kev(payload: dict[str, Any]) -> dict[str, Any]:
     try:
@@ -175,8 +181,13 @@ def poll_kev(payload: dict[str, Any]) -> dict[str, Any]:
     with session_scope() as session:
         marked = apply_kev(session, entries)
         record_source_result(session, name="kev", succeeded=True, advisories=len(entries))
-    log.info("intel.kev", entries=len(entries), newly_marked=marked)
-    return {"status": "ok", "entries": len(entries), "newly_marked": marked}
+        automated = enqueue_automated_assessments(session, limit=KEV_ASSESSMENT_BATCH)
+    log.info("intel.kev", entries=len(entries), newly_marked=marked,
+             compromise_assessments_queued=automated)
+    return {
+        "status": "ok", "entries": len(entries), "newly_marked": marked,
+        "automated_compromise_assessments": automated,
+    }
 
 
 @handler("intel.poll.epss")
@@ -296,6 +307,9 @@ def correlate_one_advisory(payload: dict[str, Any]) -> dict[str, Any]:
         assessments = open_compromise_assessments(session, vulnerability_id=vulnerability_id)
         if assessments:
             result["compromise_assessments"] = assessments
+        automated = enqueue_automated_assessments(session, vulnerability_id=vulnerability_id)
+        if automated:
+            result["automated_compromise_assessments"] = automated
         if result.get("created"):
             record(
                 session,
@@ -327,6 +341,9 @@ def correlate_one_asset(payload: dict[str, Any]) -> dict[str, Any]:
         assessments = open_compromise_assessments(session, asset_id=asset.id)
         if assessments:
             result["compromise_assessments"] = assessments
+        automated = enqueue_automated_assessments(session, asset_id=asset.id)
+        if automated:
+            result["automated_compromise_assessments"] = automated
         if result.get("created"):
             record(
                 session,

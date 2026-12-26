@@ -209,6 +209,8 @@ def test_screen_matches_in_seed_facts_become_a_signal_and_an_audit_entry(scripte
     assert audit["actor"] == "system:screen"
     assert audit["detail"]["source"] == "seed_facts"
     assert audit["detail"]["ruleset"] == "athena-screen"
+    assert [r["name"] for r in audit["detail"]["rulesets"]] == ["athena-screen", "atr-subset"]
+    assert all(len(r["sha256"]) == 64 and r["version"] for r in audit["detail"]["rulesets"])
     assert {"ATH-PI-001", "ATH-PI-005"} <= {m["rule"] for m in audit["detail"]["matches"]}
     signal = result.verdict.signals["untrusted_instructions"]
     assert (signal.value, signal.evidence) == (True, ["system of record"])

@@ -7,6 +7,7 @@ import structlog
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from athena.codefindings.reachability import reachability_for
 from athena.db.models import (
     VULNERABILITY,
     Asset,
@@ -16,6 +17,8 @@ from athena.db.models import (
     Finding,
     Vulnerability,
 )
+from athena.intel.attack import attack_catalogue
+from athena.investigation.sources import event_source, indicator_source
 
 log = structlog.get_logger(__name__)
 
@@ -84,7 +87,7 @@ def get_component(session: Session, *, component_id: str) -> dict[str, Any]:
     scopes = session.execute(
         select(AssetComponent.scope, AssetComponent.is_running, AssetComponent.install_path)
         .where(AssetComponent.component_id == component.id)
-        .limit(MAX_ROWS)
+        .limit(MAX_ROWS + 1)
     ).all()
     return {
         "name": component.name,
@@ -92,8 +95,9 @@ def get_component(session: Session, *, component_id: str) -> dict[str, Any]:
         "ecosystem": component.ecosystem,
         "purl": component.purl,
         "installations": [
-            {"scope": s, "is_running": r, "path": p} for s, r, p in scopes
+            {"scope": s, "is_running": r, "path": p} for s, r, p in scopes[:MAX_ROWS]
         ],
+        **({"truncated": True} if len(scopes) > MAX_ROWS else {}),
     }
 
 
@@ -144,6 +148,63 @@ def get_related_findings(session: Session, *, asset_id: str) -> dict[str, Any]:
     }
 
 
+def _scoped(session: Session, *, asset_id: str, component_id: str | None = None) -> Asset:
+    asset = _asset(session, asset_id)
+    if component_id is not None and session.get(Component, component_id) is None:
+        raise ToolError(f"No component {component_id}")
+    return asset
+
+
+def get_reachability(
+    session: Session, *, asset_id: str, component_id: str, vulnerability_id: str
+) -> dict[str, Any]:
+    asset = _scoped(session, asset_id=asset_id, component_id=component_id)
+    if session.get(Vulnerability, vulnerability_id) is None:
+        raise ToolError(f"No advisory {vulnerability_id}")
+    return reachability_for(
+        session, asset_id=asset.id, component_id=component_id,
+        vulnerability_id=vulnerability_id,
+    )
+
+
+def lookup_attack_technique(session: Session, *, vulnerability_id: str) -> dict[str, Any]:
+    vulnerability = session.get(Vulnerability, vulnerability_id)
+    if vulnerability is None:
+        raise ToolError(f"No advisory {vulnerability_id}")
+    catalogue = attack_catalogue()
+    return {
+        **catalogue.techniques_for(
+            cwes=list(vulnerability.cwe or [])[:20],
+            known_exploited=bool(vulnerability.kev),
+            malicious=bool(vulnerability.malicious),
+        ),
+        "cwe": list(vulnerability.cwe or [])[:20],
+        "source": catalogue.describe(),
+    }
+
+
+def lookup_indicator(
+    session: Session, *, asset_id: str, vulnerability_id: str
+) -> dict[str, Any]:
+    asset = _asset(session, asset_id)
+    return indicator_source().lookup(
+        session, asset_id=str(asset.id), vulnerability_id=vulnerability_id
+    )
+
+
+def query_events(
+    session: Session, *, asset_id: str, vulnerability_id: str | None = None
+) -> dict[str, Any]:
+    asset = _asset(session, asset_id)
+    answer = event_source().query(
+        session, asset_id=str(asset.id), vulnerability_id=vulnerability_id, limit=MAX_ROWS
+    )
+    events = answer.get("events")
+    if isinstance(events, list) and len(events) > MAX_ROWS:
+        answer = {**answer, "events": events[:MAX_ROWS], "truncated": True}
+    return answer
+
+
 TOOLS: dict[str, Callable[..., dict[str, Any]]] = {
     "get_asset": get_asset,
     "list_listening_ports": list_listening_ports,
@@ -151,6 +212,10 @@ TOOLS: dict[str, Callable[..., dict[str, Any]]] = {
     "get_advisory": get_advisory,
     "count_affected_assets": count_affected_assets,
     "get_related_findings": get_related_findings,
+    "get_reachability": get_reachability,
+    "lookup_attack_technique": lookup_attack_technique,
+    "lookup_indicator": lookup_indicator,
+    "query_events": query_events,
 }
 
 TOOL_DESCRIPTIONS = {
@@ -160,6 +225,24 @@ TOOL_DESCRIPTIONS = {
     "get_advisory": "The published advisory text, CVSS, CWE, exploitation status.",
     "count_affected_assets": "How many assets carry this vulnerability, by tier.",
     "get_related_findings": "Other findings on the same asset.",
+    "get_reachability": (
+        "Call-analysis reachability of the vulnerable code (asset_id, component_id, "
+        "vulnerability_id): reachable (potentially reachable counts), not_reachable, or "
+        "unknown when no analysis covers it. not_reachable never rules a finding out."
+    ),
+    "lookup_attack_technique": (
+        "ATT&CK techniques mapped from the advisory's CWE (vulnerability_id), or "
+        "'no mapping' when the weakness is not mapped."
+    ),
+    "lookup_indicator": (
+        "Indicators of compromise for this advisory seen on the asset (asset_id, "
+        "vulnerability_id). Source 'none' means nothing was checked, not that nothing "
+        "was found."
+    ),
+    "query_events": (
+        f"Up to {MAX_ROWS} runtime events on the asset (asset_id, optional "
+        "vulnerability_id). Source 'none' means there is no telemetry, which is not clean."
+    ),
 }
 
 

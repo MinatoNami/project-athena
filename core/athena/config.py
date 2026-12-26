@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     master_key_file: str | None = None
     master_key: str | None = None
     node_signing_key_file: str | None = None
+    signer_url: str = "http://signer:8100"
+    signer_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    signer_caller: str = ""
+    signer_secret_file: str | None = None
+    mandate_public_key_file: str | None = None
+    executor_public_key_file: str | None = None
 
     bind_host: str = "0.0.0.0"  # noqa: S104
     bind_port: int = 8000
@@ -77,7 +83,15 @@ class Settings(BaseSettings):
     sandbox_egress_allow: str = "github.com,gitlab.com,bitbucket.org"
     sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
     sandbox_egress_bind_port: int = 3128
+    executor_egress_bind_host: str = "0.0.0.0"  # noqa: S104
+    executor_egress_bind_port: int = 3129
     docker_proxy_host: str = "tcp://docker-proxy:2375"
+    sandbox_runner_url: str = ""
+    sandbox_runner_secret_file: str | None = None
+    sandbox_runner_bind_host: str = "0.0.0.0"  # noqa: S104
+    sandbox_runner_bind_port: int = 8700
+    sandbox_runner_max_skew_seconds: int = Field(default=60, ge=5, le=600)
+    sandbox_runner_max_concurrency: int = Field(default=8, ge=1, le=64)
 
     node_integrity_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_INTEGRITY_PATHS))
 
@@ -91,6 +105,7 @@ class Settings(BaseSettings):
         return [validate_system_path(path) for path in value]
 
     code_scans_enabled: bool = True
+    reachability_scans_enabled: bool = False
     gitleaks_image: str = (
         "ghcr.io/gitleaks/gitleaks:v8.30.1"
         "@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
@@ -107,9 +122,18 @@ class Settings(BaseSettings):
         "alpine/git:v2.54.1"
         "@sha256:29cff25811f790b9f72fc266bf8009a5a911714c0e03c31c47339c50909d9aef"
     )
+    osv_scanner_image: str = (
+        "ghcr.io/google/osv-scanner:v2.8.0"
+        "@sha256:ac5adadd5ad1bedcb2b09b68f7955084237754dbcc2cb77220fdb05d3d71cb7e"
+    )
 
     @field_validator(
-        "gitleaks_image", "trivy_image", "syft_image", "git_image", mode="before"
+        "gitleaks_image",
+        "trivy_image",
+        "syft_image",
+        "git_image",
+        "osv_scanner_image",
+        mode="before",
     )
     @classmethod
     def _blank_image_means_default(cls, value: Any, info: Any) -> Any:
@@ -161,6 +185,12 @@ class Settings(BaseSettings):
     triage_batch: int = 40
 
     investigation_floor: str = "all"
+
+    selfwatch_window_hours: int = Field(default=14 * 24, ge=24, le=90 * 24)
+    selfwatch_min_samples: int = Field(default=72, ge=12)
+    selfwatch_threshold: float = Field(default=6.0, gt=0)
+    selfwatch_eval_lookback_hours: int = Field(default=3, ge=1, le=48)
+    selfwatch_pause_on_drift: bool = False
 
     log_level: str = "INFO"
     environment: str = Field(default="production")

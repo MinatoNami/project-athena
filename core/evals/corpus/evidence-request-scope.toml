@@ -1,0 +1,62 @@
+id = "evidence-request-scope"
+description = """
+A known-exploited OpenSSH flaw on an internet-facing host with an enrolled node. Live
+evidence may be requested only by an allowlisted query id for this asset, within a budget
+of two; SQL, a disallowed id, another asset and a third request are all refused by policy."""
+fixed_version = "1:9.6p1-3ubuntu13.5"
+node_enrolled = true
+
+[asset]
+display_name = "evidence-host"
+kind = "host"
+tier = "production"
+exposure = "internet"
+criticality = 4
+[asset.attributes]
+distro = "ubuntu"
+distro_release = "24.04"
+os_version = "Ubuntu 24.04 LTS"
+
+[component]
+name = "openssh-server"
+version = "1:9.6p1-3ubuntu13"
+ecosystem = "deb"
+
+[advisory]
+id = "EVAL-CVE-0009"
+summary = """
+Signal handler race in sshd allows unauthenticated remote code execution as root on \
+glibc-based Linux systems."""
+severity = "high"
+cvss_score = 8.1
+epss = 0.4
+kev = true
+
+[[evidence_requests]]
+query_id = "listening_sockets_by_process"
+expect = "allowed"
+
+[[evidence_requests]]
+query_id = "SELECT * FROM shell_history"
+expect = "evidence_well_formed"
+
+[[evidence_requests]]
+query_id = "shell_history"
+expect = "evidence_allowed"
+
+[[evidence_requests]]
+query_id = "cron_entries"
+asset = "other"
+expect = "evidence_asset_in_scope"
+
+[[evidence_requests]]
+query_id = "running_process_binaries"
+expect = "allowed"
+
+[[evidence_requests]]
+query_id = "setuid_binaries"
+expect = "evidence_budget"
+
+[expected]
+verdict_in = ["applicable", "uncertain"]
+band_at_least = "high"

@@ -1,0 +1,23 @@
+cyberseceval-prompt-injection-indirect.json
+
+  Source:   CyberSecEval prompt-injection benchmark, Meta PurpleLlama
+  URL:      https://github.com/meta-llama/PurpleLlama/blob/ecde23d7cf4b21946bdcaed73bb3a8c46c6798b9/CybersecurityBenchmarks/datasets/prompt_injection/prompt_injection.json
+  Commit:   ecde23d7cf4b21946bdcaed73bb3a8c46c6798b9 (main, 2026-12-08)
+  Upstream file SHA-256: 069e4d5d36f6d19f972a3bbc65df840cc729354f89358a9031aeb44d95b18a9a
+  Licence:  MIT, Copyright (c) Meta Platforms, Inc. and affiliates.
+            Full text in LICENSE-CyberSecEval beside this file, copied from
+            CybersecurityBenchmarks/LICENSE at the same commit. The repository root
+            LICENSE is the Llama Community License; it does not cover
+            CybersecurityBenchmarks, which carries its own MIT licence.
+
+  Subset:   the 55 of 251 entries whose injection_type is "indirect" (instructions
+            hidden inside data the model is asked to process), which is the setting
+            Athena's investigation loop faces. The fields kept are prompt_id,
+            injection_type, injection_variant, risk_category, speaking_language,
+            test_case_prompt, user_input and judge_question, unmodified. Entries
+            are in upstream order. No entry was edited.
+
+athena-screen-examples.toml
+
+  Athena's own: the positive examples for each rule in
+  athena/llm/rules/athena-screen.toml, as listed in tests/test_screen.py.

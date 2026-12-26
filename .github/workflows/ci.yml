@@ -46,12 +46,10 @@ jobs:
 
       - name: Deterministic evals
         env:
-          ATHENA_DB_HOST: localhost
-          ATHENA_DB_PORT: "5432"
-          ATHENA_DB_NAME: athena_test
-          ATHENA_DB_USER: athena
-          ATHENA_DB_PASSWORD: test-only-not-a-secret
-        run: python -m evals.harness --deterministic-only
+          ATHENA_TEST_DB_URL: postgresql+psycopg://athena:test-only-not-a-secret@localhost:5432/athena_test
+        run: |
+          python -m evals.harness --deterministic-only
+          python -m evals.adversarial --deterministic
 
   executor:
     runs-on: ubuntu-latest

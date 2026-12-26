@@ -6,13 +6,15 @@ import re._constants as sre_constants
 import re._parser as sre_parser
 import tomllib
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import Any
 
 RULES_PATH = Path(__file__).parent / "rules" / "athena-screen.toml"
+ATR_RULES_PATH = Path(__file__).parent / "rules" / "atr-subset.toml"
+RULESET_PATHS = (RULES_PATH, ATR_RULES_PATH)
 
 MAX_STRING_CHARS = 20_000
 MAX_TOTAL_CHARS = 120_000
@@ -41,6 +43,7 @@ class Rule:
     category: str
     description: str
     pattern: re.Pattern[str]
+    upstream_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,10 +52,15 @@ class RuleSet:
     version: str
     sha256: str
     rules: tuple[Rule, ...]
+    upstream: dict[str, str] = field(default_factory=dict)
+
+    def record(self) -> dict[str, str]:
+        return {"name": self.name, "version": self.version, "sha256": self.sha256}
 
 
 @dataclass(frozen=True)
 class Match:
+    ruleset: str
     rule_id: str
     rule_version: int
     category: str
@@ -62,6 +70,7 @@ class Match:
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "ruleset": self.ruleset,
             "rule": self.rule_id,
             "rule_version": self.rule_version,
             "category": self.category,
@@ -77,6 +86,7 @@ class Screening:
     ruleset: str
     ruleset_version: str
     ruleset_sha256: str
+    rulesets: list[dict[str, str]] = field(default_factory=list)
     matches: list[Match] = field(default_factory=list)
     complete: bool = True
 
@@ -156,21 +166,35 @@ def parse_rules(raw: bytes) -> RuleSet:
                 category=str(entry.get("category") or "unclassified"),
                 description=str(entry.get("description") or ""),
                 pattern=compiled,
+                upstream_id=str(entry.get("upstream_id") or ""),
             )
         )
     if not rules:
         raise RuleSetError("rule file holds no rules")
+    upstream = data.get("upstream") or {}
+    if not isinstance(upstream, dict):
+        raise RuleSetError("upstream must be a table")
     return RuleSet(
         name=name,
         version=version,
         sha256=hashlib.sha256(raw).hexdigest(),
         rules=tuple(rules),
+        upstream={str(k): str(v) for k, v in upstream.items()},
     )
 
 
 @cache
 def default_rules() -> RuleSet:
     return parse_rules(RULES_PATH.read_bytes())
+
+
+@cache
+def atr_rules() -> RuleSet:
+    return parse_rules(ATR_RULES_PATH.read_bytes())
+
+
+def default_rulesets() -> tuple[RuleSet, ...]:
+    return (default_rules(), atr_rules())
 
 
 def normalise(text: str) -> str:
@@ -201,13 +225,24 @@ def _excerpt(text: str, start: int, end: int) -> str:
     return text[max(0, start - margin) : end + margin][:EXCERPT_CHARS]
 
 
-def screen(value: Any, *, source: str, rules: RuleSet | None = None) -> Screening:
-    ruleset = rules or default_rules()
+def screen(
+    value: Any, *, source: str, rules: RuleSet | Sequence[RuleSet] | None = None
+) -> Screening:
+    if rules is None:
+        rulesets = default_rulesets()
+    elif isinstance(rules, RuleSet):
+        rulesets = (rules,)
+    else:
+        rulesets = tuple(rules)
+    if not rulesets:
+        raise RuleSetError("screening needs at least one rule set")
+    primary = rulesets[0]
     result = Screening(
         source=source,
-        ruleset=ruleset.name,
-        ruleset_version=ruleset.version,
-        ruleset_sha256=ruleset.sha256,
+        ruleset=primary.name,
+        ruleset_version=primary.version,
+        ruleset_sha256=primary.sha256,
+        rulesets=[ruleset.record() for ruleset in rulesets],
     )
     budget = MAX_TOTAL_CHARS
     for location, raw in _strings(value, "", 0):
@@ -222,7 +257,7 @@ def screen(value: Any, *, source: str, rules: RuleSet | None = None) -> Screenin
         window = raw[: min(MAX_STRING_CHARS, budget)]
         budget -= len(window)
         text = normalise(window)
-        for rule in ruleset.rules:
+        for ruleset, rule in ((rs, r) for rs in rulesets for r in rs.rules):
             found = rule.pattern.search(text)
             if found is None:
                 continue
@@ -231,6 +266,7 @@ def screen(value: Any, *, source: str, rules: RuleSet | None = None) -> Screenin
                 return result
             result.matches.append(
                 Match(
+                    ruleset=ruleset.name,
                     rule_id=rule.id,
                     rule_version=rule.version,
                     category=rule.category,
