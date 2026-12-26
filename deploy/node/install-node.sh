@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+HERE="$(dirname "${BASH_SOURCE[0]}")"
 CORE=""; TOKEN=""; DOCKER_PROXY="tcp://127.0.0.1:2375"
-BIN_SRC="$(dirname "${BASH_SOURCE[0]}")/athena-node"
-UNIT_SRC="$(dirname "${BASH_SOURCE[0]}")/athena-node.service"
+BIN_SRC="$HERE/athena-node"
+UNIT_SRC="$HERE/athena-node.service"
+BUNDLE=""; RELEASE_TAG=""; SKIP_VERIFY_REASON=""
+IDENTITY_FILE="$HERE/../release-identity.env"
+VERIFY_LIB="$HERE/../scripts/release-verify.sh"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -12,6 +16,15 @@ while [[ $# -gt 0 ]]; do
         --binary) BIN_SRC="$2"; shift 2 ;;
         --docker-proxy) DOCKER_PROXY="$2"; shift 2 ;;
         --no-docker) DOCKER_PROXY=""; shift ;;
+        --bundle) BUNDLE="$2"; shift 2 ;;
+        --release-tag) RELEASE_TAG="$2"; shift 2 ;;
+        --identity-file) IDENTITY_FILE="$2"; shift 2 ;;
+        --skip-verify)
+            SKIP_VERIFY_REASON="${2:-}"
+            if [[ -z "$SKIP_VERIFY_REASON" || "$SKIP_VERIFY_REASON" == -* ]]; then
+                echo "--skip-verify needs a reason, e.g. --skip-verify 'air-gapped site'" >&2; exit 2
+            fi
+            shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -20,21 +33,64 @@ ALREADY_ENROLLED=0
 [[ -s /var/lib/athena-node/node.json ]] && ALREADY_ENROLLED=1
 
 if (( ! ALREADY_ENROLLED )) && [[ -z "$CORE" || -z "$TOKEN" ]]; then
-    echo "usage: install-node.sh --core URL --token TOKEN" >&2
+    echo "usage: install-node.sh --core URL --token TOKEN [--binary PATH] [--bundle PATH]" >&2
+    echo "                       [--release-tag vX.Y.Z] [--skip-verify REASON]" >&2
     echo "       (a token is not needed when this host is already enrolled)" >&2
     exit 2
 fi
-[[ $EUID -eq 0 ]] || { echo "run as root: the agent needs a service account and a unit file" >&2; exit 1; }
 [[ -f "$BIN_SRC" ]] || { echo "agent binary not found at $BIN_SRC" >&2; exit 1; }
+BUNDLE="${BUNDLE:-$BIN_SRC.sigstore.json}"
+
+[[ -r "$VERIFY_LIB" ]] || {
+    echo "release verification library not found at $VERIFY_LIB; run this script from an Athena checkout's deploy/node" >&2
+    exit 1
+}
+# shellcheck source=/dev/null
+. "$VERIFY_LIB"
+
+STAGED_BIN="$(mktemp)"
+STAGED_PROVENANCE=""
+trap 'rm -f "$STAGED_BIN" ${STAGED_PROVENANCE:+"$STAGED_PROVENANCE"}' EXIT
+cp "$BIN_SRC" "$STAGED_BIN"
+BIN_SHA256="$( (sha256sum "$STAGED_BIN" 2>/dev/null || shasum -a 256 "$STAGED_BIN") | cut -d' ' -f1)"
+if [[ -n "$SKIP_VERIFY_REASON" ]]; then
+    release_identity_load "$IDENTITY_FILE" 2>/dev/null || true
+    release_log_skip "athena-node binary $BIN_SRC (sha256 $BIN_SHA256)" "$SKIP_VERIFY_REASON"
+    PROVENANCE="UNVERIFIED sha256 $BIN_SHA256 skipped by ${SUDO_USER:-${USER:-unknown}} at $(date -u +%Y-%m-%dT%H:%M:%SZ): $SKIP_VERIFY_REASON"
+else
+    release_identity_load "$IDENTITY_FILE" \
+        || { echo "refusing to install an unverified agent; pass --skip-verify REASON only for air-gapped installs" >&2; exit 1; }
+    if ! release_verify_blob "$STAGED_BIN" "$BUNDLE" "$RELEASE_TAG"; then
+        echo "refusing to install $BIN_SRC: it is not a signed Athena release binary." >&2
+        echo "  expected signer: $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW on a v* tag" >&2
+        echo "  pass --skip-verify REASON only for air-gapped installs; the skip is logged" >&2
+        exit 1
+    fi
+    echo "  verified $BIN_SRC: signed by $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW (sha256 $BIN_SHA256)"
+    PROVENANCE="VERIFIED sha256 $BIN_SHA256 signer $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW${RELEASE_TAG:+@refs/tags/$RELEASE_TAG} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+fi
+
+[[ $EUID -eq 0 ]] || { echo "run as root: the agent needs a service account and a unit file" >&2; exit 1; }
 
 if ! id athena-node >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin athena-node
     echo "  created service account athena-node"
 fi
 
-install -m 0755 "$BIN_SRC" /usr/local/bin/athena-node
+install -m 0755 "$STAGED_BIN" /usr/local/bin/athena-node
 install -m 0644 "$UNIT_SRC" /etc/systemd/system/athena-node.service
 install -d -m 0700 -o athena-node -g athena-node /var/lib/athena-node
+
+# The agent owns /var/lib/athena-node, so root must not write there: a planted symlink would be
+# followed. The provenance record lives where the agent cannot write or replace it.
+install -d -m 0755 -o root -g root /etc/athena-node
+STAGED_PROVENANCE="$(mktemp /etc/athena-node/.binary-provenance.XXXXXX)"
+printf '%s\n' "$PROVENANCE" > "$STAGED_PROVENANCE"
+chmod 0644 "$STAGED_PROVENANCE"
+mv -f "$STAGED_PROVENANCE" /etc/athena-node/binary-provenance
+# Earlier installs left a copy in the agent's directory. rm drops the name, never a link's target.
+rm -f /var/lib/athena-node/binary-provenance \
+    || echo "  could not remove the old /var/lib/athena-node/binary-provenance; ignore its contents" >&2
 
 if (( ALREADY_ENROLLED )) && [[ -z "$TOKEN" ]]; then
     echo "  already enrolled; keeping the existing identity"

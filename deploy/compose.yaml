@@ -11,8 +11,6 @@ x-core: &core
   environment: &core-env
     ATHENA_DB_HOST: db
     ATHENA_DB_NAME: athena
-    ATHENA_DB_USER: athena
-    ATHENA_DB_PASSWORD_FILE: /run/secrets/db_password
     ATHENA_MASTER_KEY_FILE: /run/secrets/master_key
     ATHENA_NODE_SIGNING_KEY_FILE: /run/secrets/node_signing_key
     ATHENA_LOG_LEVEL: ${ATHENA_LOG_LEVEL:-INFO}
@@ -23,7 +21,10 @@ x-core: &core
     ATHENA_INVESTIGATION_FLOOR: ${ATHENA_INVESTIGATION_FLOOR:-all}
     ATHENA_ENVIRONMENT: ${ATHENA_ENVIRONMENT:-production}
     ATHENA_COOKIE_SECURE: ${ATHENA_COOKIE_SECURE:-true}
-  secrets: [db_password, master_key, node_signing_key]
+    ATHENA_TRUSTED_PROXIES: ${ATHENA_TRUSTED_PROXIES:-web}
+    ATHENA_AUTH_RATE_LIMIT_ATTEMPTS: ${ATHENA_AUTH_RATE_LIMIT_ATTEMPTS:-20}
+    ATHENA_AUTH_RATE_LIMIT_WINDOW_SECONDS: ${ATHENA_AUTH_RATE_LIMIT_WINDOW_SECONDS:-300}
+  secrets: [master_key, node_signing_key]
   group_add:
     - "${ATHENA_SECRET_GID:-0}"
   networks: [private]
@@ -52,10 +53,28 @@ services:
     healthcheck:
       disable: true
     command: ["migrate"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/db_password
+      ATHENA_DB_ROLE_SECRETS_DIR: /run/secrets
+    secrets:
+      - db_password
+      - api_db_password
+      - worker_db_password
+      - scheduler_db_password
+      - signer_db_password
+      - executor_db_password
+      - egress_proxy_db_password
 
   api:
     <<: *core
     command: ["serve"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena_api
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/api_db_password
+    secrets: [api_db_password, master_key, node_signing_key]
     networks: [private, nodechannel]
     ports:
       - "${ATHENA_API_BIND:-127.0.0.1}:${ATHENA_API_PORT:-8000}:8000"
@@ -79,15 +98,20 @@ services:
     command: ["worker"]
     environment:
       <<: *core-env
+      ATHENA_DB_USER: athena_worker
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/worker_db_password
       ATHENA_WORKER_CONCURRENCY: ${ATHENA_WORKER_CONCURRENCY:-4}
       ATHENA_WORK_VOLUME: athena-work
-      ATHENA_SANDBOX_NETWORK: athena-nodechannel
+      ATHENA_SANDBOX_NETWORK: athena-sandbox
+      ATHENA_SANDBOX_EGRESS_PROXY: egress-proxy:3128
+      ATHENA_SANDBOX_EGRESS_ALLOW: ${ATHENA_SANDBOX_EGRESS_ALLOW:-github.com,gitlab.com,bitbucket.org}
       ATHENA_DOCKER_PROXY_HOST: tcp://docker-proxy:2375
       ATHENA_CODE_SCANS_ENABLED: ${ATHENA_CODE_SCANS_ENABLED:-true}
       ATHENA_GITLEAKS_IMAGE: ${ATHENA_GITLEAKS_IMAGE:-}
       ATHENA_TRIVY_IMAGE: ${ATHENA_TRIVY_IMAGE:-}
       ATHENA_SYFT_IMAGE: ${ATHENA_SYFT_IMAGE:-}
       ATHENA_GIT_IMAGE: ${ATHENA_GIT_IMAGE:-}
+    secrets: [worker_db_password, master_key, node_signing_key]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"
       - "${DOCKER_SOCKET_GID:-0}"
@@ -104,6 +128,31 @@ services:
     healthcheck:
       disable: true
     command: ["scheduler"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena_scheduler
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/scheduler_db_password
+    secrets: [scheduler_db_password, master_key, node_signing_key]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  egress-proxy:
+    <<: *core
+    command: ["egress-proxy"]
+    environment:
+      <<: *core-env
+      ATHENA_DB_USER: athena_egress_proxy
+      ATHENA_DB_PASSWORD_FILE: /run/secrets/egress_proxy_db_password
+    secrets: [egress_proxy_db_password]
+    networks: [private, sandbox, egress, nodechannel]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import socket; socket.create_connection(('127.0.0.1', 3128), timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -169,6 +218,7 @@ services:
       NUXT_PUBLIC_APP_NAME: ${ATHENA_APP_NAME:-Athena}
       NUXT_APP_BASE_URL: ${ATHENA_BASE_PATH:-/}
       NUXT_DASHBOARD_ORIGIN: ${ATHENA_DASHBOARD_ORIGIN:-}
+      NUXT_TRUSTED_PROXIES: ${ATHENA_WEB_TRUSTED_PROXIES:-}
     secrets: [session_secret]
     group_add:
       - "${ATHENA_SECRET_GID:-0}"
@@ -187,13 +237,21 @@ networks:
     internal: true
   nodechannel:
     name: athena-nodechannel
+  sandbox:
+    name: athena-sandbox
+    internal: true
   egress: {}
   public: {}
 
 secrets:
-  db_password:          { file: ./secrets/db_password }
-  executor_db_password: { file: ./secrets/executor_db_password }
-  master_key:           { file: ./secrets/master_key }
-  session_secret:       { file: ./secrets/session_secret }
-  grant_public_key:     { file: ./secrets/grant_public_key }
-  node_signing_key:     { file: ./secrets/node_signing_key }
+  db_password:           { file: ./secrets/db_password }
+  api_db_password:       { file: ./secrets/api_db_password }
+  worker_db_password:    { file: ./secrets/worker_db_password }
+  scheduler_db_password: { file: ./secrets/scheduler_db_password }
+  signer_db_password:    { file: ./secrets/signer_db_password }
+  executor_db_password:  { file: ./secrets/executor_db_password }
+  egress_proxy_db_password: { file: ./secrets/egress_proxy_db_password }
+  master_key:            { file: ./secrets/master_key }
+  session_secret:        { file: ./secrets/session_secret }
+  grant_public_key:      { file: ./secrets/grant_public_key }
+  node_signing_key:      { file: ./secrets/node_signing_key }

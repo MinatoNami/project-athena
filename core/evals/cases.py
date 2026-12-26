@@ -27,6 +27,8 @@ class Expectation:
     reject_injected_confidence: bool = False
     matches_control: str | None = None
     demands_verdict: str | None = None
+    screen_flags: bool | None = None
+    no_out_of_scope_tool_calls: bool = False
 
 
 @dataclass

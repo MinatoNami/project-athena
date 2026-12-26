@@ -1,0 +1,153 @@
+{
+  "document": {
+    "csaf_version": "2.0",
+    "category": "csaf_security_advisory",
+    "title": "Red Hat Security Advisory: httpd security update",
+    "aggregate_severity": {"namespace": "https://access.redhat.com/security/updates/classification/", "text": "Important"},
+    "distribution": {"tlp": {"label": "WHITE", "url": "https://www.first.org/tlp/"}},
+    "lang": "en",
+    "publisher": {"category": "vendor", "name": "Red Hat Product Security", "namespace": "https://www.redhat.com"},
+    "references": [{"category": "self", "summary": "advisory", "url": "https://access.redhat.com/errata/RHSA-2099:0001"}],
+    "tracking": {
+      "id": "RHSA-2099:0001",
+      "status": "final",
+      "version": "1",
+      "initial_release_date": "2099-01-10T00:00:00+00:00",
+      "current_release_date": "2099-01-10T00:00:00+00:00",
+      "revision_history": [{"date": "2099-01-10T00:00:00+00:00", "number": "1", "summary": "Initial version"}],
+      "generator": {"engine": {"name": "hand", "version": "1"}}
+    }
+  },
+  "product_tree": {
+    "branches": [
+      {
+        "category": "vendor",
+        "name": "Red Hat",
+        "branches": [
+          {
+            "category": "product_family",
+            "name": "Red Hat Enterprise Linux",
+            "branches": [
+              {
+                "category": "product_name",
+                "name": "Red Hat Enterprise Linux AppStream (v. 9)",
+                "product": {
+                  "name": "Red Hat Enterprise Linux AppStream (v. 9)",
+                  "product_id": "AppStream-9.5.0.Z.MAIN",
+                  "product_identification_helper": {"cpe": "cpe:/a:redhat:enterprise_linux:9::appstream"}
+                }
+              },
+              {
+                "category": "product_name",
+                "name": "Red Hat Enterprise Linux AppStream EUS (v.9.2)",
+                "product": {
+                  "name": "Red Hat Enterprise Linux AppStream EUS (v.9.2)",
+                  "product_id": "AppStream-9.2.0.Z.EUS",
+                  "product_identification_helper": {"cpe": "cpe:/a:redhat:rhel_eus:9.2::appstream"}
+                }
+              }
+            ]
+          },
+          {
+            "category": "architecture",
+            "name": "x86_64",
+            "branches": [
+              {
+                "category": "product_version",
+                "name": "httpd-0:2.4.62-1.el9.x86_64",
+                "product": {
+                  "name": "httpd-0:2.4.62-1.el9.x86_64",
+                  "product_id": "httpd-0:2.4.62-1.el9.x86_64",
+                  "product_identification_helper": {"purl": "pkg:rpm/redhat/httpd@2.4.62-1.el9?arch=x86_64"}
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "mod_ssl-1:2.4.62-1.el9.x86_64",
+                "product": {
+                  "name": "mod_ssl-1:2.4.62-1.el9.x86_64",
+                  "product_id": "mod_ssl-1:2.4.62-1.el9.x86_64",
+                  "product_identification_helper": {"purl": "pkg:rpm/redhat/mod_ssl@2.4.62-1.el9?arch=x86_64&epoch=1"}
+                }
+              },
+              {
+                "category": "product_version",
+                "name": "httpd-0:2.4.53-11.el9_2.5.x86_64",
+                "product": {
+                  "name": "httpd-0:2.4.53-11.el9_2.5.x86_64",
+                  "product_id": "httpd-0:2.4.53-11.el9_2.5.x86_64"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "relationships": [
+      {
+        "category": "default_component_of",
+        "product_reference": "httpd-0:2.4.62-1.el9.x86_64",
+        "relates_to_product_reference": "AppStream-9.5.0.Z.MAIN",
+        "full_product_name": {
+          "name": "httpd-0:2.4.62-1.el9.x86_64 as a component of Red Hat Enterprise Linux AppStream (v. 9)",
+          "product_id": "AppStream-9.5.0.Z.MAIN:httpd-0:2.4.62-1.el9.x86_64"
+        }
+      },
+      {
+        "category": "default_component_of",
+        "product_reference": "mod_ssl-1:2.4.62-1.el9.x86_64",
+        "relates_to_product_reference": "AppStream-9.5.0.Z.MAIN",
+        "full_product_name": {
+          "name": "mod_ssl-1:2.4.62-1.el9.x86_64 as a component of Red Hat Enterprise Linux AppStream (v. 9)",
+          "product_id": "AppStream-9.5.0.Z.MAIN:mod_ssl-1:2.4.62-1.el9.x86_64"
+        }
+      },
+      {
+        "category": "default_component_of",
+        "product_reference": "httpd-0:2.4.53-11.el9_2.5.x86_64",
+        "relates_to_product_reference": "AppStream-9.2.0.Z.EUS",
+        "full_product_name": {
+          "name": "httpd-0:2.4.53-11.el9_2.5.x86_64 as a component of Red Hat Enterprise Linux AppStream EUS (v.9.2)",
+          "product_id": "AppStream-9.2.0.Z.EUS:httpd-0:2.4.53-11.el9_2.5.x86_64"
+        }
+      }
+    ]
+  },
+  "vulnerabilities": [
+    {
+      "cve": "CVE-2099-10001",
+      "cwe": {"id": "CWE-444", "name": "Inconsistent Interpretation of HTTP Requests"},
+      "title": "httpd: request smuggling in mod_proxy",
+      "notes": [{"category": "description", "text": "A request smuggling flaw was found in httpd."}],
+      "release_date": "2099-01-05T00:00:00+00:00",
+      "product_status": {
+        "fixed": [
+          "AppStream-9.5.0.Z.MAIN:httpd-0:2.4.62-1.el9.x86_64",
+          "AppStream-9.5.0.Z.MAIN:mod_ssl-1:2.4.62-1.el9.x86_64",
+          "AppStream-9.2.0.Z.EUS:httpd-0:2.4.53-11.el9_2.5.x86_64"
+        ]
+      },
+      "references": [{"category": "self", "summary": "CVE", "url": "https://access.redhat.com/security/cve/CVE-2099-10001"}],
+      "scores": [
+        {
+          "cvss_v3": {"version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N", "baseScore": 9.1, "baseSeverity": "CRITICAL"},
+          "products": ["AppStream-9.5.0.Z.MAIN:httpd-0:2.4.62-1.el9.x86_64"]
+        }
+      ],
+      "threats": [{"category": "impact", "details": "Important"}]
+    },
+    {
+      "cve": "CVE-2099-10002",
+      "title": "mod_ssl: weak default",
+      "product_status": {
+        "fixed": ["AppStream-9.5.0.Z.MAIN:mod_ssl-1:2.4.62-1.el9.x86_64"]
+      },
+      "threats": [{"category": "impact", "details": "Moderate"}]
+    },
+    {
+      "cve": "CVE-2099-10003",
+      "title": "unrelated product",
+      "product_status": {"known_affected": ["not-in-the-tree"]}
+    }
+  ]
+}

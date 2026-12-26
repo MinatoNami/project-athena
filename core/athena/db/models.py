@@ -18,6 +18,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, ENUM, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -331,6 +332,87 @@ class NodeNonce(Base):
     )
 
 
+def _host_asset_key() -> Mapped[uuid.UUID]:
+    return mapped_column(
+        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
+def _observed_at() -> Mapped[datetime]:
+    return mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class HostProcess(Base):
+    __tablename__ = "host_process"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    pid: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_name: Mapped[str] = mapped_column(Text, nullable=False)
+    command: Mapped[str] = mapped_column(Text, nullable=False)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    observed_at: Mapped[datetime] = _observed_at()
+
+
+class HostService(Base):
+    __tablename__ = "host_service"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    active: Mapped[str] = mapped_column(Text, nullable=False)
+    sub: Mapped[str | None] = mapped_column(Text)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    observed_at: Mapped[datetime] = _observed_at()
+
+
+class HostFile(Base):
+    __tablename__ = "host_file"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    category: Mapped[str] = mapped_column(String(24), primary_key=True)
+    path: Mapped[str] = mapped_column(Text, primary_key=True)
+    file_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    sha256: Mapped[str | None] = mapped_column(Text)
+    previous_sha256: Mapped[str | None] = mapped_column(Text)
+    size: Mapped[int | None] = mapped_column(BigInteger)
+    mode: Mapped[int | None] = mapped_column(Integer)
+    uid: Mapped[int | None] = mapped_column(BigInteger)
+    gid: Mapped[int | None] = mapped_column(BigInteger)
+    mtime: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    first_seen: Mapped[datetime] = _observed_at()
+    observed_at: Mapped[datetime] = _observed_at()
+    changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class HostBinary(Base):
+    __tablename__ = "host_binary"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    path: Mapped[str] = mapped_column(Text, primary_key=True)
+    build_id: Mapped[str | None] = mapped_column(Text, index=True)
+    size: Mapped[int | None] = mapped_column(BigInteger)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    package: Mapped[str | None] = mapped_column(Text)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    observed_at: Mapped[datetime] = _observed_at()
+
+
+class HostAuthEvent(Base):
+    __tablename__ = "host_auth_event"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    event_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    identifier: Mapped[str | None] = mapped_column(Text)
+    pid: Mapped[int | None] = mapped_column(Integer)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    user_name: Mapped[str | None] = mapped_column(Text)
+    remote: Mapped[str | None] = mapped_column(Text)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    observed_at: Mapped[datetime] = _observed_at()
+
+
 class Vulnerability(Base):
     __tablename__ = "vulnerability"
 
@@ -427,24 +509,45 @@ FINDING_STATES = (
 )
 finding_state_enum = ENUM(*FINDING_STATES, name="finding_state", create_type=False)
 
+VULNERABILITY = "vulnerability"
+FINDING_KINDS = (
+    VULNERABILITY, "misconfiguration", "exposure", "secret", "malicious_package", "ai_asset",
+    "detection", "incident",
+)
+
 
 class Finding(Base):
     __tablename__ = "finding"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     group_key: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(
+        String(24), nullable=False, default=VULNERABILITY, server_default=VULNERABILITY
+    )
+    class_uid: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2002, server_default="2002"
+    )
     vulnerability_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("vulnerability.id", ondelete="CASCADE"), nullable=False
+        Text, ForeignKey("vulnerability.id", ondelete="CASCADE"), nullable=True
     )
     asset_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), nullable=True
     )
     component_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("component.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True), ForeignKey("component.id", ondelete="CASCADE"), nullable=True
     )
+    node_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("node.id", ondelete="CASCADE")
+    )
+    cloud_resource_ref: Mapped[str | None] = mapped_column(Text)
+    identity_ref: Mapped[str | None] = mapped_column(Text)
+    fingerprint: Mapped[str | None] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(Text)
+    severity: Mapped[str | None] = mapped_column(String(16))
+    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     state: Mapped[str] = mapped_column(finding_state_enum, nullable=False, default="discovered")
-    match_method: Mapped[str] = mapped_column(String(32), nullable=False)
-    match_confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    match_method: Mapped[str] = mapped_column(String(32), nullable=True)
+    match_confidence: Mapped[float] = mapped_column(Float, nullable=True)
     matched_range_id: Mapped[int | None] = mapped_column(BigInteger)
     matched_source: Mapped[str | None] = mapped_column(String(32))
     matched_release: Mapped[str | None] = mapped_column(String(32))
@@ -458,7 +561,7 @@ class Finding(Base):
     risk_score: Mapped[int | None] = mapped_column(SmallInteger)
     risk_band: Mapped[str | None] = mapped_column(String(16))
     confidence: Mapped[float | None] = mapped_column(Float)
-    advisory_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    advisory_revision: Mapped[int] = mapped_column(Integer, nullable=True)
     first_seen: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -473,6 +576,10 @@ class Finding(Base):
     __table_args__ = (
         UniqueConstraint(
             "vulnerability_id", "asset_id", "component_id", name="finding_instance_uniq"
+        ),
+        Index(
+            "finding_fingerprint_uniq", "kind", "fingerprint", unique=True,
+            postgresql_where=text("kind <> 'vulnerability'"),
         ),
     )
 
@@ -513,6 +620,44 @@ class EgressLog(Base):
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class SandboxRun(Base):
+    __tablename__ = "sandbox_run"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    purpose: Mapped[str] = mapped_column(String(64), nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    image: Mapped[str] = mapped_column(Text, nullable=False)
+    destinations: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    outcome: Mapped[str | None] = mapped_column(String(16))
+
+
+class SandboxConnection(Base):
+    __tablename__ = "sandbox_connection"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandbox_run.id", ondelete="CASCADE")
+    )
+    at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    method: Mapped[str] = mapped_column(String(16), nullable=False)
+    host: Mapped[str] = mapped_column(Text, nullable=False)
+    port: Mapped[int] = mapped_column(Integer, nullable=False)
+    address: Mapped[str | None] = mapped_column(Text)
+    allowed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text)
+    bytes_up: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    bytes_down: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Suppression(Base):
@@ -564,6 +709,57 @@ class Notification(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     channel: Mapped[str | None] = mapped_column(String(32))
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class NotificationChannel(Base):
+    __tablename__ = "notification_channel"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    host: Mapped[str] = mapped_column(Text, nullable=False)
+    settings: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    min_urgency: Mapped[str] = mapped_column(String(16), nullable=False, default="urgent")
+    wrapped_dek: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    dek_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_by: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    disabled_by: Mapped[str | None] = mapped_column(Text)
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class NotificationDelivery(Base):
+    __tablename__ = "notification_delivery"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("notification_channel.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    notification_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("notification.id", ondelete="SET NULL")
+    )
+    finding_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("finding.id", ondelete="SET NULL")
+    )
+    purpose: Mapped[str] = mapped_column(String(16), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    last_status: Mapped[int | None] = mapped_column(Integer)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    payload_sha256: Mapped[str | None] = mapped_column(Text)
+    undelivered_recipients: Mapped[list | None] = mapped_column(JSONB)
+    refused_recipients: Mapped[list | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class InvestigationRecord(Base):

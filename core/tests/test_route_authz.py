@@ -44,6 +44,9 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/findings/{finding_id}/investigation/pause"),
     ("POST", "/api/v1/findings/{finding_id}/investigation/unpause"),
     ("POST", "/api/v1/findings/{finding_id}/investigation/cancel"),
+    ("POST", "/api/v1/notify/channels"),
+    ("POST", "/api/v1/notify/channels/{channel_id}/disable"),
+    ("POST", "/api/v1/notify/channels/{channel_id}/test"),
 }
 
 MUTATION_WORDS = {"apply", "rotate", "block", "isolate", "revoke", "execute", "delete"}

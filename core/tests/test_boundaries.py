@@ -6,7 +6,9 @@ import pathlib
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-INVESTIGATION = REPO / "core" / "athena" / "investigation"
+CORE_PACKAGE = REPO / "core" / "athena"
+INVESTIGATION = CORE_PACKAGE / "investigation"
+REMEDIATION = CORE_PACKAGE / "remediation"
 EXECUTOR_PACKAGE = REPO / "executor" / "athena_executor"
 EXECUTOR_ACTIONS = EXECUTOR_PACKAGE / "actions"
 
@@ -21,21 +23,105 @@ FORBIDDEN = [
     (REPO / "executor", "athena.investigation", "the executor must not reason"),
     (INVESTIGATION, "athena.execution", "investigation must not execute"),
     (INVESTIGATION, "athena.executor", "investigation must not execute"),
+    (EXECUTOR_ACTIONS, "athena", "executor actions must not import core"),
 ]
+
+APPLY_PATH_NAME_MARKERS = ("approv", "remediat")
+APPLY_PATH_FORBIDDEN = ("athena.llm", "athena.investigation")
+
+
+def _module_name(py: pathlib.Path) -> str:
+    parts = [py.stem] if py.name != "__init__.py" else []
+    folder = py.parent
+    while (folder / "__init__.py").exists():
+        parts.insert(0, folder.name)
+        folder = folder.parent
+    return ".".join(parts)
+
+
+def _package_of(py: pathlib.Path) -> str:
+    name = _module_name(py)
+    return name if py.name == "__init__.py" else name.rpartition(".")[0]
+
+
+def _resolve_from(py: pathlib.Path, node: ast.ImportFrom) -> str | None:
+    if node.level == 0:
+        return node.module
+    package = _package_of(py).split(".") if _package_of(py) else []
+    if node.level - 1 > len(package):
+        return None
+    base = package[: len(package) - (node.level - 1)]
+    return ".".join([*base, *([node.module] if node.module else [])]) or None
+
+
+def _imports_of(py: pathlib.Path) -> set[str]:
+    modules: set[str] = set()
+    tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            module = _resolve_from(py, node)
+            if module:
+                modules.add(module)
+                modules.update(f"{module}.{a.name}" for a in node.names if a.name != "*")
+        elif _is_dynamic_import(node):
+            modules.add(node.args[0].value)
+    return modules
+
+
+def _python_files(path: pathlib.Path) -> list[pathlib.Path]:
+    return [path] if path.is_file() else sorted(path.rglob("*.py"))
 
 
 def _imported_modules(path: pathlib.Path) -> set[str]:
     modules: set[str] = set()
-    for py in path.rglob("*.py"):
-        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                modules.update(a.name for a in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                modules.add(node.module)
-            elif _is_dynamic_import(node):
-                modules.add(node.args[0].value)
+    for py in _python_files(path):
+        modules |= _imports_of(py)
     return modules
+
+
+def _core_file(module: str) -> pathlib.Path | None:
+    parts = module.split(".")
+    if parts[0] != "athena":
+        return None
+    candidate = CORE_PACKAGE.parent.joinpath(*parts)
+    if (candidate / "__init__.py").exists():
+        return candidate / "__init__.py"
+    if candidate.with_suffix(".py").exists():
+        return candidate.with_suffix(".py")
+    return None
+
+
+def _with_parent_packages(module: str) -> list[str]:
+    parts = module.split(".")
+    return [".".join(parts[:n]) for n in range(1, len(parts) + 1)]
+
+
+def _transitive_core_imports(roots: list[pathlib.Path]) -> dict[str, str]:
+    reached: dict[str, str] = {}
+    pending: list[tuple[str, str]] = []
+    for root in roots:
+        for py in _python_files(root):
+            pending.append((_module_name(py), _module_name(py)))
+    while pending:
+        module, via = pending.pop()
+        for name in _with_parent_packages(module):
+            if name in reached or _core_file(name) is None:
+                continue
+            reached[name] = via
+            pending.extend((imported, name) for imported in _imports_of(_core_file(name)))
+    return reached
+
+
+def _apply_path_roots() -> list[pathlib.Path]:
+    return sorted(
+        path
+        for path in CORE_PACKAGE.rglob("*")
+        if (path.suffix == ".py" or (path / "__init__.py").exists())
+        and "__pycache__" not in path.parts
+        and any(marker in path.stem.lower() for marker in APPLY_PATH_NAME_MARKERS)
+    )
 
 
 def _is_dynamic_import(node: ast.AST) -> bool:
@@ -155,3 +241,50 @@ def test_shell_detector_allows_harmless_os_use() -> None:
 def test_dynamic_imports_count_as_imports(tmp_path: pathlib.Path) -> None:
     (tmp_path / "m.py").write_text("import importlib\nimportlib.import_module('athena.llm')")
     assert "athena.llm" in _imported_modules(tmp_path)
+
+
+def test_remediation_is_on_the_apply_path() -> None:
+    assert REMEDIATION in _apply_path_roots()
+
+
+@pytest.mark.parametrize(
+    "root", _apply_path_roots(), ids=lambda p: str(p.relative_to(CORE_PACKAGE))
+)
+def test_apply_path_never_reaches_the_ai_layer_or_investigation(root: pathlib.Path) -> None:
+    reached = _transitive_core_imports([root])
+    offenders = {
+        module: via
+        for module, via in reached.items()
+        if any(module == f or module.startswith(f + ".") for f in APPLY_PATH_FORBIDDEN)
+    }
+    assert not offenders, (
+        f"{root.relative_to(CORE_PACKAGE)} reaches {offenders} (module: imported by); approval"
+        " and remediation code must not depend on the model or on investigation"
+    )
+
+
+def test_relative_imports_are_resolved(tmp_path: pathlib.Path) -> None:
+    package = tmp_path / "athena" / "remediation"
+    package.mkdir(parents=True)
+    (tmp_path / "athena" / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("")
+    (package / "apply.py").write_text("from ..llm import gateway\nfrom . import plan\n")
+    imported = _imported_modules(package / "apply.py")
+    assert {"athena.llm", "athena.llm.gateway", "athena.remediation.plan"} <= imported
+
+
+def test_from_package_import_submodule_counts_as_the_submodule(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "m.py").write_text("from athena import investigation")
+    assert "athena.investigation" in _imported_modules(tmp_path)
+
+
+def test_transitive_walk_follows_core_imports() -> None:
+    reached = _transitive_core_imports([CORE_PACKAGE / "api" / "routers" / "findings.py"])
+    assert "athena.db.models" in reached
+    assert "athena" in reached
+
+
+def test_transitive_walk_sees_a_reach_into_the_ai_layer() -> None:
+    reached = _transitive_core_imports([CORE_PACKAGE / "workers" / "investigate.py"])
+    assert "athena.investigation" in reached
+    assert "athena.llm" in reached

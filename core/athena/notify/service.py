@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from athena.config import get_settings
 from athena.db.models import Notification
+from athena.notify.outbound import fan_out
 
 log = structlog.get_logger(__name__)
 
@@ -110,7 +111,7 @@ def dispatch(session: Session, *, now: datetime | None = None) -> dict[str, Any]
     budget = max(0, settings.notify_max_per_window - _sent_in_window(
         session, minutes=settings.notify_window_minutes
     ))
-    sent, digested = 0, 0
+    sent, digested, outbound = 0, 0, 0
 
     for notification in pending:
         urgent = notification.urgency == URGENT
@@ -119,6 +120,7 @@ def dispatch(session: Session, *, now: datetime | None = None) -> dict[str, Any]
             notification.sent_at = moment
             notification.channel = "inapp"
             sent += 1
+            outbound += fan_out(session, notification)
             continue
         if quiet or budget <= 0:
             notification.state = "digested"
@@ -131,12 +133,14 @@ def dispatch(session: Session, *, now: datetime | None = None) -> dict[str, Any]
         notification.channel = "inapp"
         sent += 1
         budget -= 1
+        outbound += fan_out(session, notification)
 
     outcome = {
         "sent": sent,
         "digested": digested,
         "quiet_hours": quiet,
         "pending_before": len(pending),
+        "outbound_queued": outbound,
     }
     if sent or digested:
         log.info("notify.dispatched", **outcome)

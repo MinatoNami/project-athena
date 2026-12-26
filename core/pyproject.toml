@@ -30,6 +30,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["athena*"]
 
+[tool.setuptools.package-data]
+"athena.llm" = ["rules/*.toml"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
@@ -43,4 +46,5 @@ ignore = ["S101", "B008"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 filterwarnings = ["error::DeprecationWarning"]

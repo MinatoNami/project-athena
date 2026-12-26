@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import re
 import uuid
+from urllib.parse import urlsplit, urlunsplit
 
 import structlog
 
 from athena.config import get_settings
+from athena.scanners.egress import HTTPS_PORT, Destination, EgressAllowlist, EgressPolicyError
 from athena.scanners.sandbox import Mount, SandboxSpec, run_sandboxed
 
 log = structlog.get_logger(__name__)
@@ -13,6 +15,7 @@ log = structlog.get_logger(__name__)
 CLONE_TIMEOUT = 600
 
 _SAFE_URL = re.compile(r"^(https://|git@|ssh://)[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
+CLONE_PURPOSE = "git.clone"
 
 
 class CheckoutError(RuntimeError):
@@ -28,6 +31,31 @@ def _validate(url: str) -> None:
             raise CheckoutError(f"Refusing to clone a URL containing {scheme!r}")
 
 
+def clone_egress(url: str) -> EgressAllowlist:
+    parts = urlsplit(url)
+    if parts.scheme != "https":
+        raise CheckoutError(
+            "Only https clone URLs are supported: the clone sandbox reaches the network "
+            f"through the egress proxy, which ssh cannot use ({_without_credentials(url)!r})"
+        )
+    try:
+        destination = Destination(host=parts.hostname or "", port=parts.port or HTTPS_PORT)
+    except (EgressPolicyError, ValueError) as exc:
+        raise CheckoutError(f"Refusing to clone from an unusable host: {exc}") from exc
+    return EgressAllowlist(
+        purpose=CLONE_PURPOSE,
+        destinations=(destination,),
+        subject=_without_credentials(url),
+    )
+
+
+def _without_credentials(url: str) -> str:
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    return urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]))
+
+
 def clone(
     url: str,
     *,
@@ -36,6 +64,7 @@ def clone(
     depth: int = 1,
 ) -> tuple[str, str]:
     _validate(url)
+    egress = clone_egress(url)
     checkout = f"checkout-{uuid.uuid4().hex[:12]}"
 
     command = ["clone", "--depth", str(depth), "--single-branch"]
@@ -48,7 +77,7 @@ def clone(
             image=get_settings().git_image,
             command=command,
             mounts=[Mount(volume=work_volume, target="/work", read_only=False)],
-            network="bridge",
+            egress=egress,
             timeout=CLONE_TIMEOUT,
             env={"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
         )
@@ -64,7 +93,6 @@ def clone(
             image=get_settings().git_image,
             command=["-C", f"/work/{checkout}", "rev-parse", "HEAD"],
             mounts=[Mount(volume=work_volume, target="/work", read_only=True)],
-            network="none",
             timeout=60,
         )
     )
@@ -81,7 +109,6 @@ def remove_checkout(checkout: str, *, work_volume: str) -> None:
             image=get_settings().git_image,
             command=["sh", "-c", f"rm -rf /work/{checkout}"],
             mounts=[Mount(volume=work_volume, target="/work", read_only=False)],
-            network="none",
             timeout=120,
         )
     )

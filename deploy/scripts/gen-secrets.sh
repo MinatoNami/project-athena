@@ -17,10 +17,15 @@ gen() {
     echo "  create  $name"
 }
 
-gen db_password          openssl rand -base64 32
-gen executor_db_password openssl rand -base64 32
-gen session_secret       openssl rand -base64 48
-gen master_key           openssl rand -base64 32
+gen db_password           openssl rand -base64 32
+gen api_db_password       openssl rand -base64 32
+gen worker_db_password    openssl rand -base64 32
+gen scheduler_db_password openssl rand -base64 32
+gen signer_db_password    openssl rand -base64 32
+gen executor_db_password  openssl rand -base64 32
+gen egress_proxy_db_password openssl rand -base64 32
+gen session_secret        openssl rand -base64 48
+gen master_key            openssl rand -base64 32
 
 if [[ -s secrets/grant_private_key ]]; then
     echo "  keep    grant keypair"

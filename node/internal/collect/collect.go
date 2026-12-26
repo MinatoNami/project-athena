@@ -14,12 +14,17 @@ import (
 const commandTimeout = 60 * time.Second
 
 var Registry = map[string]func(args map[string]any) (any, error){
-	"get_system_info": func(map[string]any) (any, error) { return SystemInfo() },
-	"list_packages":   func(map[string]any) (any, error) { return Packages() },
-	"list_processes":  func(map[string]any) (any, error) { return Processes() },
-	"list_services":   func(map[string]any) (any, error) { return Services() },
-	"list_ports":      func(map[string]any) (any, error) { return Ports() },
-	"inspect_docker":  func(map[string]any) (any, error) { return Docker() },
+	"get_system_info":      func(map[string]any) (any, error) { return SystemInfo() },
+	"list_packages":        func(map[string]any) (any, error) { return Packages() },
+	"list_processes":       func(map[string]any) (any, error) { return Processes() },
+	"list_services":        func(map[string]any) (any, error) { return Services() },
+	"list_ports":           func(map[string]any) (any, error) { return Ports() },
+	"inspect_docker":       func(map[string]any) (any, error) { return Docker() },
+	"check_file_integrity": func(args map[string]any) (any, error) { return FileIntegrity(args) },
+	"list_pth_files":       func(args map[string]any) (any, error) { return PthFiles(args) },
+	"list_agent_configs":   func(args map[string]any) (any, error) { return AgentConfigs(args) },
+	"list_binaries":        func(args map[string]any) (any, error) { return Binaries(args) },
+	"list_auth_events":     func(args map[string]any) (any, error) { return AuthEvents(args) },
 }
 
 func run(name string, args ...string) (string, error) {
@@ -121,11 +126,13 @@ type Package struct {
 	Source  string `json:"source"`
 }
 
+const rpmQueryFormat = "%{NAME}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\t%{ARCH}\n"
+
 func Packages() ([]Package, error) {
 	if out, err := run("dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\n"); err == nil {
 		return parseTabular(out, "deb")
 	}
-	if out, err := run("rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"); err == nil {
+	if out, err := run("rpm", "-qa", "--qf", rpmQueryFormat); err == nil {
 		return parseTabular(out, "rpm")
 	}
 	if out, err := run("apk", "info", "-v"); err == nil {

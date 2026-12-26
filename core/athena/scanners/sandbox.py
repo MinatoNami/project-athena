@@ -3,9 +3,20 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 
 import structlog
+
+from athena.config import Settings, get_settings
+from athena.scanners.egress import (
+    EgressAllowlist,
+    EgressPolicyError,
+    OperatorPolicy,
+    internal_destination_from_url,
+    parse_host_patterns,
+)
+from athena.scanners.egress_ledger import DatabaseLedger, EgressLedger
 
 log = structlog.get_logger(__name__)
 
@@ -13,9 +24,25 @@ DEFAULT_TIMEOUT = 300
 DEFAULT_MEMORY = "1g"
 DEFAULT_PIDS = 512
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+REMOVE_TIMEOUT = 30
+
+
+NO_NETWORK = "none"
+PROXY_ENV = (
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+    "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+)
 
 
 class SandboxError(RuntimeError):
+    pass
+
+
+class UndeclaredEgress(SandboxError):
+    pass
+
+
+class EgressNotPermitted(SandboxError):
     pass
 
 
@@ -26,6 +53,7 @@ class SandboxResult:
     stderr: str
     timed_out: bool = False
     truncated: bool = False
+    egress_run: uuid.UUID | None = None
 
     @property
     def ok(self) -> bool:
@@ -65,13 +93,94 @@ class SandboxSpec:
     image: str
     command: list[str]
     mounts: list[Mount] = field(default_factory=list)
-    network: str = "none"
+    network: str = NO_NETWORK
+    egress: EgressAllowlist | None = None
     timeout: int = DEFAULT_TIMEOUT
     memory: str = DEFAULT_MEMORY
     pids: int = DEFAULT_PIDS
     workdir: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     tmpfs_size: str = "256m"
+
+    def __post_init__(self) -> None:
+        check_network_declaration(self)
+
+
+def check_network_declaration(spec: SandboxSpec) -> None:
+    if spec.network != NO_NETWORK:
+        raise UndeclaredEgress(
+            f"sandbox for {spec.image} asked for network {spec.network!r}; a sandbox never "
+            "picks a network: declare egress=EgressAllowlist(...) and it runs behind the "
+            "egress proxy"
+        )
+    if spec.egress is not None and not isinstance(spec.egress, EgressAllowlist):
+        raise UndeclaredEgress("SandboxSpec.egress must be an EgressAllowlist")
+    reserved = sorted(set(spec.env) & set(PROXY_ENV))
+    if reserved:
+        raise UndeclaredEgress(
+            f"sandbox environment may not set proxy variables ({', '.join(reserved)}); "
+            "the runner sets them from the declared allowlist"
+        )
+
+
+def operator_policy(settings: Settings | None = None) -> OperatorPolicy:
+    settings = settings or get_settings()
+    try:
+        return OperatorPolicy(
+            external=parse_host_patterns(settings.sandbox_egress_allow),
+            internal=frozenset({internal_destination_from_url(settings.docker_proxy_host)}),
+        )
+    except EgressPolicyError as exc:
+        raise EgressNotPermitted(f"sandbox egress settings are invalid: {exc}") from exc
+
+
+def permit_egress(spec: SandboxSpec, settings: Settings | None = None) -> EgressAllowlist:
+    check_network_declaration(spec)
+    if spec.egress is None:
+        raise UndeclaredEgress(f"sandbox for {spec.image} declared no egress allowlist")
+    refused = operator_policy(settings).refusals(spec.egress)
+    if refused:
+        raise EgressNotPermitted(
+            f"sandbox egress for {spec.egress.purpose} refused: " + "; ".join(refused)
+        )
+    return spec.egress
+
+
+def proxy_environment(run_id: uuid.UUID, proxy: str) -> dict[str, str]:
+    url = f"http://{run_id.hex}:sandbox@{proxy}"
+    return {
+        "HTTPS_PROXY": url, "https_proxy": url,
+        "HTTP_PROXY": url, "http_proxy": url,
+        "ALL_PROXY": url, "all_proxy": url,
+        "NO_PROXY": "", "no_proxy": "",
+    }
+
+
+def docker_arguments(
+    spec: SandboxSpec, *, name: str, network: str, extra_env: dict[str, str] | None = None
+) -> list[str]:
+    args = [
+        "docker", "run", "--rm",
+        "--name", name,
+        "--network", network,
+        "--memory", spec.memory,
+        "--pids-limit", str(spec.pids),
+        "--cpus", "1.0",
+        "--security-opt", "no-new-privileges",
+        "--cap-drop", "ALL",
+        "--read-only",
+        "--tmpfs", f"/tmp:rw,nosuid,mode=1777,size={spec.tmpfs_size}",  # noqa: S108
+        "--user", "10001:10001",
+    ]
+    for mount in spec.mounts:
+        args += ["-v", mount.as_arg()]
+    for key, value in {**spec.env, **(extra_env or {})}.items():
+        args += ["-e", f"{key}={value}"]
+    if spec.workdir:
+        args += ["-w", spec.workdir]
+    args.append(spec.image)
+    args += spec.command
+    return args
 
 
 def ensure_image(image: str, *, timeout: int = 600) -> None:
@@ -93,44 +202,96 @@ def ensure_image(image: str, *, timeout: int = 600) -> None:
         )
 
 
-def run_sandboxed(spec: SandboxSpec) -> SandboxResult:
-    args = [
-        "docker", "run", "--rm",
-        "--network", spec.network,
-        "--memory", spec.memory,
-        "--pids-limit", str(spec.pids),
-        "--cpus", "1.0",
-        "--security-opt", "no-new-privileges",
-        "--cap-drop", "ALL",
-        "--read-only",
-        "--tmpfs", f"/tmp:rw,nosuid,mode=1777,size={spec.tmpfs_size}",  # noqa: S108
-        "--user", "10001:10001",
-    ]
-    for mount in spec.mounts:
-        args += ["-v", mount.as_arg()]
-    for key, value in spec.env.items():
-        args += ["-e", f"{key}={value}"]
-    if spec.workdir:
-        args += ["-w", spec.workdir]
-    args.append(spec.image)
-    args += spec.command
+def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> SandboxResult:
+    check_network_declaration(spec)
+    name = f"athena-sandbox-{uuid.uuid4().hex}"
+    if spec.egress is None:
+        ensure_image(spec.image)
+        args = docker_arguments(spec, name=name, network=NO_NETWORK)
+        return _execute(spec, args, name=name, network=NO_NETWORK)
 
+    settings = get_settings()
+    allowlist = permit_egress(spec, settings)
+    ledger = ledger or DatabaseLedger()
     ensure_image(spec.image)
+    try:
+        run_id = ledger.open_run(allowlist, image=spec.image, timeout=spec.timeout)
+    except Exception as exc:
+        raise SandboxError(
+            f"could not record the egress grant for {allowlist.purpose}; "
+            "a networked sandbox does not start unrecorded"
+        ) from exc
+    args = docker_arguments(
+        spec,
+        name=name,
+        network=settings.sandbox_network,
+        extra_env=proxy_environment(run_id, settings.sandbox_egress_proxy),
+    )
+    log.info("sandbox.egress", run=str(run_id), purpose=allowlist.purpose,
+             destinations=[str(d) for d in allowlist.destinations])
+    result: SandboxResult | None = None
+    try:
+        result = _execute(spec, args, name=name, network=settings.sandbox_network)
+    finally:
+        ledger.close_run(
+            run_id,
+            exit_code=result.exit_code if result else None,
+            outcome=_outcome(result),
+        )
+    result.egress_run = run_id
+    return result
 
-    log.info("sandbox.run", image=spec.image, command=shlex.join(spec.command),
-             network=spec.network, timeout=spec.timeout)
+
+def _outcome(result: SandboxResult | None) -> str:
+    if result is None:
+        return "error"
+    if result.timed_out:
+        return "timeout"
+    return "ok" if result.ok else "failed"
+
+
+def _remove_container(name: str) -> None:
+    """Stop and remove one sandbox. Failure is logged, never raised over the original outcome."""
+    try:
+        removal = subprocess.run(  # noqa: S603
+            ["docker", "rm", "--force", "--volumes", name],  # noqa: S607
+            capture_output=True, timeout=REMOVE_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.error("sandbox.cleanup_failed", container=name, error=str(exc))
+        return
+    error = removal.stderr.decode("utf-8", "replace").strip()
+    already_gone = any(
+        text in error.lower() for text in ("no such container", "is already in progress")
+    )
+    if removal.returncode != 0 and not already_gone:
+        log.error("sandbox.cleanup_failed", container=name, error=error[-300:])
+
+
+def _execute(
+    spec: SandboxSpec, args: list[str], *, name: str, network: str
+) -> SandboxResult:
+    log.info("sandbox.run", container=name, image=spec.image, command=shlex.join(spec.command),
+             network=network, timeout=spec.timeout)
 
     try:
         proc = subprocess.run(  # noqa: S603, S607
             args, capture_output=True, timeout=spec.timeout, check=False
         )
     except subprocess.TimeoutExpired:
-        log.warning("sandbox.timeout", image=spec.image, timeout=spec.timeout)
+        log.warning("sandbox.timeout", container=name, image=spec.image, timeout=spec.timeout)
+        _remove_container(name)
         return SandboxResult(exit_code=-1, stdout="", stderr="timed out", timed_out=True)
     except FileNotFoundError as exc:
         raise SandboxError(
             "docker is not available to the worker; the scanner sandbox cannot start"
         ) from exc
+    except BaseException:
+        # Interrupting the wait kills only the Docker CLI; the daemon keeps the container going.
+        _remove_container(name)
+        raise
+    if proc.returncode < 0:
+        _remove_container(name)
 
     truncated = len(proc.stdout) > MAX_OUTPUT_BYTES
     stdout = proc.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace")

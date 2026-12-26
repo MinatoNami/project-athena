@@ -16,6 +16,25 @@ def _read_secret_file(path: str | None) -> str | None:
     return p.read_text(encoding="utf-8").strip()
 
 
+DEFAULT_INTEGRITY_PATHS = (
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/shadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/ssh/sshd_config",
+    "/etc/ssh/sshd_config.d",
+    "/etc/pam.d",
+    "/etc/crontab",
+    "/etc/cron.d",
+    "/etc/ld.so.preload",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/profile.d",
+    "/etc/systemd/system",
+)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="ATHENA_", extra="ignore")
 
@@ -27,6 +46,7 @@ class Settings(BaseSettings):
     db_password: str | None = None
 
     db_role: str = "app"
+    db_role_secrets_dir: str | None = None
 
     master_key_file: str | None = None
     master_key: str | None = None
@@ -41,6 +61,9 @@ class Settings(BaseSettings):
     mfa_lockout_failures: int = 5
     mfa_lockout_window_seconds: int = 900
     single_use_credential_ttl_hours: int = 72
+    auth_rate_limit_attempts: int = Field(default=20, ge=1)
+    auth_rate_limit_window_seconds: int = Field(default=300, ge=1)
+    trusted_proxies: str = ""
 
     worker_concurrency: int = 4
     job_lease_seconds: int = 300
@@ -49,8 +72,23 @@ class Settings(BaseSettings):
     work_volume: str = "athena-work"
     work_dir: str = "/work"
     image_scan_memory: str = "3g"
-    sandbox_network: str = "athena-nodechannel"
+    sandbox_network: str = "athena-sandbox"
+    sandbox_egress_proxy: str = "egress-proxy:3128"
+    sandbox_egress_allow: str = "github.com,gitlab.com,bitbucket.org"
+    sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
+    sandbox_egress_bind_port: int = 3128
     docker_proxy_host: str = "tcp://docker-proxy:2375"
+
+    node_integrity_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_INTEGRITY_PATHS))
+
+    @field_validator("node_integrity_paths")
+    @classmethod
+    def _integrity_paths_are_system_paths(cls, value: list[str]) -> list[str]:
+        from athena.nodes.paths import validate_system_path
+
+        if len(value) > 256:
+            raise ValueError("at most 256 integrity paths may be configured")
+        return [validate_system_path(path) for path in value]
 
     code_scans_enabled: bool = True
     gitleaks_image: str = (
@@ -81,9 +119,19 @@ class Settings(BaseSettings):
 
     ai_mode: str = "local_only"
 
+    csaf_providers: str = ""
+    csaf_documents_per_poll: int = Field(default=500, ge=1)
+
+    @property
+    def csaf_provider_list(self) -> list[str]:
+        return [p.strip() for p in self.csaf_providers.split(",") if p.strip()]
+
     notify_max_per_window: int = 10
     notify_window_minutes: int = 60
     notify_quiet_hours: str = ""
+    notify_dashboard_url: str = ""
+    notify_delivery_attempts: int = Field(default=5, ge=1, le=10)
+    notify_delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
 
     sla_days_critical: int = 7
     sla_days_high: int = 30

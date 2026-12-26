@@ -31,6 +31,18 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("notify-dispatch", 5 * 60, "notify.dispatch", {}),
 ]
 
+
+
+def csaf_schedule() -> list[tuple[str, int, str, dict]]:
+    from athena.config import get_settings
+    from athena.intel.csaf import provider_key
+
+    return [
+        (f"intel-csaf-{provider_key(provider)}", HOUR, "intel.poll.csaf", {"provider": provider})
+        for provider in get_settings().csaf_provider_list
+    ]
+
+
 NODE_SWEEP_INTERVAL = 60
 NONCE_SWEEP_INTERVAL = 300
 CORRELATION_SWEEP_INTERVAL = 300
@@ -116,6 +128,7 @@ def _sweep_triage(session, last_run: dict[str, float], now: float) -> None:
               JOIN vulnerability v ON v.id = f.vulnerability_id
               JOIN asset a ON a.id = f.asset_id
              WHERE f.state = 'discovered'
+               AND f.kind = 'vulnerability'
                AND f.investigation_id IS NULL
                -- Retracted reports are out of the list, so they are out of the
                -- budget too: a withdrawn malware record would otherwise sort first.
@@ -268,7 +281,7 @@ def run() -> None:
                 _sweep_images(session, last_run, now)
                 _sweep_triage(session, last_run, now)
                 _sweep_compromise_assessments(session, last_run, now)
-                for name, interval, kind, payload in SCHEDULE:
+                for name, interval, kind, payload in (*SCHEDULE, *csaf_schedule()):
                     if now - last_run.get(name, 0) < interval:
                         continue
                     last_run[name] = now

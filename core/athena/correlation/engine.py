@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from athena.db.models import (
+    VULNERABILITY,
     AffectedRange,
     Asset,
     AssetComponent,
@@ -66,12 +67,21 @@ def _method_for(ecosystem: str, authority: Authority) -> str:
     return "purl_exact_range"
 
 
-def _applies_to_release(r: AffectedRange, distro_release: str | None) -> bool:
+def _applies_to_release(
+    r: AffectedRange, distro_release: str | None, ecosystem: str
+) -> bool:
     if r.distro_release is None:
         return True
     if distro_release is None:
         return False
-    return r.distro_release.split(":")[0] == distro_release
+    stream = r.distro_release.split(":")[0]
+    if stream == distro_release:
+        return True
+    return (
+        ecosystem.lower() == "rpm"
+        and stream.isdigit()
+        and distro_release.startswith(f"{stream}.")
+    )
 
 
 def evaluate(
@@ -86,7 +96,9 @@ def evaluate(
     conflicts: list[dict[str, Any]] = []
 
     if is_distro_ecosystem(ecosystem):
-        wrong_release = [r for r in ranges if not _applies_to_release(r, distro_release)]
+        wrong_release = [
+            r for r in ranges if not _applies_to_release(r, distro_release, ecosystem)
+        ]
         if wrong_release and distro_release is None:
             conflicts.append(
                 {
@@ -99,7 +111,7 @@ def evaluate(
                     ),
                 }
             )
-        ranges = [r for r in ranges if _applies_to_release(r, distro_release)]
+        ranges = [r for r in ranges if _applies_to_release(r, distro_release, ecosystem)]
 
     authoritative = [r for r in ranges if is_authoritative(ecosystem, Authority(r.authority))]
     advisory_only = [r for r in ranges if r not in authoritative]
@@ -227,6 +239,7 @@ def _record(
 ) -> tuple[Finding, str]:
     existing = session.execute(
         select(Finding).where(
+            Finding.kind == VULNERABILITY,
             Finding.vulnerability_id == candidate.vulnerability_id,
             Finding.asset_id == candidate.asset_id,
             Finding.component_id == candidate.component_id,
@@ -522,7 +535,8 @@ def _mark_evaluated(session: Session, vulnerability: Vulnerability) -> None:
     session.execute(
         text(
             "UPDATE finding SET advisory_revision = :rev"
-            " WHERE vulnerability_id = :id AND advisory_revision < :rev"
+            " WHERE kind = 'vulnerability' AND vulnerability_id = :id"
+            " AND advisory_revision < :rev"
         ),
         {"rev": vulnerability.revision, "id": vulnerability.id},
     )
@@ -547,6 +561,7 @@ def _close_unmatched(
 
     open_findings = session.execute(
         select(Finding).where(
+            Finding.kind == VULNERABILITY,
             Finding.vulnerability_id == vulnerability.id,
             Finding.state.in_(OPEN_STATES),
         )
@@ -617,7 +632,8 @@ def stale_findings(session: Session, limit: int = 500) -> list[str]:
         text(
             "SELECT DISTINCT f.vulnerability_id FROM finding f "
             "  JOIN vulnerability v ON v.id = f.vulnerability_id "
-            " WHERE f.advisory_revision < v.revision LIMIT :limit"
+            " WHERE f.kind = 'vulnerability' AND f.advisory_revision < v.revision"
+            " LIMIT :limit"
         ),
         {"limit": limit},
     ).all()

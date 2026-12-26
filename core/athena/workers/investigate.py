@@ -12,6 +12,7 @@ from sqlalchemy import select, text
 from athena.audit import record
 from athena.db.base import session_scope
 from athena.db.models import (
+    VULNERABILITY,
     Asset,
     AssetComponent,
     AssetEdge,
@@ -81,6 +82,7 @@ def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
             seed_facts=context["seed"],
             established=context["established"],
             advisory_describes_flaw=context["advisory_describes_flaw"],
+            finding_id=str(finding_id),
         )
 
     if not result.succeeded:
@@ -103,7 +105,9 @@ def investigate_finding(payload: dict[str, Any]) -> dict[str, Any]:
 def _load(finding_id: str) -> dict[str, Any] | None:
     with session_scope() as session:
         finding = session.get(Finding, finding_id)
-        if finding is None or finding.state not in ("discovered", "investigating"):
+        if finding is None or finding.kind != VULNERABILITY:
+            return None
+        if finding.state not in ("discovered", "investigating"):
             return None
 
         vuln_for_guard = session.get(Vulnerability, finding.vulnerability_id)
@@ -446,6 +450,7 @@ def signals_for(session, finding: Finding, verdict: Verdict) -> Signals:
         fix_available=bool(finding.fixed_version),
         fix_requires_entitlement=(finding.fix_channel or "standard") != "standard",
         malicious=bool(vulnerability and vulnerability.malicious),
+        untrusted_instructions=verdict.signal_value("untrusted_instructions") is True,
     )
 
 
@@ -583,7 +588,9 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
 def _load_for_triage(finding_id: str) -> dict[str, Any] | None:
     with session_scope() as session:
         finding = session.get(Finding, finding_id)
-        if finding is None or finding.state != "discovered":
+        if finding is None or finding.kind != VULNERABILITY:
+            return None
+        if finding.state != "discovered":
             return None
         if finding.triage_disposition is not None:
             return None

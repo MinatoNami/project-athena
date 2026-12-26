@@ -10,6 +10,7 @@ from athena.api import auth as A
 from athena.api import totp
 from athena.api.deps import Principal, can_read, current_principal, db, read_with_step_up
 from athena.api.idempotency import withhold_from_replay
+from athena.api.ratelimit import auth_rate_limit, client_ip
 from athena.api.types import AccountEmail
 from athena.audit import record, record_isolated
 from athena.config import get_settings
@@ -46,7 +47,7 @@ def _refuse_while_mfa_locked(
         return
     detail: dict = {"stage": stage, "retry_after_seconds": retry_after}
     if request is not None:
-        detail["ip"] = request.client.host if request.client else None
+        detail["ip"] = client_ip(request)
     record_isolated(actor=actor, action="MFA_LOCKED_OUT", subject=f"user:{user.id}", detail=detail)
     raise HTTPException(
         status.HTTP_429_TOO_MANY_REQUESTS,
@@ -72,7 +73,11 @@ def bootstrap_required(session: Session = Depends(db)) -> dict:
     return {"required": not A.any_user_exists(session)}
 
 
-@router.post("/bootstrap", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/bootstrap",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(auth_rate_limit)],
+)
 def bootstrap(body: BootstrapRequest, response: Response, session: Session = Depends(db)) -> dict:
     if A.any_user_exists(session):
         raise HTTPException(status.HTTP_409_CONFLICT, "An account already exists")
@@ -108,7 +113,7 @@ def bootstrap(body: BootstrapRequest, response: Response, session: Session = Dep
     return {"id": str(user.id), "email": user.email, "role": user.role}
 
 
-@router.post("/login")
+@router.post("/login", dependencies=[Depends(auth_rate_limit)])
 def login(
     body: LoginRequest, request: Request, response: Response, session: Session = Depends(db)
 ) -> dict:
@@ -133,7 +138,7 @@ def login(
             actor="anonymous",
             action="LOGIN_FAILED",
             subject=f"email:{body.email}",
-            detail={"ip": request.client.host if request.client else None},
+            detail={"ip": client_ip(request)},
         )
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid credentials")
 
@@ -143,7 +148,7 @@ def login(
             actor="anonymous",
             action="SINGLE_USE_CREDENTIAL_EXPIRED",
             subject=f"user:{user.id}",
-            detail={"ip": request.client.host if request.client else None},
+            detail={"ip": client_ip(request)},
         )
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
@@ -159,7 +164,7 @@ def login(
             detail={
                 "stage": "login",
                 "code_supplied": bool(body.totp_code),
-                "ip": request.client.host if request.client else None,
+                "ip": client_ip(request),
             },
         )
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid credentials")
@@ -222,7 +227,7 @@ def me(principal: Principal = Depends(can_read)) -> dict:
     }
 
 
-@router.post("/step-up")
+@router.post("/step-up", dependencies=[Depends(auth_rate_limit)])
 def step_up(
     body: LoginRequest,
     principal: Principal = Depends(current_principal),
@@ -286,7 +291,7 @@ def mfa_enrol(
     return {"provisioning_uri": totp.provisioning_uri(secret, user.email)}
 
 
-@router.post("/mfa/confirm")
+@router.post("/mfa/confirm", dependencies=[Depends(auth_rate_limit)])
 def mfa_confirm(
     body: MfaCodeRequest,
     principal: Principal = Depends(can_read),

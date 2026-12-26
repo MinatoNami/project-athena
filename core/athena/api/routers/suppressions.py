@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from athena.api.deps import Principal, can_read, db, operate_with_step_up
-from athena.db.models import Asset, Finding, Suppression
+from athena.db.models import VULNERABILITY, Asset, Finding, Suppression
 from athena.suppression import (
     REASON_CODES,
     SuppressionError,
@@ -80,7 +80,7 @@ def suppress(
     session: Session = Depends(db),
 ) -> dict[str, Any]:
     finding = session.get(Finding, finding_id)
-    if finding is None:
+    if finding is None or finding.kind != VULNERABILITY:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such finding")
 
     try:
@@ -122,7 +122,7 @@ def suppression_for_finding(
     session: Session = Depends(db),
 ) -> dict[str, Any]:
     finding = session.get(Finding, finding_id)
-    if finding is None:
+    if finding is None or finding.kind != VULNERABILITY:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such finding")
 
     from athena.suppression.service import scope_matches_finding
