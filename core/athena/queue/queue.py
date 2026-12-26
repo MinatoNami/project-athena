@@ -111,6 +111,21 @@ def renew(session: Session, *, job_id: int, generation: int) -> bool:
     return row is not None
 
 
+def holds_claim(session: Session, *, job_id: int | str, generation: int) -> bool:
+    """Whether this claim still owns the job, which then stays put until the caller commits."""
+    row = session.execute(
+        text(
+            """
+            SELECT 1 FROM job
+             WHERE id = :id AND claim_generation = :generation AND finished_at IS NULL
+               FOR SHARE
+            """
+        ),
+        {"id": job_id, "generation": generation},
+    ).first()
+    return row is not None
+
+
 def release(session: Session, *, job_id: int, generation: int, delay_seconds: int) -> bool:
     row = session.execute(
         text(

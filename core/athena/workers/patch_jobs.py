@@ -10,7 +10,7 @@ from athena.audit import record
 from athena.control import Halted, is_halted
 from athena.db.base import session_scope
 from athena.db.models import Finding, PatchWorkspace
-from athena.queue import publish
+from athena.queue import holds_claim, publish
 from athena.queue.registry import handler
 from athena.remediation.dedupe import ForgeReader
 from athena.remediation.forge import forge_reader_from_settings
@@ -43,6 +43,7 @@ def prepare_patch(payload: dict[str, Any]) -> dict[str, Any]:
     requested_by = str(payload.get("requested_by") or "system:worker")
     clean_version = payload.get("clean_version")
     job_id = payload.get("job_id")
+    generation = payload.get("claim_generation")
 
     with session_scope() as session:
         if is_halted(session):
@@ -107,6 +108,17 @@ def prepare_patch(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     with session_scope() as session:
+        if generation is not None and not holds_claim(
+            session, job_id=job_id, generation=generation
+        ):
+            outcome = WorkspaceOutcome(
+                status=FAILED,
+                branch=branch_stem(target.upgrade),
+                reason=(
+                    f"this worker lost its claim on job {job_id} before it could store the"
+                    f" workspace, so its outcome ({outcome.status}) was discarded"
+                ),
+            )
         row = session.get(PatchWorkspace, workspace_id)
         _store(row, outcome)
         record(
