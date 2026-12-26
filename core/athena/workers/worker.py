@@ -21,7 +21,7 @@ from athena.queue import (
     renew,
 )
 from athena.workers import (
-    cloud,  # noqa: F401
+    cloud,
     compromise_jobs,  # noqa: F401
     connector_jobs,  # noqa: F401
     detect,  # noqa: F401
@@ -44,6 +44,7 @@ from athena.workers import (
 log = structlog.get_logger(__name__)
 _stop = threading.Event()
 HALT_RETRY_SECONDS = 30
+CLAIM_CHECKED_KINDS = ("triage.finding", patch_jobs.PREPARE_JOB, cloud.SCAN_CLOUD)
 
 
 def _heartbeat(job_id: int, generation: int, done: threading.Event) -> None:
@@ -87,7 +88,7 @@ def _run_one() -> bool:
             return False
         job_id, kind, payload = job.id, job.kind, dict(job.payload)
         generation = job.claim_generation
-        if kind in ("triage.finding", patch_jobs.PREPARE_JOB):
+        if kind in CLAIM_CHECKED_KINDS:
             payload["job_id"] = str(job_id)
             payload["claim_generation"] = generation
 
