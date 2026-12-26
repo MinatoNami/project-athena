@@ -19,6 +19,7 @@ from athena.api import auth as A
 from athena.db.models import (
     Asset,
     AuditEvent,
+    Component,
     Finding,
     Job,
     Node,
@@ -27,6 +28,7 @@ from athena.db.models import (
     Outbox,
     ScanRun,
     User,
+    Vulnerability,
 )
 from athena.nodes import fleet, health
 from athena.nodes.protocol import canonical_request
@@ -668,6 +670,99 @@ def test_open_findings_on_the_node_and_its_asset_are_counted_and_closed_ones_are
 
     (listed,) = _listed(_signed_in(app, session, "viewer"), hostname)["nodes"]
     assert listed["open_findings"] == {"critical": 1, "high": 1}
+
+
+def _open_vulnerability(session, asset_id, severity):
+    """As correlation files it: on the asset, naming no node."""
+    unique = uuid.uuid4().hex[:12]
+    vulnerability = Vulnerability(
+        id=f"CVE-TEST-{unique}", severity=severity, content_hash="test"
+    )
+    component = Component(ecosystem="deb", name=f"pkg-{unique}", version="1.0")
+    session.add_all([vulnerability, component])
+    session.flush()
+    session.add(
+        Finding(
+            group_key=vulnerability.id,
+            vulnerability_id=vulnerability.id,
+            asset_id=asset_id,
+            component_id=component.id,
+            match_method="exact",
+            match_confidence=1.0,
+            advisory_revision=1,
+            risk_band=severity,
+        )
+    )
+    session.commit()
+
+
+def _open_node_finding(session, severity, **owner):
+    session.add(
+        Finding(
+            group_key=f"fleet-{uuid.uuid4().hex}",
+            kind="misconfiguration",
+            severity=severity,
+            title="test",
+            fingerprint=uuid.uuid4().hex,
+            **owner,
+        )
+    )
+    session.commit()
+
+
+def _re_enrolled(app, session, names):
+    """One host enrolled once per name, oldest first. Names decide the listing order."""
+    machine_id, prefix = uuid.uuid4().hex, f"shared-{uuid.uuid4().hex[:10]}"
+    nodes = []
+    for age, name in zip(range(len(names), 0, -1), names, strict=True):
+        node_id, _key, _hostname = _enrol(app, session, machine_id=machine_id)
+        node = session.get(Node, node_id)
+        node.display_name = f"{prefix}-{name}"
+        node.enrolled_at = datetime.now(UTC) - timedelta(days=age)
+        nodes.append(node)
+    session.commit()
+    assert len({n.asset_id for n in nodes}) == 1
+    return prefix, nodes
+
+
+def _findings_by_node(app, session, prefix):
+    listed = _listed(_signed_in(app, session, "viewer"), prefix)["nodes"]
+    return [n["id"] for n in listed], {n["id"]: n["open_findings"] for n in listed}
+
+
+@pytest.mark.parametrize("names", [("a", "b"), ("b", "a")], ids=["revoked-first", "active-first"])
+def test_asset_findings_of_a_re_enrolled_host_count_for_its_active_node(app, session, names):
+    prefix, (old, new) = _re_enrolled(app, session, names)
+    old.revoked_at = datetime.now(UTC)
+    _open_vulnerability(session, old.asset_id, "high")
+    _open_node_finding(session, "critical", asset_id=old.asset_id, node_id=old.id)
+    _open_node_finding(session, "low", node_id=new.id)
+
+    order, counts = _findings_by_node(app, session, prefix)
+    assert order == [str(n.id) for n in sorted((old, new), key=lambda n: n.display_name)]
+    assert counts == {str(old.id): {"critical": 1}, str(new.id): {"high": 1, "low": 1}}
+    # The same answer when only one of the two is asked about.
+    assert fleet.open_findings(session, [old]) == {old.id: {"critical": 1}}
+    assert fleet.open_findings(session, [new]) == {new.id: {"high": 1, "low": 1}}
+
+
+def test_two_active_nodes_on_one_asset_each_show_its_findings(app, session):
+    prefix, (first, second) = _re_enrolled(app, session, ("a", "b"))
+    _open_vulnerability(session, first.asset_id, "high")
+    _open_node_finding(session, "critical", asset_id=first.asset_id, node_id=first.id)
+
+    _order, counts = _findings_by_node(app, session, prefix)
+    assert counts == {str(first.id): {"high": 1, "critical": 1}, str(second.id): {"high": 1}}
+
+
+@pytest.mark.parametrize("names", [("a", "b"), ("b", "a")])
+def test_with_no_active_node_the_last_enrolled_one_keeps_the_asset_findings(app, session, names):
+    prefix, (first, last) = _re_enrolled(app, session, names)
+    first.revoked_at = last.revoked_at = datetime.now(UTC)
+    _open_vulnerability(session, first.asset_id, "high")
+
+    _order, counts = _findings_by_node(app, session, prefix)
+    assert counts == {str(first.id): {}, str(last.id): {"high": 1}}
 
 
 def test_task_history_is_readable_and_carries_no_result_payloads(app, session):

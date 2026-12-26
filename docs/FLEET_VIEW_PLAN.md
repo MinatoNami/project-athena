@@ -56,6 +56,9 @@ Each slice is reviewable on its own. F1 and F2 come first because everything els
   - per node: `status`, `collection` (as above), `tier`, open findings by severity on the
     node's asset, and `agent_version_behind` (compared with the newest version any enrolled
     node reports, since there is no release channel yet);
+    - a re-enrolled host has several nodes on one asset. The asset's own findings count for
+      each active node on it, or for the last one enrolled when all are revoked; a finding
+      tied to a node stays with that node. Do not add these counts up across nodes;
   - a `summary` block: counts per status with the total as denominator, and agent versions in
     use;
   - filters `?status=`, `?platform=`, `?q=`.

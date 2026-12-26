@@ -95,26 +95,50 @@ def requested(node: Node) -> dict[str, bool]:
     return {cap: collection_args(cap, node) is not None for cap in COLLECTION_ORDER}
 
 
+def _inventory_nodes(
+    session: Session, asset_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, list[uuid.UUID]]:
+    """The nodes whose host inventory each asset's own findings describe.
+
+    Re-enrolling a host adds a node row on the same asset. Those findings belong to every
+    active node on it or, when all are revoked, to the last one enrolled, so that what is
+    still open stays visible.
+    """
+    active: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
+    last: dict[uuid.UUID, uuid.UUID] = {}
+    rows = session.execute(
+        select(Node.id, Node.asset_id, Node.revoked_at)
+        .where(Node.asset_id.in_(asset_ids))
+        .order_by(Node.enrolled_at.desc(), Node.id)
+    )
+    for node_id, asset_id, revoked_at in rows:
+        last.setdefault(asset_id, node_id)
+        if revoked_at is None:
+            active[asset_id].append(node_id)
+    return {asset_id: active.get(asset_id) or [node_id] for asset_id, node_id in last.items()}
+
+
 def open_findings(session: Session, nodes: Sequence[Node]) -> dict[uuid.UUID, dict[str, int]]:
-    by_asset = {n.asset_id: n.id for n in nodes if n.asset_id is not None}
-    ids = [n.id for n in nodes]
+    """Open findings per node by severity. Active nodes sharing an asset each carry its
+    findings, so these counts must not be added up across nodes."""
     out: dict[uuid.UUID, dict[str, int]] = {n.id: {} for n in nodes}
-    if not ids:
+    if not out:
         return out
+    owners = _inventory_nodes(session, list({n.asset_id for n in nodes if n.asset_id is not None}))
     band = func.coalesce(Finding.risk_band, Finding.severity, "unknown")
-    belongs = Finding.node_id.in_(ids)
-    if by_asset:
-        belongs = belongs | Finding.asset_id.in_(list(by_asset))
     rows = session.execute(
         select(Finding.node_id, Finding.asset_id, band, func.count())
-        .where(Finding.state.notin_(CLOSED_STATES), belongs)
+        .where(
+            Finding.state.notin_(CLOSED_STATES),
+            Finding.node_id.in_(list(out))
+            | (Finding.node_id.is_(None) & Finding.asset_id.in_(list(owners))),
+        )
         .group_by(Finding.node_id, Finding.asset_id, band)
     ).all()
     for node_id, asset_id, level, count in rows:
-        target = node_id if node_id in out else by_asset.get(asset_id)
-        if target is None:
-            continue
-        out[target][level] = out[target].get(level, 0) + count
+        for target in [node_id] if node_id is not None else owners[asset_id]:
+            if target in out:
+                out[target][level] = out[target].get(level, 0) + count
     return out
 
 
