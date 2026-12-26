@@ -1547,7 +1547,8 @@ OTHER_KEY_URL = f"https://{PROVIDER}/keys/other.asc"
         *[(failure, "unreadable") for failure in UNAVAILABLE],
         (OVERSIZED, "rejected"),
         (b"", "rejected"),
-        (404, "unverified"),
+        (404, "unreadable"),
+        (410, "unreadable"),
     ],
 )
 def test_an_unread_key_matters_only_when_no_other_key_verifies(
@@ -1577,8 +1578,86 @@ def test_an_unread_key_matters_only_when_no_other_key_verifies(
     poll(site)
     expected = "signed" if other_key_verifies else status
     assert _row(session, poll, RHSA).integrity == expected
-    assert (_ranges(session, "csaf:RHSA-2099:0001") > 0) == (expected in ("signed", "unverified"))
+    assert (_ranges(session, "csaf:RHSA-2099:0001") > 0) == other_key_verifies
 
-    if expected in ("unreadable", "rejected"):
+    if not other_key_verifies:
         site.failures.clear()
         assert poll(site)["integrity"] == {"signed": 1}
+
+
+def _signed_site(*signed: str, unsigned: tuple[str, ...] = ()) -> Failing:
+    site = Failing({name: _raw("rhsa-2099_0001.json") for name in signed})
+    site.documents |= _site(*unsigned).documents
+    site.files = {f"/csaf/{name}.asc": b"signature" for name in signed}
+    site.files["/keys/signing.asc"] = b"signing key"
+    site.metadata_extra = {"public_openpgp_keys": [{"url": KEY_URL, "fingerprint": PIN}]}
+    return site
+
+
+def _verifies_with(monkeypatch, key: bytes, status: str = openpgp.VERIFIED) -> None:
+    def verify(doc, signature, keys, pins, **kwargs):
+        if key in list(keys):
+            return openpgp.Verdict(status, "judged by a fetched key", PIN)
+        return openpgp.Verdict(openpgp.UNVERIFIED, "no fetched provider key matches")
+
+    monkeypatch.setattr(openpgp, "verify_detached", verify)
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_signed_document_waits_for_a_published_key_that_is_missing(session, poll, monkeypatch):
+    _verifies_with(monkeypatch, b"signing key")
+    site = _signed_site(RHSA)
+    site.failures["/keys/signing.asc"] = 404
+
+    with structlog.testing.capture_logs() as logs:
+        first = poll(site)
+    assert (first["status"], first["new"], first["integrity"]) == ("ok", 0, {})
+    row = _row(session, poll, RHSA)
+    assert (row.integrity, row.source_record) == ("unreadable", None)
+    assert _ranges(session, "csaf:RHSA-2099:0001") == 0
+    last_error = session.get(IntelSource, poll.source).last_error
+    for shown in (row.integrity_detail, last_error):
+        assert KEY_URL in shown and PIN in shown
+    [warning] = [entry for entry in logs if entry["event"] == "intel.csaf_key_unread"]
+    assert warning["fingerprint"] == PIN and KEY_URL in warning["error"]
+
+    site.failures.clear()
+    assert poll(site)["integrity"] == {"signed": 1}
+    assert site.requested.count("/keys/signing.asc") == 2, "fetched again on the next poll"
+    assert _row(session, poll, RHSA).integrity == "signed"
+    assert _ranges(session, "csaf:RHSA-2099:0001") > 0
+
+
+@pytest.mark.usefixtures("engine")
+@pytest.mark.parametrize("failure", [404, httpx.ReadTimeout])
+def test_a_missing_key_is_not_an_outage_and_leaves_unsigned_documents_alone(
+    session, poll, monkeypatch, failure
+):
+    _verifies_with(monkeypatch, b"signing key")
+    held = [f"2099/aaa-{n}.json" for n in range(intel_jobs.CSAF_MAX_NO_ANSWER + 2)]
+    site = _signed_site(*held, unsigned=(ALSA,))
+    site.failures["/keys/signing.asc"] = failure
+    site.stamps = {name: "2099-01-01T00:00:00Z" for name in held}
+    site.stamps[ALSA] = "2099-02-01T00:00:00Z"
+
+    result = poll(site)
+    assert (result["status"], result["skipped"]) == ("ok", len(held))
+    assert result["integrity"] == {"unverified": 1}
+    assert _ranges(session, "csaf:ALSA-2099:0007") > 0
+    assert site.requested.count("/keys/signing.asc") == 1, "fetched once a poll"
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_signature_bad_under_a_fetched_key_is_rejected_despite_a_missing_one(
+    session, poll, monkeypatch
+):
+    _verifies_with(monkeypatch, b"signing key", openpgp.BAD)
+    site = _signed_site(RHSA)
+    site.metadata_extra["public_openpgp_keys"].append(
+        {"url": OTHER_KEY_URL, "fingerprint": "B" * 40}
+    )
+    assert poll(site)["rejected"] == 1
+    assert site.requested.count("/keys/other.asc") == 1
+    row = _row(session, poll, RHSA)
+    assert row.integrity == "rejected" and "signature rejected" in row.integrity_detail
+    assert _ranges(session, "csaf:RHSA-2099:0001") == 0
