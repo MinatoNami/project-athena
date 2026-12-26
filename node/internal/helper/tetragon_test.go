@@ -431,6 +431,67 @@ func TestPolicyRollbackIsRefusedOnceTheGrantNoLongerHoldsTheNode(t *testing.T) {
 		expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRefused, "later grant")
 		holds(t, e, a()["content_hash"])
 	})
+	// The first and third grants carry the same document, so the node looks like the
+	// second grant's snapshot, or like the first grant's result, while the third holds it.
+	asPolicy := func(p map[string]any, id string, replaces any) map[string]any {
+		p["policy_id"], p["replaces"] = id, replaces
+		return p
+	}
+	v1 := func() map[string]any { return asPolicy(a(), "00000000-0000-4000-8000-0000000000a1", nil) }
+	v2 := func() map[string]any {
+		return asPolicy(b(nil), "00000000-0000-4000-8000-0000000000a2", a()["content_hash"])
+	}
+	v3 := func() map[string]any {
+		return asPolicy(a(), "00000000-0000-4000-8000-0000000000a3", b(nil)["content_hash"])
+	}
+	t.Run("snapshot document put back by a third version", func(t *testing.T) {
+		e := setup(t)
+		first, firstSig := apply(t, e, ActionSensorPolicyApply, v1())
+		second, secondSig := apply(t, e, ActionSensorPolicyApply, v2())
+		third, thirdSig := apply(t, e, ActionSensorPolicyApply, v3())
+		for range 2 {
+			expectStatus(t, e.r.do(OpRollback, second, secondSig), StatusRefused, "later grant")
+			expectStatus(t, e.r.do(OpRollback, first, firstSig), StatusRefused, "later grant")
+			holds(t, e, a()["content_hash"])
+			e.r.reopen()
+			e.r.helper.Verbs[ActionSensorPolicyApply] = &TetragonPolicies{Run: e.tetra, Dir: filepath.Dir(e.path)}
+		}
+		// Recovery and a repeated delivery must not claim the third grant's policy.
+		for _, op := range []string{OpVerify, OpApply} {
+			expectStatus(t, e.r.do(op, first, firstSig), StatusDrifted, "later grant")
+			expectStatus(t, e.r.do(op, second, secondSig), StatusDrifted, "later grant")
+			expectStatus(t, e.r.do(op, third, thirdSig), StatusVerified, "")
+		}
+		expectStatus(t, e.r.do(OpRollback, third, thirdSig), StatusRolledBack, "")
+		holds(t, e, b(nil)["content_hash"])
+		expectStatus(t, e.r.do(OpVerify, second, secondSig), StatusVerified, "")
+		expectStatus(t, e.r.do(OpRollback, second, secondSig), StatusRolledBack, "")
+		holds(t, e, a()["content_hash"])
+		expectStatus(t, e.r.do(OpRollback, first, firstSig), StatusRolledBack, "")
+		holds(t, e, nil)
+	})
+	t.Run("rollback finished before a crash can be repeated", func(t *testing.T) {
+		e := setup(t)
+		apply(t, e, ActionSensorPolicyApply, v1())
+		payload, sig := apply(t, e, ActionSensorPolicyApply, v2())
+		state := filepath.Join(e.r.dir, "state.json")
+		journal, err := os.ReadFile(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRolledBack, "")
+		expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRolledBack, "")
+		// The crash came after the host was restored and before the journal said so.
+		if err := os.WriteFile(state, journal, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e.r.reopen()
+		e.r.helper.Verbs[ActionSensorPolicyApply] = &TetragonPolicies{Run: e.tetra, Dir: filepath.Dir(e.path)}
+		for range 2 {
+			expectStatus(t, e.r.do(OpRollback, payload, sig), StatusRolledBack, "")
+			holds(t, e, a()["content_hash"])
+		}
+	})
 	t.Run("removal followed by another version", func(t *testing.T) {
 		e := setup(t)
 		apply(t, e, ActionSensorPolicyApply, a())

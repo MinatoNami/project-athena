@@ -586,6 +586,34 @@ def test_a_refused_rollback_leaves_the_replacement_deployed(engine, people, node
         assert node_states(s, uuid.UUID(second["id"]))[str(node)]["state"] == "present"
 
 
+def test_a_refused_rollback_between_two_equal_documents_keeps_the_newest_owner(
+    engine, people, node
+):
+    operator = _client(people["operator"][1])
+    name = _unique("vp")
+    versions = [_validated(operator, name, path) for path in ("/etc/a", "/etc/b", "/etc/a")]
+    ids = [version["id"] for version in versions]
+    assert len(set(ids)) == 3
+    changes: list[dict] = []
+    for policy_id in ids:
+        replaces = {"replaces": changes[-1]["content_hash"]} if changes else {}
+        changes.append(_deploy(engine, operator, policy_id, node, **replaces))
+    assert changes[0]["content_hash"] == changes[2]["content_hash"] != changes[1]["content_hash"]
+
+    # What the executor logs when the helper refuses the second version's rollback, and
+    # when recovery finds that the first version no longer holds the node.
+    refused = {"result": "rollback_failed", "record_state": "needs_human"}
+    subject = f"change_record:{changes[1]['id']}"
+    _raw_event(engine, refused, action="CHANGE_NEEDS_HUMAN", subject=subject)
+    _recovered(engine, changes[0], "rollback_failed", record_state="needs_human")
+    assert _sweep(engine) == {"recorded": 0, "skipped": 0}
+
+    assert [_status(engine, policy_id) for policy_id in ids] == ["removed", "removed", "observing"]
+    with Session(engine) as s:
+        held = [node_states(s, uuid.UUID(i))[str(node)]["state"] for i in ids]
+    assert held == ["absent", "absent", "present"]
+
+
 def test_a_revoked_or_unknown_node_cannot_receive_a_policy(engine, people, node):
     operator = _client(people["operator"][1])
     created = operator.post(

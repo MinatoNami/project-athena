@@ -412,10 +412,24 @@ func readPolicySnapshot(snapshot json.RawMessage) (policySnapshot, error) {
 	return before, nil
 }
 
+// CheckOwner refuses once a later grant that still stands has changed this policy name.
+func (o *policyOp) CheckOwner(later []*JournalEntry) error {
+	for _, other := range later {
+		var p policyParams
+		if other.Action != ActionSensorPolicyApply && other.Action != ActionSensorPolicyRemove {
+			continue
+		}
+		if json.Unmarshal(other.Parameters, &p) != nil || p.PolicyName == o.name {
+			return refuse("a later grant changed %s on this node", o.name)
+		}
+	}
+	return nil
+}
+
 // CheckRollback allows a rollback only while the node still holds what this grant
 // left there. An apply or rollback that was interrupted leaves either the grant's
 // file or the snapshot's, so both count.
-func (o *policyOp) CheckRollback(entry *JournalEntry, later []*JournalEntry) error {
+func (o *policyOp) CheckRollback(entry *JournalEntry) error {
 	before, err := readPolicySnapshot(entry.Snapshot)
 	if err != nil {
 		return err
@@ -423,20 +437,6 @@ func (o *policyOp) CheckRollback(entry *JournalEntry, later []*JournalEntry) err
 	now, err := o.read()
 	if err != nil {
 		return err
-	}
-	if now == before {
-		return nil
-	}
-	// A later grant can put the same document back, so the hash alone does not
-	// show whose policy this is.
-	for _, other := range later {
-		var p policyParams
-		if other.Action != ActionSensorPolicyApply && other.Action != ActionSensorPolicyRemove {
-			continue
-		}
-		if json.Unmarshal(other.Parameters, &p) != nil || p.PolicyName == o.name {
-			return refuse("a later grant changed %s on this node; nothing was rolled back", o.name)
-		}
 	}
 	applied := policySnapshot{Present: !o.t.Remove}
 	if applied.Present {
