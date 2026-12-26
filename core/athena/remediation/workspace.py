@@ -712,7 +712,10 @@ def _prepare(
 
     lock_command = _lock_command(plan)
     if lock_command:
-        locked = workspace.toolchain("lock", plan, lock_command, fetch=True)
+        # `-mod=mod` is refused in a go.work workspace, and go.sum belongs to this module alone.
+        # The later steps keep the workspace, so the tests run on what the project really builds.
+        alone = {"GOWORK": "off"} if upgrade.ecosystem == GOLANG else None
+        locked = workspace.toolchain("lock", plan, lock_command, fetch=True, extra_env=alone)
         if not locked.ok:
             return _block(
                 outcome,
