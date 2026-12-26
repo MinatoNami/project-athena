@@ -156,12 +156,19 @@ def enrol_token_status(
     "/enrol", status_code=status.HTTP_201_CREATED, dependencies=[Depends(node_enrol_rate_limit)]
 )
 def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) -> dict[str, Any]:
+    # Locked before any other row, so a second submission of the token waits here and then
+    # sees it consumed. Nothing else locks token rows, so no lock cycle can include one.
     row = session.execute(
-        select(NodeEnrolmentToken).where(NodeEnrolmentToken.token_hash == _hash(body.token))
+        select(NodeEnrolmentToken)
+        .where(NodeEnrolmentToken.token_hash == _hash(body.token))
+        .with_for_update()
     ).scalar_one_or_none()
 
     now = datetime.now(UTC)
     if row is None or row.consumed_at is not None or row.expires_at < now:
+        # The audit write below needs a second connection. Give this one and the row lock
+        # back first, or queued submissions of one token could hold the whole pool.
+        session.rollback()
         record_isolated(
             actor="anonymous",
             action="NODE_ENROLMENT_REJECTED",

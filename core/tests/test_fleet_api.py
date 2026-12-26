@@ -4,13 +4,16 @@ import base64
 import hashlib
 import json
 import secrets
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 
 from athena.api import auth as A
 from athena.db.models import (
@@ -88,7 +91,20 @@ def _signed_in(app, session, role, *, step_up=False):
     return client
 
 
-def _enrol(app, session, *, tier="production", token=None):
+def _enrol_request(token, key, hostname, machine_id=None):
+    public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    return {
+        "token": token,
+        "public_key": base64.b64encode(public).decode(),
+        "hostname": hostname,
+        "machine_id": machine_id or uuid.uuid4().hex,
+        "platform": "linux",
+        "arch": "amd64",
+        "agent_version": "0.1.0",
+    }
+
+
+def _enrol(app, session, *, tier="production", token=None, machine_id=None):
     if token is None:
         token = secrets.token_urlsafe(32)
         session.add(
@@ -101,19 +117,9 @@ def _enrol(app, session, *, tier="production", token=None):
         )
         session.commit()
     key = Ed25519PrivateKey.generate()
-    public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     hostname = f"fleet-{uuid.uuid4().hex[:10]}"
     response = _client(app).post(
-        "/api/v1/nodes/enrol",
-        json={
-            "token": token,
-            "public_key": base64.b64encode(public).decode(),
-            "hostname": hostname,
-            "machine_id": uuid.uuid4().hex,
-            "platform": "linux",
-            "arch": "amd64",
-            "agent_version": "0.1.0",
-        },
+        "/api/v1/nodes/enrol", json=_enrol_request(token, key, hostname, machine_id)
     )
     assert response.status_code == 201, response.text
     return uuid.UUID(response.json()["node_id"]), key, hostname
@@ -476,6 +482,146 @@ def test_interleaved_enrolments_are_reported_against_their_own_token(app, sessio
     first_node, _key, first_host = _enrol(app, session, token=first["token"])
     assert lookup(first)["consumed_by_node"] == {"id": str(first_node), "display_name": first_host}
     assert lookup(second)["consumed_by_node"]["id"] == str(second_node)
+
+
+class _PausedEnrolments:
+    """Holds every enrolment open after it has accepted its token and written its asset."""
+
+    def __init__(self, monkeypatch):
+        from athena.inventory import service
+
+        self.arrived = threading.Semaphore(0)
+        self.release = threading.Event()
+        register = service.register_asset
+
+        def paused(session, **kwargs):
+            result = register(session, **kwargs)
+            session.flush()
+            self.arrived.release()
+            assert self.release.wait(30)
+            return result
+
+        monkeypatch.setattr(service, "register_asset", paused)
+
+    def wait_for_arrival_or_block(self, session) -> str:
+        """Whether the next request got into the open section or is queued on a row lock."""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if self.arrived.acquire(timeout=0.05):
+                return "arrived"
+            blocked = session.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0"
+                )
+            ).scalar_one()
+            session.rollback()
+            if blocked:
+                return "blocked"
+        raise AssertionError("the request neither reached the open section nor blocked")
+
+
+def _mint(admin):
+    response = admin.post("/api/v1/nodes/enrol-token", json={"tier": "production"})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _submit(app, token, hostname, machine_id=None):
+    return _client(app).post(
+        "/api/v1/nodes/enrol",
+        json=_enrol_request(token, Ed25519PrivateKey.generate(), hostname, machine_id),
+    )
+
+
+def _nodes_named(session, hostnames):
+    session.rollback()
+    return session.execute(select(Node).where(Node.display_name.in_(hostnames))).scalars().all()
+
+
+def test_two_concurrent_enrolments_with_one_token_create_one_node(app, session, monkeypatch):
+    admin = _signed_in(app, session, "admin", step_up=True)
+    minted = _mint(admin)
+    hostnames = [f"race-{uuid.uuid4().hex[:10]}" for _ in range(2)]
+    paused = _PausedEnrolments(monkeypatch)
+
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            winner = pool.submit(_submit, app, minted["token"], hostnames[0])
+            assert paused.arrived.acquire(timeout=20)
+            loser = pool.submit(_submit, app, minted["token"], hostnames[1])
+            outcome = paused.wait_for_arrival_or_block(session)
+        finally:
+            paused.release.set()
+        won, lost = winner.result(30), loser.result(30)
+
+    assert (won.status_code, lost.status_code) == (201, 403), outcome
+    assert lost.json()["detail"] == "Invalid or expired enrolment token"
+    assert outcome == "blocked"
+    nodes = _nodes_named(session, hostnames)
+    assert [str(n.id) for n in nodes] == [won.json()["node_id"]]
+    status = admin.get(f"/api/v1/nodes/enrol-token/{minted['id']}").json()
+    assert status["consumed_by_node"] == {
+        "id": won.json()["node_id"], "display_name": hostnames[0],
+    }
+    rejected = session.execute(
+        select(func.count()).select_from(AuditEvent).where(
+            AuditEvent.action == "NODE_ENROLMENT_REJECTED",
+            AuditEvent.detail["hostname"].astext == hostnames[1],
+        )
+    ).scalar_one()
+    assert rejected == 1
+
+
+def test_a_burst_on_one_token_is_refused_without_exhausting_the_connection_pool(app, session):
+    """More submissions than the pool has connections: each refusal needs a second one for
+    its audit record, so it must not hold the token's lock while it waits."""
+    from athena.db.base import get_engine
+
+    pool_limit = get_engine().pool.size() + get_engine().pool._max_overflow
+    minted = _mint(_signed_in(app, session, "admin", step_up=True))
+    hostnames = [f"burst-{uuid.uuid4().hex[:10]}" for _ in range(pool_limit + 5)]
+    with ThreadPoolExecutor(len(hostnames)) as pool:
+        # Hold the token until the whole pool is queued behind it.
+        session.execute(
+            select(NodeEnrolmentToken.id)
+            .where(NodeEnrolmentToken.id == uuid.UUID(minted["id"]))
+            .with_for_update()
+        )
+        futures = [pool.submit(_submit, app, minted["token"], h) for h in hostnames]
+        try:
+            deadline = time.monotonic() + 20
+            while get_engine().pool.checkedout() < pool_limit:
+                assert time.monotonic() < deadline, "the pool never filled"
+                time.sleep(0.02)
+        finally:
+            session.rollback()
+        codes = sorted(f.result(60).status_code for f in futures)
+
+    assert codes == [201] + [403] * (len(hostnames) - 1)
+    assert len(_nodes_named(session, hostnames)) == 1
+
+
+def test_re_enrolment_and_revocation_of_the_old_node_do_not_deadlock(app, session, monkeypatch):
+    admin = _signed_in(app, session, "admin", step_up=True)
+    machine_id = uuid.uuid4().hex
+    old_id, _key, _hostname = _enrol(app, session, machine_id=machine_id)
+    minted = _mint(admin)
+    hostname = f"again-{uuid.uuid4().hex[:10]}"
+    paused = _PausedEnrolments(monkeypatch)
+
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            enrolling = pool.submit(_submit, app, minted["token"], hostname, machine_id)
+            assert paused.arrived.acquire(timeout=20)
+            revoking = pool.submit(admin.delete, f"/api/v1/nodes/{old_id}")
+            assert paused.wait_for_arrival_or_block(session) == "blocked"
+        finally:
+            paused.release.set()
+        enrolled, revoked = enrolling.result(30), revoking.result(30)
+
+    assert (enrolled.status_code, revoked.status_code) == (201, 200)
+    assert [str(n.id) for n in _nodes_named(session, [hostname])] == [enrolled.json()["node_id"]]
 
 
 def test_enrol_token_status_is_for_admins_and_unknown_ids_are_404(app, session):
