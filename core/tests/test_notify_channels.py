@@ -133,7 +133,9 @@ def test_the_secret_is_sealed_at_rest(session):
     assert outbound._open_secret(channel) == {"webhook_url": CONFIGS["slack"]["webhook_url"]}
 
 
-def test_dispatch_fans_out_to_enabled_channels_that_want_the_urgency(session):
+def test_dispatch_fans_out_to_enabled_channels_that_want_the_urgency(session, monkeypatch):
+    # Notifications that other test modules sent count towards the window too.
+    monkeypatch.setattr(get_settings(), "notify_max_per_window", 1000, raising=False)
     loud = create_channel(
         session,
         name=f"loud-{uuid.uuid4().hex[:8]}",
