@@ -784,6 +784,7 @@ class InvestigationRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    consumed_evidence_ids: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
     reused: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 

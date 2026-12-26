@@ -647,6 +647,52 @@ def _egress(session, at: datetime, host: str) -> None:
     )
 
 
+def test_late_history_is_learned_before_a_newer_hour_is_judged(session, clean):
+    epoch = _epoch()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3), pause=True)
+    hours = [epoch - i * BUCKET for i in range(1, 41)]
+    for hour in hours:
+        _egress(session, hour + timedelta(minutes=5), "llm.internal")
+    session.commit()
+    first = run(session, now=epoch + timedelta(minutes=1), config=config)
+    session.commit()
+    assert first["drift"] == 0
+
+    for hour in hours:
+        for _ in range(19):
+            _egress(session, hour + timedelta(minutes=10), "llm.internal")
+    for _ in range(20):
+        _egress(session, epoch + timedelta(minutes=5), "llm.internal")
+    session.commit()
+    second = run(session, now=epoch + timedelta(hours=1, minutes=1), config=config)
+    session.commit()
+
+    assert second["reconciled"] == 40 and second["evaluated"] == 1
+    assert second["drift"] == 0
+    assert halt_state(session).halted is False
+
+
+def test_a_late_destination_is_reported_for_the_hour_it_was_first_used(session, clean):
+    epoch = _epoch()
+    config = WatchConfig(min_samples=24, lookback=timedelta(hours=3))
+    _egress(session, epoch - timedelta(minutes=30), "llm.internal")
+    session.commit()
+    run(session, now=epoch + timedelta(minutes=1), config=config)
+    session.commit()
+
+    _egress(session, epoch - timedelta(minutes=20), "late.example")
+    _egress(session, epoch + timedelta(minutes=5), "late.example")
+    session.commit()
+    result = run(session, now=epoch + timedelta(hours=1, minutes=1), config=config)
+    session.commit()
+
+    assert result["drift"] == 1
+    drift = session.execute(
+        text("SELECT bucket_start FROM selfwatch_drift WHERE kind = :k"), {"k": NEW_DESTINATION}
+    ).scalar_one()
+    assert drift == epoch - BUCKET
+
+
 @pytest.mark.parametrize("hours_back", [1, 3, 200])
 def test_a_record_committed_late_into_a_seeded_bucket_alerts_once(session, clean, hours_back):
     epoch = _epoch()
