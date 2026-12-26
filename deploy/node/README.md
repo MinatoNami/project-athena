@@ -4,6 +4,14 @@
 
 The installer records how the binary was verified in `/etc/athena-node/binary-provenance`, which only root can write. Installs before this change kept it in `/var/lib/athena-node`, which the agent owns; re-running the installer moves the record and removes the old one.
 
+An install or upgrade counts as done only once the new agent, and the helper with `--with-helper`, have kept the same process for 15 seconds. They are enabled at boot only after that. Before it replaces anything, the installer copies the earlier binaries, units, drop-ins, provenance record, grant key and helper configuration to a directory that only root can read. If anything fails or is interrupted before the end:
+
+- all of them are restored together, systemd is reloaded, and each service is put back as it was: running or stopped, enabled or not. Failing to add or upgrade the helper therefore also restores the earlier agent.
+- a first install is removed, except for the `athena-node` account and an identity that was already enrolled: run the installer again without `--token`.
+- if the restore itself fails, the installer says so and keeps the copies in `/etc/athena-node/previous-install.*`, where `original-paths` lists where each belongs. Delete that directory once the host is repaired.
+
+A power loss or `kill -9` cannot be handled this way. It leaves the same directory behind to restore from by hand.
+
 ## Collectors
 
 | Capability | What it reads | Notes |
@@ -73,7 +81,7 @@ sudo ./install-node.sh --core https://athena.example --token <token> \
 - Each release publishes `athena-helper-linux-amd64` and `athena-helper-linux-arm64` with their `.sigstore.json` bundles, signed by the same release identity as the agent. Keep the bundle next to the binary, or pass `--helper-bundle`.
 - The installer stages and checks both binaries, the grant key and the helper configuration before it changes the host. On a first enrolment, the check that the grant key differs from the node-task key runs once core has returned that key, and still before any helper file is installed.
 - `--grant-public-key` is the **signer's grant public key** (raw 32 bytes or base64). The helper refuses to start if it equals the node-task key core signs tasks with.
-- `--helper-actions` limits which actions the helper accepts; without it every action below is enabled. The list is written to `/etc/athena-helper/helper.json`.
+- `--helper-actions` limits which actions the helper accepts; without it every action below is enabled. The list is written to `/etc/athena-helper/helper.json`, which every successful run with `--with-helper` replaces: add `protected_hosts` and other settings of your own again afterwards.
 - The helper has its own unit (`athena-helper.service`), runs as root with a reduced capability bounding set, and listens only on `/run/athena-helper/helper.sock` (mode 0660, group `athena-node`). It has no shell and runs only allowlisted absolute binaries with fixed arguments.
 
 | Action | What the helper does | Refuses | Inverse |
