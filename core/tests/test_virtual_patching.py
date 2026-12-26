@@ -16,6 +16,7 @@ from athena.approvals.records import load_change_record
 from athena.approvals.sensor_plans import POLICY_APPLY, POLICY_REMOVE
 from athena.audit import record
 from athena.db.models import RuntimePolicy
+from athena.runtime import deployments
 from athena.runtime import tetragon as t
 from athena.runtime.deployments import node_states, record_deployments
 from athena.runtime.enforcement import (
@@ -411,6 +412,85 @@ def test_a_new_version_replaces_a_deployed_one_only_when_it_names_it(engine, peo
     assert _status(engine, first["id"]) == "removed"
     nothing = _request(operator, early["id"], node, replaces=enforced["content_hash"])
     assert nothing.status_code == 409 and "to replace" in nothing.text
+
+
+def _raw_event(engine, detail: dict, *, action="CHANGE_APPLIED", subject=None) -> None:
+    with Session(engine) as s:
+        record(
+            s,
+            actor="executor",
+            action=action,
+            subject=subject or f"change_record:{uuid.uuid4()}",
+            detail={"action": POLICY_APPLY, **detail},
+        )
+        s.commit()
+
+
+def _drain(engine) -> None:
+    while any(_sweep(engine).values()):
+        pass
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"result": "rolled_back", "record_state": "rolled_back"},
+        {"result": "rollback_failed", "record_state": "needs_human"},
+        {"result": "verified"},
+        {"result": "verified", "observation": None},
+        {"result": "verified", "observation": "text"},
+    ],
+)
+def test_a_batch_of_applies_that_deployed_nothing_does_not_hide_a_deployment(
+    engine, people, node, monkeypatch, detail
+):
+    _drain(engine)
+    monkeypatch.setattr(deployments, "BATCH", 3)
+    for _ in range(3):
+        _raw_event(engine, detail)
+    operator = _client(people["operator"][1])
+    policy_id = _validated(operator, _unique("vp"), "/etc/shadow")["id"]
+    _deploy(engine, operator, policy_id, node)
+    assert _status(engine, policy_id) == "observing"
+
+
+def test_events_that_name_no_policy_are_marked_once_and_do_not_block(
+    engine, people, node, monkeypatch
+):
+    _drain(engine)
+    monkeypatch.setattr(deployments, "BATCH", 4)
+    unknown = {"policy_id": str(uuid.uuid4()), "target": f"node:{node}"}
+    _raw_event(engine, {"result": "verified", "observation": {}})
+    _raw_event(engine, {"result": "verified", "observation": unknown})
+    _raw_event(engine, {"result": "verified", "observation": {**unknown, "target": "x"}})
+    _raw_event(engine, {"result": "rolled_back"}, action="CHANGE_ROLLED_BACK")
+    operator = _client(people["operator"][1])
+    policy_id = _validated(operator, _unique("vp"), "/etc/shadow")["id"]
+    change = _change(engine, _request(operator, policy_id, node).json())
+    _applied(engine, change)
+    assert _sweep(engine) == {"recorded": 0, "skipped": 4}
+    assert _sweep(engine) == {"recorded": 1, "skipped": 0}
+    assert _sweep(engine) == {"recorded": 0, "skipped": 0}
+    assert _status(engine, policy_id) == "observing"
+
+
+def test_a_refused_rollback_leaves_the_replacement_deployed(engine, people, node):
+    operator = _client(people["operator"][1])
+    name = _unique("vp")
+    first = _validated(operator, name, "/etc/shadow")
+    second = _validated(operator, name, "/etc/gshadow")
+    old = _deploy(engine, operator, first["id"], node)
+    _deploy(engine, operator, second["id"], node, replaces=old["content_hash"])
+    _raw_event(
+        engine,
+        {"result": "rollback_failed", "record_state": "needs_human"},
+        action="CHANGE_NEEDS_HUMAN",
+        subject=f"change_record:{old['id']}",
+    )
+    _sweep(engine)
+    assert (_status(engine, first["id"]), _status(engine, second["id"])) == ("removed", "observing")
+    with Session(engine) as s:
+        assert node_states(s, uuid.UUID(second["id"]))[str(node)]["state"] == "present"
 
 
 def test_a_revoked_or_unknown_node_cannot_receive_a_policy(engine, people, node):
