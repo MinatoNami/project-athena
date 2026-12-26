@@ -280,7 +280,7 @@ def screening_key(screening: Screening, value: Any) -> Any:
 
 
 ToolCall = tuple[str, tuple[tuple[str, str], ...]]
-ToolSnapshot = dict[ToolCall, dict[str, Any]]
+ToolSnapshot = dict[ToolCall, dict[str, Any] | ToolError]
 
 
 def tool_call_key(name: str, arguments: dict[str, str]) -> ToolCall:
@@ -305,13 +305,24 @@ def snapshot_tools(
         for size in range(len(optional) + 1):
             for chosen in combinations(optional, size):
                 arguments = {key: ids[key] for key in (*required, *chosen)}
-                answers[tool_call_key(name, arguments)] = call_tool(session, name, arguments)
+                key = tool_call_key(name, arguments)
+                try:
+                    # A failed statement must not take the rest of the load down with it.
+                    with session.begin_nested():
+                        answers[key] = call_tool(session, name, arguments)
+                except ToolError as exc:
+                    log.warning("investigation.tool_failed", tool=name, error=str(exc))
+                    answers[key] = exc
     return answers
 
 
 def snapshot_screening(answers: ToolSnapshot, *, asset_id: Any) -> list[Any]:
     keyed = []
     for (name, arguments), answer in sorted(answers.items(), key=lambda item: item[0]):
+        if isinstance(answer, ToolError):
+            failure = {"failed": str(answer), "asset": str(asset_id)}
+            keyed.append([name, sorted(dict(arguments)), failure])
+            continue
         value = str(asset_id) if "asset_id" in dict(arguments) else answer
         key = screening_key(screen({name: answer}, source=f"tool:{name}"), value)
         if key != "clean":
@@ -329,6 +340,8 @@ def answer_tool(
 ) -> dict[str, Any]:
     if snapshot is not None:
         answer = snapshot.get(tool_call_key(name, arguments))
+        if isinstance(answer, ToolError):
+            raise answer
         if answer is not None:
             return answer
     answer = call_tool(session, name, arguments)

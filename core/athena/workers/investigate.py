@@ -52,6 +52,7 @@ from athena.investigation.sources import (
     UNKNOWN,
     outcome,
 )
+from athena.investigation.tools import ToolError
 from athena.investigation.verdict import Signal, Verdict
 from athena.llm.screen import screen
 from athena.queue import publish
@@ -696,6 +697,8 @@ def system_facts(
     reachability = answers[
         tool_call_key("get_reachability", {**finding, "component_id": component_id})
     ]
+    if isinstance(reachability, ToolError):
+        raise reachability
     return {
         "tool_text": snapshot_screening(answers, asset_id=asset_id),
         "reachability": reachability["status"],

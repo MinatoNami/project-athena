@@ -9,9 +9,10 @@ from sqlalchemy import func, select, text
 from athena.db.models import Asset, Finding, IndicatorMatch
 from athena.detection import service as detection
 from athena.intel.indicators import build, sync_record
-from athena.investigation import store_sources
+from athena.investigation import loop, store_sources
 from athena.investigation.sources import FOUND, NOT_FOUND, UNKNOWN, outcome
 from athena.investigation.store_sources import IntelIndicatorSource, TelemetryEventSource
+from athena.investigation.tools import call_tool
 from tests.detection_fixtures import zeek_dns
 from tests.test_detection_worker import ingest, shadow
 
@@ -126,6 +127,34 @@ def test_flagged_events_are_screened_and_found(session, moment):
     assert all("screen" in e for e in answer["events"] + answer["observed"])
     assert answer["observed"]
     assert outcome(answer, key="events") == FOUND
+
+
+def test_the_tool_snapshot_holds_the_real_indicator_and_event_answers(session, moment):
+    asset = _asset(session)
+    domain = _sighting(session, moment, asset)
+    node = f"ss-{uuid.uuid4().hex[:8]}"
+    detection.run_batch(
+        session, ingest(session, [shadow(node, moment)], asset_id=asset.id, now=moment)
+    )
+    vulnerability_id = "CVE-2099-1"
+    snapshot = loop.snapshot_tools(
+        session,
+        asset_id=asset.id,
+        component_id=uuid.uuid4(),
+        vulnerability_id=vulnerability_id,
+    )
+    by_asset = {"asset_id": str(asset.id)}
+    scoped = {**by_asset, "vulnerability_id": vulnerability_id}
+
+    indicators = snapshot[loop.tool_call_key("lookup_indicator", scoped)]
+    assert [s["value"] for s in indicators["sightings"]] == [domain]
+    assert indicators == call_tool(session, "lookup_indicator", scoped)
+    for arguments in (by_asset, scoped):
+        events = snapshot[loop.tool_call_key("query_events", arguments)]
+        live = call_tool(session, "query_events", arguments)
+        assert events["events"] and events["observed"]
+        assert (events["events"], events["observed"]) == (live["events"], live["observed"])
+        assert outcome(events, key="events") == FOUND
 
 
 def test_a_suppressed_detection_is_not_a_flagged_event(session, moment):
