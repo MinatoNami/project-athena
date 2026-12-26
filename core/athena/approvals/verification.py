@@ -12,12 +12,13 @@ from sqlalchemy.orm import Session
 
 from athena.audit import record
 from athena.config import get_settings
-from athena.db.models import VULNERABILITY, Asset, Evidence, Finding
+from athena.db.models import VULNERABILITY, Asset, Component, Evidence, Finding
 from athena.findings.kinds import CLOSED_STATES
 from athena.inventory.service import SCAN_TAG
 from athena.notify.approvals import notify_change
 from athena.notify.message import VERIFY_FAILED_KIND
 from athena.queue import enqueue, publish
+from athena.remediation.upgrade import GOLANG
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
 
 ACTOR = "system:verify"
@@ -294,13 +295,24 @@ def _covers_merge(run: Any, scan: Any) -> bool:
     return bool(scan.commit) and scan.commit in (run.merge_commit, run.covering_commit)
 
 
+def _build_unchecked(session: Session, run: Any, finding: Finding, scan: Any) -> bool:
+    """A scan reads go.mod files, not the go.work that can override them, so ask about that."""
+    if finding.kind != VULNERABILITY or scan.commit == run.covering_commit:
+        return False
+    component = session.get(Component, finding.component_id)
+    return component is not None and (component.ecosystem or "").lower() == GOLANG
+
+
 def _judge(session: Session, run: Any, finding: Finding) -> tuple[bool | None, Any | None]:
     observed, scan = _observed(session, run, finding)
     if observed is None or not run.awaits_merge:
         return observed, scan
     if run.merge_observed_at is None:
         return None, None
-    if run.scan_kind == "scan.repository" and not _covers_merge(run, scan):
+    if run.scan_kind == "scan.repository" and (
+        not _covers_merge(run, scan)
+        or (observed is False and _build_unchecked(session, run, finding, scan))
+    ):
         if scan.commit and scan.commit != run.checked_commit:
             _request_observation(session, run.id, commit=scan.commit)
         return None, None
@@ -394,7 +406,9 @@ def complete_verifications(session: Session) -> list[dict[str, Any]]:
         else:
             reason = "no complete rescan observed the finding before the deadline"
             if run.awaits_merge and run.merge_observed_at is None:
-                reason = f"{UNMERGED}: {run.merge_note}" if run.merge_note else UNMERGED
+                reason = UNMERGED
+            if run.awaits_merge and run.merge_note:
+                reason = f"{reason}: {run.merge_note}"
             finished.append(_reopen(session, run, finding, None, INCONCLUSIVE, reason))
     return finished
 

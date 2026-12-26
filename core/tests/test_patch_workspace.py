@@ -412,6 +412,21 @@ def test_go_module_requirement_is_upgraded_with_its_checksums(monkeypatch, work,
     assert test.image == get_settings().golang_image
 
 
+def test_a_go_workspace_is_locked_alone_but_tested_as_a_workspace(monkeypatch, work, tmp_path):
+    repo = make_repo(
+        tmp_path / "fixture-go",
+        {"go.work": "go 1.27\n\nuse ./app\n", "app/go.mod": GO_MOD, "app/go.sum": GO_SUM},
+    )
+    sandbox = install(monkeypatch, FakeSandbox(work, repo))
+    sandbox.on("go", "list", handler=go_list)
+    sandbox.on("go", "test", handler=lambda s, w: ok("ok  \texample.com/app\t0.01s\n"))
+    outcome = ws.prepare_workspace(target(XNET))
+
+    assert outcome.status == ws.PROPOSED, outcome.reason
+    assert sandbox.step("go", "list").env["GOWORK"] == "off"
+    assert "GOWORK" not in sandbox.step("go", "test").env
+
+
 def test_go_tests_with_no_test_files_are_not_proposed(monkeypatch, work, tmp_path):
     repo = make_repo(tmp_path / "fixture-go", {"go.mod": GO_MOD, "go.sum": GO_SUM})
     sandbox = install(monkeypatch, FakeSandbox(work, repo))
