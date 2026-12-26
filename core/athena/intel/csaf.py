@@ -3,7 +3,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import hmac
-import io
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -22,6 +21,8 @@ SOURCE = "csaf"
 SUPPORTED_VERSIONS = {"2.0", "2.1"}
 WITHDRAWN_CATEGORIES = {"csaf_withdrawn", "csaf_superseded"}
 PUBLIC_TLP = {"WHITE", "CLEAR"}
+RESTRICTED_TLP = {"UNLABELED", "GREEN", "AMBER", "AMBER+STRICT", "RED"}
+COMPANION_SUFFIXES = (".sha256", ".sha512", ".asc")
 FIXED_STATUSES = ("fixed", "first_fixed")
 AFFECTED_STATUSES = ("known_affected", "first_affected", "last_affected")
 
@@ -162,16 +163,48 @@ def security_txt_urls(body: str) -> list[str]:
     return urls
 
 
+def _rolie_feeds(distribution: Any) -> list[Any] | None:
+    """The feed list of a ROLIE distribution, or None when it does not hold one."""
+    rolie = distribution.get("rolie") if isinstance(distribution, dict) else None
+    feeds = rolie.get("feeds") if isinstance(rolie, dict) else None
+    return feeds if isinstance(feeds, list) else None
+
+
+def _feed_label(feed: dict[str, Any]) -> str:
+    return str(feed.get("tlp_label") or "").upper()
+
+
 def public_rolie_feeds(metadata: dict[str, Any]) -> list[str]:
-    feeds = []
+    return [
+        feed["url"]
+        for distribution in metadata.get("distributions") or []
+        for feed in _rolie_feeds(distribution) or []
+        if isinstance(feed, dict)
+        and _feed_label(feed) in PUBLIC_TLP
+        and isinstance(feed.get("url"), str)
+    ]
+
+
+def distributions_understood(metadata: dict[str, Any]) -> bool:
+    """Whether every distribution names a listing that is either read or knowingly not public."""
     for distribution in metadata.get("distributions") or []:
-        rolie = (distribution or {}).get("rolie") or {}
-        for feed in rolie.get("feeds") or []:
-            label = str((feed or {}).get("tlp_label") or "").upper()
-            url = (feed or {}).get("url")
-            if label in PUBLIC_TLP and isinstance(url, str):
-                feeds.append(url)
-    return feeds
+        if not isinstance(distribution, dict):
+            return False
+        if not ({"directory_url", "rolie"} & set(distribution)):
+            return False
+        if "directory_url" in distribution and not isinstance(distribution["directory_url"], str):
+            return False
+        if "rolie" not in distribution:
+            continue
+        feeds = _rolie_feeds(distribution)
+        if feeds is None:
+            return False
+        for feed in feeds:
+            if not isinstance(feed, dict) or not isinstance(feed.get("url"), str):
+                return False
+            if _feed_label(feed) not in PUBLIC_TLP | RESTRICTED_TLP:
+                return False
+    return True
 
 
 def directory_urls(metadata: dict[str, Any]) -> list[str]:
@@ -183,25 +216,32 @@ def directory_urls(metadata: dict[str, Any]) -> list[str]:
 
 
 def rolie_entries(feed: dict[str, Any], feed_url: str) -> list[IndexEntry]:
-    entries = []
-    for entry in (feed.get("feed") or {}).get("entry") or []:
+    return rolie_listing(feed, feed_url)[0]
+
+
+def rolie_listing(feed: dict[str, Any], feed_url: str) -> tuple[list[IndexEntry], bool]:
+    entries: list[IndexEntry] = []
+    envelope = feed.get("feed")
+    rows = envelope.get("entry") if isinstance(envelope, dict) else None
+    if not isinstance(rows, list):
+        return entries, False
+    complete = not _has_next_page(envelope)
+    for entry in rows:
         if not isinstance(entry, dict):
+            complete = False
             continue
         updated = parse_time(entry.get("updated"))
-        href = (entry.get("content") or {}).get("src")
+        content = entry.get("content")
+        href = content.get("src") if isinstance(content, dict) else None
         if not href:
             href = next(
-                (
-                    link.get("href")
-                    for link in entry.get("link") or []
-                    if isinstance(link, dict) and link.get("rel") == "self"
-                ),
-                None,
+                (link.get("href") for link in _link_rows(entry) if link.get("rel") == "self"), None
             )
-        if updated is None or not isinstance(href, str):
+        if updated is None or not isinstance(href, str) or not href.strip():
+            complete = False
             continue
-        url = urljoin(feed_url, href)
-        if same_host(url, feed_url):
+        url = _absolute(feed_url, href)
+        if url and same_host(url, feed_url) and urlsplit(url).path.endswith(".json"):
             entries.append(
                 IndexEntry(
                     updated=updated,
@@ -210,18 +250,36 @@ def rolie_entries(feed: dict[str, Any], feed_url: str) -> list[IndexEntry]:
                     signature=next(iter(_links(entry, "signature", feed_url)), None),
                 )
             )
-    return entries
+        else:
+            complete = False
+    return entries, complete
+
+
+def _absolute(base: str, reference: str) -> str | None:
+    try:
+        url = urljoin(base, reference.strip())
+        urlsplit(url)
+    except ValueError:
+        return None
+    return url
+
+
+def _link_rows(holder: dict[str, Any]) -> list[dict[str, Any]]:
+    links = holder.get("link")
+    return [link for link in links if isinstance(link, dict)] if isinstance(links, list) else []
+
+
+def _has_next_page(envelope: dict[str, Any]) -> bool:
+    return any(link.get("rel") == "next" for link in _link_rows(envelope))
 
 
 def _links(entry: dict[str, Any], rel: str, feed_url: str) -> list[str]:
     found = []
-    for link in entry.get("link") or []:
-        if not isinstance(link, dict) or link.get("rel") != rel:
-            continue
+    for link in _link_rows(entry):
         href = link.get("href")
-        if isinstance(href, str):
-            url = urljoin(feed_url, href)
-            if same_host(url, feed_url):
+        if link.get("rel") == rel and isinstance(href, str):
+            url = _absolute(feed_url, href)
+            if url and same_host(url, feed_url):
                 found.append(url)
     return found
 
@@ -283,19 +341,38 @@ def url_stem(url: str) -> str:
 
 
 def changes_entries(body: str, directory_url: str) -> list[IndexEntry]:
+    return changes_listing(body, directory_url)[0]
+
+
+def changes_listing(body: str, directory_url: str) -> tuple[list[IndexEntry], bool]:
+    """Parse changes.csv; the flag is False when a row that may name a document was dropped.
+
+    Rows are parsed one line at a time, so a stray quote costs its own row, not the rest. A body
+    with no rows has nothing to show it is a listing, so it is never complete.
+    """
     base = directory_url if directory_url.endswith("/") else directory_url + "/"
     entries = []
-    for row in csv.reader(io.StringIO(body)):
-        if len(row) < 2:
+    lines = [line for line in body.splitlines() if line.strip()]
+    complete = bool(lines)
+    for line in lines:
+        try:
+            row = next(csv.reader([line], strict=True))
+        except csv.Error:
+            complete = False
             continue
-        updated = parse_time(row[1])
         path = row[0].strip()
-        if updated is None or not path.endswith(".json"):
+        if path.endswith(COMPANION_SUFFIXES):
             continue
-        url = urljoin(base, path)
-        if same_host(url, base) and url.startswith(base):
+        updated = parse_time(row[1]) if len(row) > 1 else None
+        if updated is None or not path.endswith(".json"):
+            complete = False
+            continue
+        url = _absolute(base, path)
+        if url and same_host(url, base) and url.startswith(base):
             entries.append(IndexEntry(updated=updated, url=url))
-    return entries
+        else:
+            complete = False
+    return entries, complete
 
 
 def merge_index(entries: list[IndexEntry]) -> list[IndexEntry]:
@@ -743,7 +820,12 @@ def _retraction(vulnerability_id: str, parsed: ParsedDocument) -> NormalisedAdvi
 
 
 def ingest(session: Session, document: dict[str, Any]) -> tuple[str, dict[str, str]]:
-    parsed = parse(document)
+    try:
+        parsed = parse(document)
+    except CsafError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise CsafError(f"malformed CSAF document: {type(exc).__name__}: {exc}"[:300]) from exc
     previous = recorded_vulnerabilities(session, parsed.source_record)
     outcomes: dict[str, str] = {}
     for advisory in parsed.advisories:

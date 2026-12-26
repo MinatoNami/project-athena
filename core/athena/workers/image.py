@@ -130,7 +130,7 @@ def _scan_layers(asset_id: str, reference: str) -> None:
             stats["extraction"] = {
                 key: tree.summary.get(key)
                 for key in ("layers", "files", "bytes", "symlinks", "special", "whiteouts",
-                            "archive_bytes")
+                            "replaced", "archive_bytes")
             }
             if tree.summary.get("refused"):
                 stats["refused"] = tree.summary["refused"][:10]

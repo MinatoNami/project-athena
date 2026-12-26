@@ -36,7 +36,40 @@ export function changeLabel(change: string | null | undefined): string {
   return (change && CHANGE_LABELS[change]) || 'Changed'
 }
 
-const FIELD_LABELS: Record<string, string> = {
+export interface ReviewedFile {
+  file_type: string
+  sha256?: string
+  mode?: number
+  uid?: number
+  gid?: number
+}
+
+// The state the operator is shown, in the shape the accept request echoes back so the
+// server can refuse it when the file has moved on. Null when there is nothing to review.
+export function reviewedState(
+  observed: Record<string, unknown> | null | undefined,
+): ReviewedFile | null {
+  if (!observed || typeof observed.file_type !== 'string') return null
+  const state: ReviewedFile = { file_type: observed.file_type }
+  if (typeof observed.sha256 === 'string') state.sha256 = observed.sha256
+  for (const key of ['mode', 'uid', 'gid'] as const) {
+    const value = observed[key]
+    if (typeof value === 'number') state[key] = value
+  }
+  return state
+}
+
+// The review a request was started for. Starting, cancelling or replacing a review issues a
+// new ticket, so a request that was waiting on step-up can tell it no longer applies.
+export function reviewTickets() {
+  let current = 0
+  return {
+    issue: () => ++current,
+    live: (ticket: number) => ticket === current,
+  }
+}
+
+const FIELD_LABELS:Record<string, string> = {
   sha256: 'content',
   mode: 'permissions',
   uid: 'owner',

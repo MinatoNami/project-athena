@@ -327,11 +327,14 @@ def file_integrity(
         if file_type not in FILE_TYPES:
             raise Malformed("type")
         missing = file_type == "missing"
+        digest = _sha(item.get("sha256"))
         hash_error = _text(item.get("hash_error"), 200)
+        if file_type == "file" and digest is None and not hash_error:
+            hash_error = "no hash was reported"
         return {
             "path": _path(item.get("path")),
             "file_type": file_type,
-            "sha256": _sha(item.get("sha256")),
+            "sha256": digest,
             "size": None if missing else _int(item.get("size", 0), low=0, high=2**62),
             "mode": None if missing else _int(item.get("mode", 0), low=0, high=0o7777),
             "uid": None if missing else _int(item.get("uid", -1), low=-1, high=2**32),
@@ -346,15 +349,20 @@ def file_integrity(
         not errors and not report.get("truncated") and not batch.capped and not batch.malformed
     )
     unhashed = sum(1 for r in rows if r["file_type"] == "file" and not r["sha256"])
+    integrity.lock_asset(session, asset.id)
     previous = integrity.snapshot(session, asset)
+    # Unseen rows are dropped only after evaluation, which keeps the ones it has yet to report.
     stats = _store_files(
-        session, asset=asset, run=run, category=CATEGORY_INTEGRITY, rows=rows, complete=complete
+        session, asset=asset, run=run, category=CATEGORY_INTEGRITY, rows=rows, complete=False
     )
     if complete:
         stats.update(
             integrity.evaluate(
-                session, asset=asset, node_id=node_id, rows=rows, previous=previous
+                session, asset=asset, node_id=node_id, run_id=run.id, rows=rows, previous=previous
             )
+        )
+        stats["removed"] = _drop_unseen(
+            session, HostFile, asset=asset, run_id=run.id, category=CATEGORY_INTEGRITY
         )
     return {
         **stats,
@@ -519,6 +527,8 @@ def agent_configs(
         }
         if item.get("names_capped") or len(item.get("server_names") or []) > MAX_SERVER_NAMES:
             detail["names_capped"] = True
+        if not all(isinstance(n, str) for n in item.get("server_names") or []):
+            detail["parse_error"] = "a server name was not text"
         for key in ("parse_error", "unread"):
             if value := _text(item.get(key), 200):
                 detail[key] = value
@@ -537,9 +547,13 @@ def agent_configs(
     batch = _collect(configs, MAX_AGENT_CONFIGS, parse)
     rows = _dedupe(batch.rows, "path")
     unread = [r["path"] for r in rows if "unread" in r["detail"]]
+    partial_servers = [
+        r["path"] for r in rows if "parse_error" in r["detail"] or "names_capped" in r["detail"]
+    ]
     complete = (
         not errors
         and not unread
+        and not partial_servers
         and not report.get("truncated")
         and not batch.capped
         and not batch.malformed

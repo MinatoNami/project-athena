@@ -9,8 +9,19 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from athena.aiassets.configs import AiAssetEntry
 from athena.config import Settings, get_settings
-from athena.scanners import git, misconfig, osv, sandbox, secrets, syft
+from athena.scanners import (
+    git,
+    layers,
+    mcp_scanner,
+    misconfig,
+    osv,
+    sandbox,
+    secrets,
+    syft,
+    yarax,
+)
 from athena.scanners.egress import Destination, EgressAllowlist
 from athena.scanners.egress_ledger import RunGrant
 from athena.scanners.runner_auth import (
@@ -268,14 +279,26 @@ def test_the_allow_list_covers_every_scanner_image_setting():
     assert allowed_images(SETTINGS) == configured
 
 
+def test_every_image_setting_is_known_to_the_runner():
+    pinned = {
+        name: f"registry.example/{name.replace('_', '-')}:1.0@sha256:" + "c" * 64
+        for name in Settings.model_fields
+        if name.endswith("_image")
+    }
+    configured = SETTINGS.model_copy(update=pinned)
+    for image in pinned.values():
+        assert spec_from_wire(_wire(image=image), configured).image == image
+
+
 def test_an_operator_built_mcp_scanner_image_is_accepted_only_once_configured():
     pinned = "registry.example/mcp-scanner:4.1.0@sha256:" + "c" * 64
-    with pytest.raises(SpecRefused, match="image"):
-        spec_from_wire(_wire(image=pinned), SETTINGS)
+    unset = SETTINGS.model_copy(update={"mcp_scanner_image": ""})
+    assert "" not in allowed_images(unset)
+    for image in (pinned, ""):
+        with pytest.raises(SpecRefused, match="image"):
+            spec_from_wire(_wire(image=image), unset)
     configured = SETTINGS.model_copy(update={"mcp_scanner_image": pinned})
     assert spec_from_wire(_wire(image=pinned), configured).image == pinned
-    with pytest.raises(SpecRefused, match="image"):
-        spec_from_wire(_wire(image=""), SETTINGS)
 
 
 @pytest.mark.parametrize("network", ["bridge", "host", "athena-nodechannel", "container:db", ""])
@@ -345,11 +368,17 @@ def scanner_specs(monkeypatch, tmp_path):
 
     def capture(spec):
         captured.append(spec)
-        return SandboxResult(exit_code=0, stdout="{}", stderr="")
+        return SandboxResult(exit_code=0, stdout='{"complete": true}', stderr="")
 
-    for module in (git, syft, secrets, misconfig, osv):
+    for module in (git, syft, secrets, misconfig, osv, layers, yarax, mcp_scanner):
         monkeypatch.setattr(module, "run_sandboxed", capture)
     monkeypatch.setattr(get_settings(), "work_dir", str(tmp_path), raising=False)
+    monkeypatch.setattr(
+        get_settings(),
+        "mcp_scanner_image",
+        "registry.example/mcp-scanner:4.1.0@sha256:" + "c" * 64,
+        raising=False,
+    )
     checkout, _ = git.clone("https://github.com/acme/app.git", work_volume="athena-work")
     git.remove_checkout(checkout, work_volume="athena-work")
     syft.scan_directory(checkout, work_volume="athena-work")
@@ -357,12 +386,32 @@ def scanner_specs(monkeypatch, tmp_path):
     secrets.scan(checkout, work_volume="athena-work")
     misconfig.scan(checkout, work_volume="athena-work")
     osv.scan(checkout, work_volume="athena-work", subject="repository:acme/app")
+    git.ensure_full_history(
+        "https://github.com/acme/app.git", checkout, work_volume="athena-work"
+    )
+    rules = secrets.stage_rules(str(tmp_path))
+    secrets.scan_history(checkout, work_volume="athena-work", rules=rules)
+    with layers.extracted("ghcr.io/acme/api:1.0") as tree:
+        with pytest.raises(yarax.CompileFailed):
+            yarax.compiled_rules()
+        compiled = yarax.CompiledRules("yarax-cache/a.yarc", "1.0", "0" * 64, compiled_now=False)
+        yarax.scan(tree.path_in_volume, rules=compiled)
+    mcp_scanner.scan(
+        [
+            AiAssetEntry("mcp_server", "s", ".mcp.json", "claude-code", scan_text="run"),
+            AiAssetEntry("agent_instructions", "A", "AGENTS.md", "agents-md", scan_text="text"),
+        ]
+    )
     return captured
 
 
 def test_every_scanner_in_athena_passes_the_runner_unchanged(scanner_specs):
     settings = get_settings()
-    assert len(scanner_specs) == 8
+    assert len(scanner_specs) == 17
+    built_elsewhere = {
+        settings.prowler_image, settings.node_image, settings.python_image, settings.golang_image
+    }
+    assert {spec.image for spec in scanner_specs} == allowed_images(settings) - built_elsewhere
     for spec in scanner_specs:
         assert spec_from_wire(json.loads(encode(spec_to_wire(spec, settings))), settings) == spec
 

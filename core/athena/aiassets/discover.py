@@ -68,10 +68,22 @@ def _read(path: pathlib.Path) -> tuple[bytes | None, str | None]:
     return content, None
 
 
-def candidates(root: pathlib.Path) -> tuple[list[tuple[str, tuple]], bool]:
+def candidates(
+    root: pathlib.Path, walk_errors: list[dict] | None = None
+) -> tuple[list[tuple[str, tuple]], bool]:
     found: list[tuple[str, tuple]] = []
     root_depth = len(root.parts)
-    for current, dirs, files in os.walk(root, followlinks=False):
+
+    def failed(error: OSError) -> None:
+        if walk_errors is not None:
+            filename = pathlib.Path(error.filename) if error.filename else root
+            try:
+                shown = filename.relative_to(root).as_posix()
+            except ValueError:
+                shown = "."
+            walk_errors.append({"path": shown, "reason": type(error).__name__})
+
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=failed):
         here = pathlib.Path(current)
         depth = len(here.parts) - root_depth
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and depth < MAX_DEPTH)
@@ -88,7 +100,7 @@ def candidates(root: pathlib.Path) -> tuple[list[tuple[str, tuple]], bool]:
 
 def discover(root: pathlib.Path) -> Discovery:
     discovery = Discovery()
-    found, discovery.truncated = candidates(root)
+    found, discovery.truncated = candidates(root, discovery.unread)
     for relpath, (role, kind) in found:
         content, reason = _read(root / relpath)
         if content is None:

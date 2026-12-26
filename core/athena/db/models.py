@@ -562,6 +562,7 @@ class CsafDocument(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    read_revision: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

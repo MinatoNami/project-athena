@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 import structlog
 
-from athena.intel import csaf, eol
+from athena.intel import csaf, eol, nvd
 
 log = structlog.get_logger(__name__)
 
@@ -197,6 +197,10 @@ CSAF_DNS = "https://csaf.data.security.{domain}"
 CSAF_MAX_DOCUMENT_BYTES = 32 << 20
 
 
+class DocumentError(FeedError):
+    """One document is missing or unusable, which says nothing about the rest of the provider."""
+
+
 def _csaf_get(client: httpx.Client, url: str) -> httpx.Response:
     if not csaf.is_https(url):
         raise FeedError(f"CSAF: refusing a non-https URL {url!r}")
@@ -205,9 +209,10 @@ def _csaf_get(client: httpx.Client, url: str) -> httpx.Response:
     except httpx.HTTPError as exc:
         raise FeedError(f"CSAF {url}: {exc}") from exc
     if response.status_code != 200:
-        raise FeedError(f"CSAF {url}: HTTP {response.status_code}")
+        kind = DocumentError if response.status_code in (404, 410) else FeedError
+        raise kind(f"CSAF {url}: HTTP {response.status_code}")
     if len(response.content) > CSAF_MAX_DOCUMENT_BYTES:
-        raise FeedError(f"CSAF {url}: larger than {CSAF_MAX_DOCUMENT_BYTES} bytes")
+        raise DocumentError(f"CSAF {url}: larger than {CSAF_MAX_DOCUMENT_BYTES} bytes")
     return response
 
 
@@ -219,9 +224,9 @@ def csaf_json_object(raw: bytes, url: str) -> dict[str, Any]:
     try:
         body = json.loads(raw)
     except ValueError as exc:
-        raise FeedError(f"CSAF {url}: not JSON") from exc
+        raise DocumentError(f"CSAF {url}: not JSON") from exc
     if not isinstance(body, dict):
-        raise FeedError(f"CSAF {url}: not a JSON object")
+        raise DocumentError(f"CSAF {url}: not a JSON object")
     return body
 
 
@@ -258,13 +263,25 @@ def discover_csaf_provider(client: httpx.Client, provider: str) -> tuple[str, di
 def csaf_document_index(
     client: httpx.Client, metadata: dict[str, Any]
 ) -> list[csaf.IndexEntry]:
+    return csaf_document_listing(client, metadata)[0]
+
+
+def csaf_document_listing(
+    client: httpx.Client, metadata: dict[str, Any]
+) -> tuple[list[csaf.IndexEntry], bool]:
+    """The merged index, and whether every row of every listing was understood."""
     entries: list[csaf.IndexEntry] = []
+    complete = csaf.distributions_understood(metadata)
     for directory in csaf.directory_urls(metadata):
         base = directory if directory.endswith("/") else directory + "/"
-        entries += csaf.changes_entries(_csaf_get(client, base + "changes.csv").text, base)
+        found, ok = csaf.changes_listing(_csaf_get(client, base + "changes.csv").text, base)
+        entries += found
+        complete = complete and ok
     for feed_url in csaf.public_rolie_feeds(metadata):
-        entries += csaf.rolie_entries(_csaf_json(client, feed_url), feed_url)
-    return csaf.merge_index(entries)
+        found, ok = csaf.rolie_listing(_csaf_json(client, feed_url), feed_url)
+        entries += found
+        complete = complete and ok
+    return csaf.merge_index(entries), complete
 
 
 def fetch_csaf_document(client: httpx.Client, url: str) -> dict[str, Any]:
@@ -364,13 +381,33 @@ class NvdClient:
         self, params: dict[str, str], *, page_size: int = 2000
     ) -> Iterator[dict[str, Any]]:
         start = 0
+        expected: int | None = None
+        seen: set[str] = set()
         while True:
             body = self._get({**params, "resultsPerPage": page_size, "startIndex": start})
             items = body.get("vulnerabilities") or []
-            yield body
             total = body.get("totalResults")
+            if not isinstance(items, list) or not isinstance(total, int) or isinstance(total, bool):
+                raise FeedError(f"NVD: page at {start} lacks a usable totalResults")
+            if expected is not None and total != expected:
+                raise FeedError(
+                    f"NVD: totalResults changed from {expected} to {total} at {start}"
+                )
+            expected = total
+            if body.get("startIndex", start) != start:
+                raise FeedError(f"NVD: asked for results from {start}, got another page")
+            if not items and start < total:
+                raise FeedError(f"NVD: empty page at {start} of {total} results")
+            if start + len(items) > total:
+                raise FeedError(f"NVD: more results than the reported total of {total}")
+            # A record repeated across pages means the pages shifted and another was never sent.
+            for cve_id in filter(None, map(nvd.record_id, items)):
+                if cve_id in seen:
+                    raise FeedError(f"NVD: {cve_id} repeated within a window at {start}")
+                seen.add(cve_id)
+            yield body
             start += len(items)
-            if not items or not isinstance(total, int) or start >= total:
+            if not items or start >= total:
                 return
 
 

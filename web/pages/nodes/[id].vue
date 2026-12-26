@@ -76,14 +76,33 @@ watch([q, userFilter, active, category, pendingOnly, source, missingBuildId, out
 })
 
 const accepting = ref<string | null>(null)
+const reviewed = ref<ReviewedFile | null>(null)
 const reason = ref('')
 const password = ref('')
 const totpCode = ref('')
 const confirming = ref(false)
 const acceptNote = ref<{ text: string; failed: boolean } | null>(null)
 
-function startAccept(path: string) {
-  accepting.value = path
+const tickets = reviewTickets()
+
+function cancelAccept() {
+  tickets.issue()
+  accepting.value = null
+  reviewed.value = null
+}
+
+type OpenChange = {
+  path: string
+  current?: Record<string, unknown> | null
+  observed?: Record<string, unknown> | null
+  accept_blocked?: string | null
+}
+
+function startAccept(change: OpenChange) {
+  tickets.issue()
+  accepting.value = change.path
+  // The path's state now, which may differ from what the finding first recorded.
+  reviewed.value = reviewedState(change.current ?? change.observed)
   reason.value = ''
   password.value = ''
   totpCode.value = ''
@@ -93,26 +112,45 @@ function startAccept(path: string) {
 
 async function accept() {
   if (!accepting.value) return
+  if (!reviewed.value) {
+    acceptNote.value = { text: 'This change has no observation to review; reload the page.', failed: true }
+    return
+  }
   acceptNote.value = null
+  // Fixed before any await: the form may move to another file while step-up is pending.
+  const ticket = tickets.issue()
+  const submitted = {
+    path: accepting.value,
+    reason: reason.value.trim(),
+    reviewed: reviewed.value,
+  }
   try {
     if (confirming.value) {
-      await stepUp(password.value, me.value?.mfa_enabled ? totpCode.value.trim() : undefined)
+      const code = me.value?.mfa_enabled ? totpCode.value.trim() : undefined
+      await stepUp(password.value, code)
+      if (!tickets.live(ticket)) return
       password.value = ''
       totpCode.value = ''
       confirming.value = false
     }
-    await api(`nodes/${nodeId}/files/accept`, {
-      method: 'POST',
-      body: { path: accepting.value, reason: reason.value.trim() },
-    })
-    acceptNote.value = { text: 'Accepted as the new baseline. Recorded in Activity.', failed: false }
-    accepting.value = null
+    await api(`nodes/${nodeId}/files/accept`, { method: 'POST', body: submitted })
+    if (tickets.live(ticket)) {
+      acceptNote.value = { text: 'Accepted as the new baseline. Recorded in Activity.', failed: false }
+      accepting.value = null
+      reviewed.value = null
+    }
     await Promise.all([refreshSummary(), refreshView()])
   } catch (e: any) {
+    if (!tickets.live(ticket)) return
     if (needsStepUp(e)) {
       confirming.value = true
       acceptNote.value = { text: 'Confirm your password to accept this change.', failed: true }
       return
+    }
+    if (e?.statusCode === 409 || e?.status === 409) {
+      accepting.value = null
+      reviewed.value = null
+      await Promise.all([refreshSummary(), refreshView()])
     }
     acceptNote.value = { text: e?.data?.detail || 'The change was not accepted.', failed: true }
   }
@@ -235,11 +273,24 @@ function when(at: string | null | undefined) {
               <code><UntrustedText :text="c.path" /></code>
               <span v-if="c.fields?.length" class="muted">{{ changedFields(c.fields) }}</span>
               <NuxtLink :to="`/findings/${c.finding_id}`" class="muted">finding</NuxtLink>
-              <button v-if="canAccept && accepting !== c.path" class="btn small" @click="startAccept(c.path)">
+              <button v-if="canAccept && accepting !== c.path && !c.accept_blocked" class="btn small" @click="startAccept(c)">
                 Accept as baseline
               </button>
             </div>
+            <p v-if="canAccept && c.accept_blocked" class="muted small">
+              Cannot be accepted: the last collection could not hash this file
+              (<UntrustedText :text="c.accept_blocked" />), so there is no content to review.
+            </p>
             <form v-if="accepting === c.path" class="accept" @submit.prevent="accept">
+              <p v-if="reviewed" class="muted reviewing">
+                Reviewing:
+                <template v-if="reviewed.file_type === 'missing'">the file is gone</template>
+                <template v-else>
+                  {{ reviewed.file_type }}
+                  <code>{{ shortHash(reviewed.sha256) }}</code>
+                  mode {{ fileMode(reviewed.mode) }} · uid {{ reviewed.uid ?? '—' }} · gid {{ reviewed.gid ?? '—' }}
+                </template>
+              </p>
               <label>Why is this change expected?
                 <input v-model="reason" required minlength="3" maxlength="500" type="text">
               </label>
@@ -249,8 +300,8 @@ function when(at: string | null | undefined) {
                   <input v-model="totpCode" inputmode="numeric" autocomplete="one-time-code">
                 </label>
               </template>
-              <button class="btn primary small" type="submit" :disabled="reason.trim().length < 3">Accept</button>
-              <button class="btn small" type="button" @click="accepting = null">Cancel</button>
+              <button class="btn primary small" type="submit" :disabled="reason.trim().length < 3 || !!c.accept_blocked">Accept</button>
+              <button class="btn small" type="button" @click="cancelAccept">Cancel</button>
             </form>
           </div>
         </div>
