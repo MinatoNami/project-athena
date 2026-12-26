@@ -19,6 +19,7 @@ from athena.inventory.service import ObservedComponent
 from athena.queue import claim, enqueue
 from athena.scanners import layers, osv, yarax
 from athena.scanners.git import CheckoutError
+from athena.scanners.image_identity import IdentityUnconfirmed, LocalImage
 from athena.scanners.sandbox import SandboxError, SandboxResult
 from athena.scanners.secrets import SecretScan
 from athena.scanners.startup_hooks import HookScan
@@ -151,6 +152,9 @@ def race(request, session, monkeypatch, tmp_path):
                 reason=None, summary={},
             )
 
+        local = LocalImage("sha256:" + "a1" * 32, (), "ghcr.io/acme/api:1.0", by_digest=False)
+        patch(image.image_identity, "locate", "locate", stale=local, newer=local)
+        monkeypatch.setattr(image.image_identity, "confirm_syft", lambda *_: None)
         monkeypatch.setattr(layers, "extracted", extracted)
         monkeypatch.setattr(image.syft, "image_os", lambda _: None)
         patch(image.syft, "scan_image", "syft", stale=(OK, "1"), newer=(OK, "1"))
@@ -191,9 +195,10 @@ def race(request, session, monkeypatch, tmp_path):
 
 
 def _assert_only_the_newer_scan_counts(race: Race, session) -> None:
-    # It stops at its next commit, which for the clone comes only after the first scanner.
+    # It stops at its next commit, which after these two steps comes only with the first scanner.
+    until_a_commit = {"clone": ["secrets"], "locate": ["extract", "hooks"]}
     went_on = race.reached[race.reached.index(race.lose_at) + 1 :]
-    assert went_on == (["secrets"] if race.lose_at == "clone" and race.fail_with is None else [])
+    assert went_on == ([] if race.fail_with else until_a_commit.get(race.lose_at, []))
     after = race.snapshot()
     for table in TABLES:
         assert after[table] == race.after_newer[table], table
@@ -226,7 +231,7 @@ REPOSITORY_STEPS = (
     ("race", "lose_at"),
     [
         *(("repository", step) for step in REPOSITORY_STEPS),
-        *(("image", step) for step in ("hooks", "yara", "syft")),
+        *(("image", step) for step in ("locate", "hooks", "yara", "syft")),
     ],
     indirect=["race"],
 )
@@ -246,6 +251,8 @@ SYFT_FAILED = (SandboxResult(exit_code=1, stdout="", stderr="broken"), "1")
         ("repository", "secrets", SandboxError("runner is gone")),
         ("repository", "syft", SandboxError("runner is gone")),
         ("repository", "syft", SYFT_FAILED),
+        ("image", "locate", IdentityUnconfirmed("the tag moved")),
+        ("image", "locate", SandboxError("runner is gone")),
         ("image", "extract", layers.ExtractionFailed("bad archive")),
         ("image", "syft", SandboxError("runner is gone")),
         ("image", "syft", SYFT_FAILED),

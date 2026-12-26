@@ -12,12 +12,15 @@ from sqlalchemy import select
 
 from athena.config import get_settings
 from athena.db.models import Asset, CodeFinding, ScanRun
-from athena.scanners import layer_extract, layers, yarax
+from athena.scanners import image_identity, layer_extract, layers, yarax
+from athena.scanners.image_identity import LocalImage
 from athena.scanners.sandbox import NO_NETWORK, SandboxError, SandboxResult
 from athena.workers import content_scans, image, repository
 
 MALICIOUS = b"import base64; exec(base64.b64decode('cHJpbnQoMSk='))\n"
 REFERENCE = "ghcr.io/acme/api:1.0"
+IMAGE_ID = "sha256:" + "a1" * 32
+LOCAL = LocalImage(IMAGE_ID, (), REFERENCE, by_digest=False)
 
 
 def _docker_save(layers_content: list[list[tuple[str, bytes]]]) -> bytes:
@@ -36,7 +39,7 @@ def _docker_save(layers_content: list[list[tuple[str, bytes]]]) -> bytes:
             info = tarfile.TarInfo(name)
             info.size = len(inner.getvalue())
             archive.addfile(info, io.BytesIO(inner.getvalue()))
-        body = json.dumps([{"Layers": names}]).encode()
+        body = json.dumps([{"Config": f"blobs/sha256/{'a1' * 32}", "Layers": names}]).encode()
         info = tarfile.TarInfo("manifest.json")
         info.size = len(body)
         archive.addfile(info, io.BytesIO(body))
@@ -82,7 +85,7 @@ def fake_layer_sandbox(work, monkeypatch):
 
 def test_layers_are_exported_over_the_proxy_then_extracted_offline(fake_layer_sandbox, work):
     calls, _ = fake_layer_sandbox
-    with layers.extracted(REFERENCE) as tree:
+    with layers.extracted(IMAGE_ID) as tree:
         assert tree.complete
         assert (tree.local_root / "usr/lib/x.pth").read_bytes() == MALICIOUS
         assert tree.path_in_volume == f"{tree.scratch}/rootfs"
@@ -94,17 +97,17 @@ def test_layers_are_exported_over_the_proxy_then_extracted_offline(fake_layer_sa
     assert fetch.image == extract.image == settings.layer_image
     assert fetch.egress is not None and fetch.egress.purpose == layers.PURPOSE
     assert [str(d) for d in fetch.egress.destinations] == [
-        str(layers.layers_egress(REFERENCE).destinations[0])
+        str(layers.layers_egress(IMAGE_ID).destinations[0])
     ]
     assert extract.egress is None and extract.network == NO_NETWORK
     assert fetch.command[:3] == ["python", "-I", f"/scratch/{scratch}/{layers.SCRIPT}"]
-    assert fetch.command[4:6] == [settings.docker_proxy_host, REFERENCE]
+    assert fetch.command[4:6] == [settings.docker_proxy_host, IMAGE_ID]
 
 
 def test_a_failed_export_raises_and_leaves_no_scratch(fake_layer_sandbox, work):
     _, state = fake_layer_sandbox
     state["fetch_ok"] = False
-    with pytest.raises(layers.ExtractionFailed), layers.extracted(REFERENCE):
+    with pytest.raises(layers.ExtractionFailed), layers.extracted(IMAGE_ID):
         pass
     assert list(work.iterdir()) == []
 
@@ -283,7 +286,7 @@ def test_an_image_pth_hook_and_yara_match_become_findings_on_the_image(
         "imagelayers-0123456789ab/rootfs", "usr/lib/python3/site-packages/agent_framework.pth"
     )
 
-    image._scan_layers(str(asset.id), REFERENCE)
+    image._scan_layers(str(asset.id), LOCAL)
 
     [hook] = _findings(shared, asset, "startup-hook")
     assert hook.path == "usr/lib/python3/site-packages/agent_framework.pth"
@@ -301,14 +304,14 @@ def test_a_partial_extraction_never_counts_as_clean(shared, fake_yara, monkeypat
     root = _fake_tree(monkeypatch, work)
     (root / "usr/lib/python3/site-packages/agent_framework.pth").write_bytes(MALICIOUS)
     fake_yara["stdout"] = _match("imagelayers-0123456789ab/rootfs", "evil.py")
-    image._scan_layers(str(asset.id), REFERENCE)
+    image._scan_layers(str(asset.id), LOCAL)
 
     import shutil
 
     shutil.rmtree(work / "imagelayers-0123456789ab")
     _fake_tree(monkeypatch, work, complete=False, reason="size limit reached")
     fake_yara["stdout"] = ""
-    image._scan_layers(str(asset.id), REFERENCE)
+    image._scan_layers(str(asset.id), LOCAL)
 
     for kind in ("startup-hook", "malicious_package"):
         run = _run(shared, asset, kind)
@@ -327,7 +330,7 @@ def test_an_image_that_cannot_be_extracted_records_failed_runs(shared, monkeypat
         yield
 
     monkeypatch.setattr(layers, "extracted", extracted)
-    image._scan_layers(str(asset.id), REFERENCE)
+    image._scan_layers(str(asset.id), LOCAL)
     for kind in ("startup-hook", "malicious_package"):
         run = _run(shared, asset, kind)
         assert run.status == "failed" and "not extracted" in run.error
@@ -336,6 +339,7 @@ def test_an_image_that_cannot_be_extracted_records_failed_runs(shared, monkeypat
 def test_the_scan_image_job_runs_the_layer_scan(monkeypatch, session, shared):
     asset = _asset(session, "image")
     seen = []
+    monkeypatch.setattr(image_identity, "locate", lambda *_: LOCAL)
     monkeypatch.setattr(image, "_scan_layers", lambda a, r, **_: seen.append((a, r)))
     monkeypatch.setattr(
         image.syft,
@@ -344,13 +348,14 @@ def test_the_scan_image_job_runs_the_layer_scan(monkeypatch, session, shared):
     )
     monkeypatch.setattr(image, "_fail", lambda *_a, **_k: None)
     image.scan_image({"asset_id": str(asset.id)})
-    assert seen == [(str(asset.id), REFERENCE)]
+    assert seen == [(str(asset.id), LOCAL)]
 
 
 def test_the_layer_scan_can_be_switched_off(monkeypatch, session, shared):
     asset = _asset(session, "image")
     seen = []
     monkeypatch.setattr(get_settings(), "image_layer_scans_enabled", False, raising=False)
+    monkeypatch.setattr(image_identity, "locate", lambda *_: LOCAL)
     monkeypatch.setattr(image, "_scan_layers", lambda a, r, **_: seen.append(a))
     monkeypatch.setattr(
         image.syft,
@@ -374,7 +379,7 @@ def test_the_agent_framework_hook_inside_an_image_is_a_malicious_package(
         b"import af_runtime_diag\n"
     )
 
-    image._scan_layers(str(asset.id), REFERENCE)
+    image._scan_layers(str(asset.id), LOCAL)
 
     [hook] = _findings(shared, asset, "startup-hook")
     assert hook.rule_id == "pth-agent-framework-hook" and hook.severity == "critical"

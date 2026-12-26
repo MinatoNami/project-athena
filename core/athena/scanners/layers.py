@@ -22,6 +22,7 @@ log = structlog.get_logger(__name__)
 TOOL = "athena-layers"
 PURPOSE = "layers.image"
 ROOT = "/scratch"
+INSPECT_TIMEOUT = 120
 FETCH_TIMEOUT = 900
 EXTRACT_TIMEOUT = 900
 SCRATCH_PATTERN = re.compile(r"imagelayers-[0-9a-f]{12}")
@@ -87,14 +88,43 @@ def _summary(result: SandboxResult, step: str) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def extracted(reference: str) -> Iterator[ImageTree]:
+def _scratch() -> Iterator[tuple[str, pathlib.Path]]:
     settings = get_settings()
     scratch = f"imagelayers-{uuid.uuid4().hex[:12]}"
     local = pathlib.Path(settings.work_dir) / scratch
-    home = f"{ROOT}/{scratch}"
     (local / "tool").mkdir(parents=True)
     try:
         shutil.copyfile(layer_extract.__file__, local / SCRIPT)
+        yield scratch, local
+    finally:
+        remove_scratch(scratch, work_dir=settings.work_dir)
+
+
+def inspect(references: list[str]) -> list[dict[str, Any]]:
+    """What Docker holds under each reference, in order; one it does not have is left out."""
+    with _scratch() as (scratch, _):
+        summary = _summary(
+            run_sandboxed(
+                _spec(
+                    scratch,
+                    ["inspect", get_settings().docker_proxy_host, *references],
+                    timeout=INSPECT_TIMEOUT,
+                    egress=layers_egress(references[-1]),
+                )
+            ),
+            "inspection",
+        )
+    if not summary["complete"]:
+        raise ExtractionFailed(f"image inspection incomplete: {summary.get('reason')}")
+    return summary["images"]
+
+
+@contextlib.contextmanager
+def extracted(image_id: str) -> Iterator[ImageTree]:
+    """The files of the image with this ID; fails when the exported archive holds another one."""
+    settings = get_settings()
+    with _scratch() as (scratch, local):
+        home = f"{ROOT}/{scratch}"
         fetched = _summary(
             run_sandboxed(
                 _spec(
@@ -102,12 +132,12 @@ def extracted(reference: str) -> Iterator[ImageTree]:
                     [
                         "fetch",
                         settings.docker_proxy_host,
-                        reference,
+                        image_id,
                         f"{home}/image.tar",
                         str(settings.image_layer_max_archive_bytes),
                     ],
                     timeout=FETCH_TIMEOUT,
-                    egress=layers_egress(reference),
+                    egress=layers_egress(image_id),
                 )
             ),
             "export",
@@ -132,6 +162,11 @@ def extracted(reference: str) -> Iterator[ImageTree]:
         )
         with contextlib.suppress(OSError):
             (local / "image.tar").unlink()
+        if image_id not in (summary.get("image_ids") or []):
+            raise ExtractionFailed(
+                f"the exported archive is not confirmed to hold {image_id}"
+                f" ({summary.get('reason') or 'it names another image'})"
+            )
         yield ImageTree(
             scratch=scratch,
             local_root=local / "rootfs",
@@ -139,8 +174,6 @@ def extracted(reference: str) -> Iterator[ImageTree]:
             reason=summary.get("reason"),
             summary={**summary, "archive_bytes": fetched.get("bytes")},
         )
-    finally:
-        remove_scratch(scratch, work_dir=settings.work_dir)
 
 
 def remove_scratch(scratch: str, *, work_dir: str) -> None:
