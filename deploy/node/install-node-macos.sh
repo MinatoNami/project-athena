@@ -184,30 +184,77 @@ executable_problem() {
     [[ -z "$problem" ]] || echo "$target $problem"
 }
 
+plist_value() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null; }
+
+# Prints why the root daemon must not use this path for its files, or nothing.
+file_path_problem() {
+    if [[ "$1" != /* ]]; then echo "'$1' is not an absolute path"
+    elif [[ -L "$1" ]]; then echo "$1 is a symbolic link"
+    else path_problem "$(dirname "$1")"
+    fi
+}
+
+# Prints why this PATH must not be searched by the root daemon, or nothing. A directory only root can
+# change may still hold a link to a user's program, so only the directories macOS itself protects
+# pass, written exactly so. Without a PATH, launchd gives a daemon these same four.
+search_path_problem() {
+    local rest="$1:" dir
+    while [[ -n "$rest" ]]; do
+        dir="${rest%%:*}"
+        rest="${rest#*:}"
+        case "$dir" in
+            /usr/bin|/bin|/usr/sbin|/sbin) ;;
+            "") echo "its PATH has an empty entry, which means the current directory"; return ;;
+            *)  echo "its PATH has '$dir', which is not one of macOS's own tool directories"; return ;;
+        esac
+    done
+}
+
 # Prints why launchd must not be given this saved plist, or nothing. launchd runs Program, or the
-# first of ProgramArguments without it; every one that is there must pass. So must its PATH, where
-# the agent looks for docker and other tools: earlier plists also listed Homebrew's directories.
+# first of ProgramArguments without it; every one that is there must pass. So must everything else in
+# the file that decides what the daemon loads, runs or writes as root.
 plist_problem() {
-    local plist="$1" key program found=0 problem search dir dirs
+    local plist="$1" key name value found=0 problem
     [[ -f "$plist" && ! -L "$plist" ]] || { echo "its launch daemon file is not a regular file"; return; }
     problem="$(release_not_root_only "$plist")"
     [[ -z "$problem" ]] || { echo "its launch daemon file $problem"; return; }
     for key in Program ProgramArguments:0; do
-        program="$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist" 2>/dev/null)" || continue
+        value="$(plist_value "$plist" "$key")" || continue
         found=1
-        problem="$(executable_problem "$program")"
+        problem="$(executable_problem "$value")"
         [[ -z "$problem" ]] || { echo "$problem"; return; }
     done
     (( found )) || { echo "its launch daemon file does not say what it runs"; return; }
-    search="$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:PATH" "$plist" 2>/dev/null)" || return 0
-    IFS=: read -r -a dirs <<< "$search"
-    for dir in "${dirs[@]}"; do
-        # macOS itself keeps these from being changed.
-        case "$dir" in /usr/bin|/bin|/usr/sbin|/sbin) continue ;; esac
-        if [[ "$dir" != /* ]]; then problem="'$dir' is not an absolute path"
-        else problem="$(path_problem "$dir")"
+    # These make launchd run something other than the path checked above.
+    for key in RootDirectory EnableGlobbing BundleProgram; do
+        if plist_value "$plist" "$key" >/dev/null; then
+            echo "its launch daemon file sets $key, which changes what it runs"; return
         fi
-        [[ -z "$problem" ]] || { echo "$problem (the earlier daemon looks for tools in $dir)"; return; }
+    done
+    # The installer only ever passed "run"; --state would move the identity.
+    if value="$(plist_value "$plist" ProgramArguments:2)"; then
+        echo "its launch daemon file passes the agent an extra argument, '$value'"; return
+    fi
+    # The tools the agent runs inherit its environment, and DYLD_* loads code into the agent itself,
+    # so only the two variables the installer sets are accepted.
+    while IFS= read -r name; do
+        case "$name" in
+            ""|PATH|ATHENA_NODE_STATE) ;;
+            *) echo "its launch daemon file sets $name, which the installer never did"; return ;;
+        esac
+    done <<< "$(plist_value "$plist" EnvironmentVariables | sed -n 's/^    \(.*\) = .*$/\1/p')"
+    if value="$(plist_value "$plist" EnvironmentVariables:PATH)"; then
+        problem="$(search_path_problem "$value")"
+        [[ -z "$problem" ]] || { echo "$problem"; return; }
+    fi
+    if value="$(plist_value "$plist" EnvironmentVariables:ATHENA_NODE_STATE)"; then
+        problem="$(file_path_problem "$value/node.json")"
+        [[ -z "$problem" ]] || { echo "$problem (the earlier daemon keeps its identity in $value)"; return; }
+    fi
+    for key in StandardInPath StandardOutPath StandardErrorPath; do
+        value="$(plist_value "$plist" "$key")" || continue
+        problem="$(file_path_problem "$value")"
+        [[ -z "$problem" ]] || { echo "$problem (the earlier daemon's $key is $value)"; return; }
     done
 }
 
@@ -280,7 +327,7 @@ roll_back() {
     if [[ -n "$UNSAFE" ]]; then
         echo "  the earlier daemon was NOT started again, and will not start when this Mac restarts:" >&2
         echo "  $UNSAFE" >&2
-        echo "  someone other than root could have replaced what it runs as root" >&2
+        echo "  someone other than root could control what it runs or writes as root" >&2
     elif (( ok && WAS_LOADED )); then
         if launchctl bootstrap system "$PLIST_DST" && daemon_stays_up; then
             echo "  the earlier daemon is running again" >&2

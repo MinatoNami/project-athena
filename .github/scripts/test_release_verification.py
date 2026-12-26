@@ -1166,7 +1166,32 @@ class InstallNodeAsRootTests(unittest.TestCase):
 class InstallNodeMacAsRootTests(unittest.TestCase):
     """Runs the macOS installer as root in a throwaway container, with the macOS tools stubbed."""
 
-    PREPARE = textwrap.dedent(
+    # Prints a value as PlistBuddy does: nested entries one per line, exit 1 for one that is not there.
+    PLISTBUDDY = textwrap.dedent(
+        r"""
+        #!/usr/bin/perl
+        my ($want) = $ARGV[1] =~ /^Print :(.+)$/ or exit 1;
+        open(my $file, "<", $ARGV[2]) or exit 1;
+        local $/; my $plist = <$file>;
+        my ($env, @args);
+        $env = $1 if $plist =~ s{<key>EnvironmentVariables</key>\s*<dict>(.*?)</dict>}{}s;
+        @args = $1 =~ m{<string>(.*?)</string>}gs
+            if $plist =~ s{<key>ProgramArguments</key>\s*<array>(.*?)</array>}{}s;
+        my $value;
+        my $entry = qr{\s*<(?:string>(.*?)</string>|(true|false)/>)}s;
+        if ($want eq "EnvironmentVariables" and defined $env) {
+            $value = "Dict {\n";
+            $value .= "    $1 = $2\n" while $env =~ m{<key>(.*?)</key>\s*<string>(.*?)</string>}gs;
+            $value .= "}";
+        }
+        elsif ($want =~ /^EnvironmentVariables:(.+)/) { $value = $1 if $env =~ m{<key>$1</key>$entry} }
+        elsif ($want =~ /^ProgramArguments:(\d+)/) { $value = $args[$1] }
+        elsif ($plist =~ m{<key>$want</key>$entry}) { $value = $1 // $2 }
+        defined $value or exit 1;
+        print "$value\n";
+        """
+    ).lstrip()
+    PREPARE = "cat > /tmp/plistbuddy <<'STUB'\n" + PLISTBUDDY + "STUB\n" + textwrap.dedent(
         """\
         set -eu
         groupadd wheel
@@ -1182,16 +1207,7 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         stub /usr/bin/file 'printf "%s: " "$1"; grep -q MACHO "$1" && echo "Mach-O 64-bit" || echo data'
         stub /usr/bin/plutil 'exit 0'
         mkdir -p /usr/libexec
-        stub /usr/libexec/PlistBuddy '
-            case "$2" in
-                "Print :Program") key=Program; tag="" ;;
-                "Print :ProgramArguments:0") key=ProgramArguments; tag="<array>\\s*" ;;
-                "Print :EnvironmentVariables:PATH") key=PATH; tag="" ;;
-                *) exit 1 ;;
-            esac
-            KEY="$key" TAG="$tag" perl -0777 -ne "
-                if (m{<key>\\$ENV{KEY}</key>\\s*\\$ENV{TAG}<string>(.*?)</string>}s) { print qq(\\$1\\n); exit 0 }
-                exit 1" "$3"'
+        install -m 0755 /tmp/plistbuddy /usr/libexec/PlistBuddy
         stub /usr/bin/logger 'echo "logger $*" >> /tmp/calls'
         stub /usr/bin/cosign 'echo "cosign $*" >> /tmp/calls; [[ ! -e /tmp/reject ]]'
         stub /usr/bin/sleep 'exit 0'
@@ -1250,12 +1266,16 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         sed -e 's#@BIN@#/usr/local/bin/athena-node#' \
             -e 's#:/sbin<#:/sbin:/usr/local/bin:/opt/homebrew/bin<#' \
             -e 's#@STATE@#/Library/Application Support/athena-node#' \
+            -e 's#@LOG@#/Library/Logs/athena-node.log#' \
             /deploy/node/com.athena.node.plist > /Library/LaunchDaemons/com.athena.node.plist
         touch /tmp/loaded
         """
     )
     # The same, on a Mac where only root can write to /usr/local/bin.
     LEGACY_ROOT_ONLY = LEGACY + "chown root:wheel /usr/local/bin /usr/local/bin/athena-node\n"
+    PLIST = "/Library/LaunchDaemons/com.athena.node.plist"
+    # The same, with only macOS's own directories on the daemon's PATH.
+    LEGACY_SYSTEM_PATH = LEGACY_ROOT_ONLY + f"sed -i 's#:/usr/local/bin:/opt/homebrew/bin<#<#' {PLIST}\n"
     REPORT = textwrap.dedent(
         """\
 
@@ -1455,7 +1475,7 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         self.assertNotIn("is running as a launch daemon", result.stdout.split("sum:")[1])
 
     def test_an_upgrade_whose_daemon_does_not_stay_up_is_rolled_back(self):
-        for layout, install in (("legacy", self.LEGACY_ROOT_ONLY), ("current", self.CURRENT)):
+        for layout, install in (("legacy", self.LEGACY_SYSTEM_PATH), ("current", self.CURRENT)):
             for name, code in self.FAULTS.items():
                 with self.subTest(layout=layout, fault=name):
                     result = self.run_mac(
@@ -1517,10 +1537,10 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
                 self.LEGACY, "runuser -u brew -- cp --remove-destination /home/brew/evil /usr/local/bin/athena-node",
                 "/usr/local/bin is owned by uid"),
             "user-owned file": (
-                self.LEGACY_ROOT_ONLY, "cp -p --remove-destination /home/brew/evil /usr/local/bin/athena-node",
+                self.LEGACY_SYSTEM_PATH, "cp -p --remove-destination /home/brew/evil /usr/local/bin/athena-node",
                 "/usr/local/bin/athena-node is owned by uid"),
             "link": (
-                self.LEGACY_ROOT_ONLY, "ln -sf /home/brew/evil /usr/local/bin/athena-node",
+                self.LEGACY_SYSTEM_PATH, "ln -sf /home/brew/evil /usr/local/bin/athena-node",
                 "/usr/local/bin/athena-node is a symbolic link"),
         }
         for name, (layout, command, reason) in swaps.items():
@@ -1532,8 +1552,8 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
                 self.assertIn("name=evil", result.stdout)
 
     def test_a_saved_plist_is_started_only_if_all_it_runs_is_root_only(self):
-        plist = "/Library/LaunchDaemons/com.athena.node.plist"
-        program = f"sed -i 's#<dict>#<dict><key>Program</key><string>%s</string>#;t' {plist}\n"
+        plist = self.PLIST
+        program = f"sed -i '0,/<dict>/s#<dict>#<dict><key>Program</key><string>%s</string>#' {plist}\n"
         argument = f"sed -i 's#<string>/usr/local/bin/athena-node#<string>%s#' {plist}\n"
         acl = "echo %s > /tmp/acl-dir; echo ' 0: user:brew allow add_file,write' > /tmp/acl-entry\n"
         opt = "install -d /opt/a; cp /usr/local/bin/athena-node /opt/a/\n"
@@ -1550,10 +1570,6 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
             "/usr/local/bin/athena-node is not an executable file": "rm /usr/local/bin/athena-node; "
                 "mkdir /usr/local/bin/athena-node\n",
             "'athena-node' is not an absolute path": argument % "athena-node",
-            "/opt/homebrew/bin is owned by uid": "install -d -o brew /opt/homebrew/bin\n",
-            "/opt/homebrew/bin is a symbolic link": "mkdir /opt/homebrew; ln -s /home/brew /opt/homebrew/bin\n",
-            "/opt is writable by group": "chmod 0775 /opt\n",
-            "'.' is not an absolute path": f"sed -i 's#:/opt/homebrew/bin<#:.<#' {plist}\n",
             "/bin/sh is not an athena-node": argument % "/bin/sh",
             "does not say what it runs": f"echo junk > {plist}\n",
             "its launch daemon file is not a regular file":
@@ -1563,15 +1579,87 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         for reason, setup in cases.items():
             with self.subTest(reason=reason):
                 result = self.run_mac(
-                    self.LEGACY_ROOT_ONLY + setup + self.fault("exits") + "installer $BINARY", 1
+                    self.LEGACY_SYSTEM_PATH + setup + self.fault("exits") + "installer $BINARY", 1
                 )
                 self.assert_left_stopped(result, reason)
         with self.subTest("a root-only Program"):
             result = self.run_mac(
-                self.SUMS + self.LEGACY_ROOT_ONLY + opt + program % "/opt/a/athena-node"
+                self.SUMS + self.LEGACY_SYSTEM_PATH + opt + program % "/opt/a/athena-node"
                 + self.fault("exits") + "sums; installer $BINARY; sums", 1
             )
             self.assert_restored(result)
+
+    def assert_not_started(self, setup, reason):
+        result = self.run_mac(
+            self.LEGACY_SYSTEM_PATH + setup + self.fault("exits") + "installer $BINARY", 1
+        )
+        self.assert_left_stopped(result, reason)
+        return result
+
+    def test_a_root_owned_directory_linking_to_a_users_docker_is_not_searched(self):
+        result = self.assert_not_started(
+            "agent /home/brew/docker evil; chown brew /home/brew/docker\n"
+            "ln -s /home/brew/docker /usr/local/bin/docker\n"
+            f"sed -i 's#:/sbin<#:/sbin:/usr/local/bin<#' {self.PLIST}\n"
+            "stat -c 'directory: %U %a' /usr/local/bin; stat -L -c 'docker: %U' /usr/local/bin/docker\n",
+            "its PATH has '/usr/local/bin', which is not one of macOS's own tool directories",
+        )
+        self.assertIn("directory: root 755\ndocker: brew\n", result.stdout)
+
+    def test_an_earlier_daemon_is_started_only_with_a_system_path(self):
+        system = "/usr/bin:/bin:/usr/sbin:/sbin"
+        empty = "its PATH has an empty entry"
+        cases = {
+            f"{system}:/usr/local/bin:/opt/homebrew/bin": "its PATH has '/usr/local/bin'",
+            f"{system}:/opt/homebrew/bin": "its PATH has '/opt/homebrew/bin'",
+            f"/Library/Athena/tools:{system}": "its PATH has '/Library/Athena/tools'",
+            "/usr/bin/../local/bin:/bin": "its PATH has '/usr/bin/../local/bin'",
+            "/usr/bin/:/bin": "its PATH has '/usr/bin/'",
+            f"{system}:.": "its PATH has '.'",
+            f"{system}\\n:/opt/x": "its PATH has '/sbin\n'",
+            f"{system}:": empty,
+            f":{system}": empty,
+            "/usr/bin::/bin": empty,
+            "": empty,
+        }
+        for path, reason in cases.items():
+            with self.subTest(path=path):
+                self.assert_not_started(f"sed -i 's#{system}<#{path}<#' {self.PLIST}\n", reason)
+        for name, change in (
+            ("fewer", f"s#{system}<#/bin:/usr/bin<#"),
+            ("none", "/<key>PATH</,/<string>/d"),
+        ):
+            with self.subTest(accepted=name):
+                result = self.run_mac(
+                    self.SUMS + self.LEGACY_SYSTEM_PATH + f"sed -i '{change}' {self.PLIST}\n"
+                    + self.fault("exits") + "sums; installer $BINARY; sums", 1
+                )
+                self.assert_restored(result)
+
+    def test_an_earlier_daemon_is_not_started_if_another_setting_could_be_a_users(self):
+        plist = self.PLIST
+        env = f"sed -i 's#<key>PATH<#<key>%s</key><string>%s</string><key>PATH<#' {plist}\n"
+        key = f"sed -i '0,/<dict>/s#<dict>#<dict><key>%s</key>%s#' {plist}\n"
+        state = "/Library/Application Support/athena-node"
+        cases = {
+            "sets DYLD_INSERT_LIBRARIES": env % ("DYLD_INSERT_LIBRARIES", "/home/brew/x.dylib"),
+            "sets ATHENA_HELPER_SOCKET": env % ("ATHENA_HELPER_SOCKET", "/home/brew/socket"),
+            "sets RootDirectory": key % ("RootDirectory", "<string>/home/brew</string>"),
+            "sets EnableGlobbing": key % ("EnableGlobbing", "<true/>"),
+            "an extra argument, '--state=/home/brew'":
+                f"sed -i 's#<string>run<#<string>run</string><string>--state=/home/brew<#' {plist}\n",
+            "keeps its identity in /home/brew": f"sed -i 's#<string>{state}<#<string>/home/brew<#' {plist}\n",
+            "'state/node.json' is not an absolute path":
+                f"sed -i 's#<string>{state}<#<string>state<#' {plist}\n",
+            "StandardOutPath is /home/brew/log":
+                f"sed -i '/StandardOutPath/,/string/s#<string>.*<#<string>/home/brew/log<#' {plist}\n",
+            "/var/log/link is a symbolic link": "ln -s /home/brew/log /var/log/link\n"
+                f"sed -i '/StandardErrorPath/,/string/s#<string>.*<#<string>/var/log/link<#' {plist}\n",
+            "/home/brew is owned by uid": key % ("StandardInPath", "<string>/home/brew/in</string>"),
+        }
+        for reason, setup in cases.items():
+            with self.subTest(reason=reason):
+                self.assert_not_started(setup, reason)
 
     def test_a_daemon_left_stopped_is_repaired_by_a_good_install(self):
         result = self.run_mac(

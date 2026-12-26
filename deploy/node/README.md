@@ -157,17 +157,24 @@ within 30 seconds, an upgrade or uninstall ends with an error and leaves those f
 
 An upgrade counts as done only once the new daemon has kept the same process for 15 seconds. If
 anything fails or is interrupted before that, the earlier binary, provenance record and plist are
-restored together and the earlier daemon is started again.
+restored together, and the earlier daemon is started again if that is safe.
 
-The earlier daemon is started again only if its executable, as named in its own launch daemon file,
-is a regular file that only root can change, in directories that only root can change. The directories
-on the `PATH` in that file, where the agent looks for tools such as `docker`, must be root-only too.
-After an upgrade from `/usr/local/bin` this is often not so: a Homebrew user may own that directory or
-`/opt/homebrew/bin`, and could have replaced what the daemon runs as root. The installer then leaves the daemon stopped, says why,
-and keeps its launch daemon file out of `/Library/LaunchDaemons`, because launchd would start it at
-the next restart. To repair it, run the installer again with a signed binary. The Mac stays enrolled,
-so no `--token` is needed. The old launch daemon file is kept in `/Library/Athena/previous-install.*`
-for reference only; do not put it back.
+The earlier daemon is started again only if nobody but root could control what it does. The installer
+checks these in the daemon's own launch daemon file:
+
+- its executable is a regular file, in directories, that only root can change;
+- its `PATH`, if set, lists nothing but `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`. Any other entry
+  is refused, even a directory only root can change, because it can hold a link to a user's `docker`;
+- it sets no environment variable except `PATH` and `ATHENA_NODE_STATE`, passes the agent nothing but
+  `run`, and does not set `RootDirectory`, `EnableGlobbing` or `BundleProgram`;
+- its identity directory and log files are in directories that only root can change.
+
+Otherwise the installer leaves the daemon stopped, says why, and keeps its launch daemon file out of
+`/Library/LaunchDaemons`, because launchd would start it at the next restart. **This is always so
+after a failed upgrade from a version that used `/usr/local/bin`**, whose `PATH` also listed
+Homebrew's directories. To repair it, run the installer again with a signed binary. The Mac stays
+enrolled, so no `--token` is needed. The old launch daemon file is kept in
+`/Library/Athena/previous-install.*` for reference only; do not put it back.
 
 A first install that fails is removed,
 except for an identity that was already enrolled: run the installer again without `--token`. If the
