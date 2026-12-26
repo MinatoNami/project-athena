@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import concurrent.futures
 import contextlib
 import math
 import socket
@@ -14,6 +15,8 @@ from urllib.parse import urlsplit, urlunsplit
 import structlog
 
 from athena.config import get_settings
+from athena.db.base import use_engine
+from athena.db.bounded import bounded_engine
 from athena.scanners.egress import (
     Destination,
     EgressPolicyError,
@@ -30,6 +33,9 @@ HEAD_TIMEOUT = 10.0
 CONNECT_TIMEOUT = 15.0
 IDLE_TIMEOUT = 300.0
 GRANT_POLL_INTERVAL = 2.0
+LOOKUP_LIMIT = 8
+LOOKUP_SLOT_TIMEOUT = 1.0
+LOOKUP_TIMEOUT = 5.0
 CHUNK = 64 * 1024
 HTTP_PORT = 80
 HOP_BY_HOP = {"proxy-authorization", "proxy-connection", "connection", "keep-alive"}
@@ -195,6 +201,11 @@ class EgressProxy:
         # of their own need a finite one.
         self.grant_lease = grant_lease
         self._watches: dict[uuid.UUID, _RunWatch] = {}
+        # Lookups have their own threads, so stalled ones cannot hold up DNS or recording.
+        self._lookup_threads = concurrent.futures.ThreadPoolExecutor(
+            LOOKUP_LIMIT, thread_name_prefix="egress-lookup"
+        )
+        self._lookup_slots = asyncio.Semaphore(LOOKUP_LIMIT)
 
     async def start(self, host: str, port: int) -> asyncio.Server:
         return await asyncio.start_server(self.handle, host, port, limit=REQUEST_HEAD_LIMIT)
@@ -221,7 +232,14 @@ class EgressProxy:
         grant = None
         checked_at = asyncio.get_running_loop().time()
         if request.token is not None:
-            grant = await asyncio.to_thread(self.ledger.active_grant, request.token)
+            try:
+                grant = await self._active_grant(request.token)
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "egress_proxy.grant_check_failed", run=str(request.token), error=repr(exc)
+                )
+                await _respond(writer, 503, "the run's grant could not be checked")
+                return
         decision = decide(request, grant)
         if not decision.allowed:
             await self._refuse(writer, request, decision)
@@ -351,6 +369,19 @@ class EgressProxy:
                 assert watch.task is not None
                 watch.task.cancel()
 
+    async def _active_grant(self, run_id: uuid.UUID) -> RunGrant | None:
+        await asyncio.wait_for(self._lookup_slots.acquire(), LOOKUP_SLOT_TIMEOUT)
+        loop = asyncio.get_running_loop()
+
+        def release(_: object) -> None:
+            with contextlib.suppress(RuntimeError):  # The loop may have closed meanwhile.
+                loop.call_soon_threadsafe(self._lookup_slots.release)
+
+        # The slot is held until the thread is free, not only until the caller stops waiting.
+        lookup = self._lookup_threads.submit(self.ledger.active_grant, run_id)
+        lookup.add_done_callback(release)
+        return await asyncio.wait_for(asyncio.wrap_future(lookup), LOOKUP_TIMEOUT)
+
     async def _poll_grant(self, run_id: uuid.UUID, revoked: asyncio.Event) -> None:
         loop = asyncio.get_running_loop()
         lease_ends = loop.time() + self.grant_lease
@@ -358,7 +389,7 @@ class EgressProxy:
             asked_at = loop.time()
             try:
                 # A check that hangs must not outlast the lease either.
-                check = asyncio.to_thread(self.ledger.active_grant, run_id)
+                check = self._active_grant(run_id)
                 if await asyncio.wait_for(check, lease_ends - asked_at) is None:
                     revoked.set()
                     return
@@ -521,6 +552,7 @@ async def _close(writer: asyncio.StreamWriter, timeout: float) -> None:
 
 async def serve() -> None:
     settings = get_settings()
+    use_engine(bounded_engine(settings.database_url))
     proxy = EgressProxy()
     server = await proxy.start(settings.sandbox_egress_bind_host, settings.sandbox_egress_bind_port)
     log.info(
