@@ -10,7 +10,7 @@ import structlog
 from sqlalchemy import select, text
 
 from athena.audit import record
-from athena.codefindings.reachability import reachability_for, reachable_in_code
+from athena.codefindings.reachability import reachable_in_code
 from athena.control import Halted
 from athena.db.base import session_scope
 from athena.db.models import (
@@ -27,11 +27,15 @@ from athena.db.models import (
 from athena.investigation.loop import (
     EVIDENCE_SOURCE,
     SEED_SOURCE,
+    ToolSnapshot,
     context_fingerprint,
     fit_evidence,
     investigate,
     record_flagged,
     screening_key,
+    snapshot_screening,
+    snapshot_tools,
+    tool_call_key,
 )
 from athena.investigation.mandate import (
     MandateRejected,
@@ -46,15 +50,7 @@ from athena.investigation.sources import (
     FOUND,
     NOT_FOUND,
     UNKNOWN,
-    event_source,
-    indicator_source,
     outcome,
-)
-from athena.investigation.tools import (
-    MAX_ROWS,
-    get_asset,
-    get_component,
-    list_listening_ports,
 )
 from athena.investigation.verdict import Signal, Verdict
 from athena.llm.screen import screen
@@ -150,6 +146,7 @@ def _investigate_once(payload: dict[str, Any]) -> dict[str, Any]:
             max_evidence_requests=context["max_evidence_requests"],
             evidence_results=context["evidence_results"],
             shown_evidence=context["shown_evidence"],
+            tool_snapshot=context["tool_snapshot"],
         )
 
     if not result.succeeded:
@@ -304,10 +301,13 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
         established: dict[str, Any] = {"component_present": True}
         if finding.match_confidence >= MATCH_FLOOR:
             established["version_in_range"] = True
-        system = system_facts(
-            session, asset_id=asset.id, component_id=component.id,
-            vulnerability_id=vulnerability.id,
-        )
+        ids = {
+            "asset_id": str(asset.id),
+            "component_id": str(component.id),
+            "vulnerability_id": vulnerability.id,
+        }
+        tool_snapshot = snapshot_tools(session, **ids)
+        system = system_facts(tool_snapshot, **ids)
         if (reach := reachable_in_code(system["reachability"])) is not None:
             established["reachable_in_code"] = reach
         established["indicator_match"] = system["indicator_match"]
@@ -366,6 +366,7 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
             "max_evidence_requests": max_evidence_requests,
             "evidence_results": evidence_results,
             "shown_evidence": shown_evidence,
+            "tool_snapshot": tool_snapshot,
             "consumed_evidence_ids": [r["evidence_id"] for r in shown_evidence],
             "asset_id": str(asset.id),
             "component_id": str(component.id),
@@ -445,9 +446,13 @@ def _verdict_of(cached: InvestigationRecord) -> Verdict:
 
 def _store(context: dict[str, Any], result) -> Any:
     verdict = result.verdict
+    fingerprint = context["fingerprint"]
+    if result.live_tools:
+        fingerprint = context_fingerprint({"unshared": uuid.uuid4().hex, "context": fingerprint})
+        log.info("investigation.not_shared", live_tools=result.live_tools)
     with session_scope() as session:
         stored = InvestigationRecord(
-            fingerprint=context["fingerprint"],
+            fingerprint=fingerprint,
             vulnerability_id=context["vulnerability_id"],
             advisory_revision=context["advisory_revision"],
             verdict=verdict.verdict,
@@ -685,35 +690,21 @@ def signals_for(session, finding: Finding, verdict: Verdict) -> Signals:
 
 
 def system_facts(
-    session, *, asset_id: Any, component_id: Any, vulnerability_id: str
+    answers: ToolSnapshot, *, asset_id: str, component_id: str, vulnerability_id: str
 ) -> dict[str, Any]:
-    reachability = reachability_for(
-        session, asset_id=asset_id, component_id=component_id,
-        vulnerability_id=vulnerability_id,
-    )
-    indicators = indicator_source().lookup(
-        session, asset_id=str(asset_id), vulnerability_id=vulnerability_id
-    )
-    events = event_source().query(
-        session, asset_id=str(asset_id), vulnerability_id=vulnerability_id,
-        limit=MAX_ROWS,
-    )
-    tool_text = screen(
-        {
-            "get_asset": get_asset(session, asset_id=asset_id),
-            "get_component": get_component(session, component_id=component_id),
-            "list_listening_ports": list_listening_ports(session, asset_id=asset_id),
-            "get_reachability": reachability,
-            "lookup_indicator": indicators,
-            "query_events": events,
-        },
-        source="tool_text",
-    )
+    finding = {"asset_id": asset_id, "vulnerability_id": vulnerability_id}
+    reachability = answers[
+        tool_call_key("get_reachability", {**finding, "component_id": component_id})
+    ]
     return {
-        "tool_text": screening_key(tool_text, str(asset_id)),
+        "tool_text": snapshot_screening(answers, asset_id=asset_id),
         "reachability": reachability["status"],
-        "indicator_match": outcome(indicators, key="sightings"),
-        "exploitation_events": outcome(events, key="events"),
+        "indicator_match": outcome(
+            answers[tool_call_key("lookup_indicator", finding)], key="sightings"
+        ),
+        "exploitation_events": outcome(
+            answers[tool_call_key("query_events", finding)], key="events"
+        ),
     }
 
 
