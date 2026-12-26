@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import math
 import socket
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
@@ -183,12 +184,16 @@ class EgressProxy:
         address_check: Callable[..., bool] = address_permitted,
         idle_timeout: float = IDLE_TIMEOUT,
         grant_poll_interval: float = GRANT_POLL_INTERVAL,
+        grant_lease: float = math.inf,
     ) -> None:
         self.ledger = ledger or DatabaseLedger()
         self.resolver = resolver
         self.address_check = address_check
         self.idle_timeout = idle_timeout
         self.grant_poll_interval = grant_poll_interval
+        # How long a connection may go without a successful grant check. Grants with no deadline
+        # of their own need a finite one.
+        self.grant_lease = grant_lease
         self._watches: dict[uuid.UUID, _RunWatch] = {}
 
     async def start(self, host: str, port: int) -> asyncio.Server:
@@ -350,15 +355,26 @@ class EgressProxy:
                 watch.task.cancel()
 
     async def _poll_grant(self, run_id: uuid.UUID, revoked: asyncio.Event) -> None:
+        loop = asyncio.get_running_loop()
+        lease_ends = loop.time() + self.grant_lease
         while True:
+            asked_at = loop.time()
             try:
-                if await asyncio.to_thread(self.ledger.active_grant, run_id) is None:
+                # A check that hangs must not outlast the lease either.
+                check = asyncio.to_thread(self.ledger.active_grant, run_id)
+                if await asyncio.wait_for(check, lease_ends - asked_at) is None:
                     revoked.set()
                     return
+                lease_ends = asked_at + self.grant_lease
             except Exception as exc:  # noqa: BLE001
-                # Each connection still ends at its own deadline, which needs no database.
-                log.warning("egress_proxy.grant_check_failed", run=str(run_id), error=str(exc))
-            await asyncio.sleep(self.grant_poll_interval)
+                # Each connection still ends at its own deadline or the lease, without a database.
+                log.warning("egress_proxy.grant_check_failed", run=str(run_id), error=repr(exc))
+            left = lease_ends - loop.time()
+            if left <= 0:
+                log.warning("egress_proxy.grant_lease_expired", run=str(run_id))
+                revoked.set()
+                return
+            await asyncio.sleep(min(self.grant_poll_interval, left))
 
     async def _refuse(
         self, writer: asyncio.StreamWriter, request: ProxyRequest, decision: Decision

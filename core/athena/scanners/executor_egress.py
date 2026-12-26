@@ -17,6 +17,8 @@ from athena.scanners.egress_proxy import EgressProxy
 
 log = structlog.get_logger(__name__)
 
+GRANT_LEASE = 30.0
+
 APPLYING_GRANT = text("SELECT parameters FROM approval_grant WHERE id = :id AND state = 'applying'")
 OPEN_CONNECTION = text(
     "INSERT INTO executor_egress_connection "
@@ -56,7 +58,7 @@ class GrantEgressLedger:
         if not found:
             return None
         # Expiry limits claiming a grant, not applying it: the grant ends when it leaves `applying`,
-        # which the proxy notices by asking again.
+        # which the proxy notices by asking again. GRANT_LEASE bounds how long it may go unanswered.
         return RunGrant(
             run_id=run_id,
             destinations=grant_destinations(parameters),
@@ -100,8 +102,8 @@ class GrantEgressLedger:
             )
 
 
-def executor_egress_proxy(**kwargs: Any) -> EgressProxy:
-    return EgressProxy(GrantEgressLedger(), **kwargs)
+def executor_egress_proxy(*, grant_lease: float = GRANT_LEASE, **kwargs: Any) -> EgressProxy:
+    return EgressProxy(GrantEgressLedger(), grant_lease=grant_lease, **kwargs)
 
 
 async def serve() -> None:
