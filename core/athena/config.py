@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,10 @@ def _read_secret_file(path: str | None) -> str | None:
         return None
     return p.read_text(encoding="utf-8").strip()
 
+
+PINNED_IMAGE = re.compile(
+    r"^[a-z0-9][a-z0-9./_-]*:(?P<tag>[A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$"
+)
 
 DEFAULT_INTEGRITY_PATHS = (
     "/etc/passwd",
@@ -51,6 +56,12 @@ class Settings(BaseSettings):
     master_key_file: str | None = None
     master_key: str | None = None
     node_signing_key_file: str | None = None
+    signer_url: str = "http://signer:8100"
+    signer_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    signer_caller: str = ""
+    signer_secret_file: str | None = None
+    mandate_public_key_file: str | None = None
+    executor_public_key_file: str | None = None
 
     bind_host: str = "0.0.0.0"  # noqa: S104
     bind_port: int = 8000
@@ -77,7 +88,15 @@ class Settings(BaseSettings):
     sandbox_egress_allow: str = "github.com,gitlab.com,bitbucket.org"
     sandbox_egress_bind_host: str = "0.0.0.0"  # noqa: S104
     sandbox_egress_bind_port: int = 3128
+    executor_egress_bind_host: str = "0.0.0.0"  # noqa: S104
+    executor_egress_bind_port: int = 3129
     docker_proxy_host: str = "tcp://docker-proxy:2375"
+    sandbox_runner_url: str = ""
+    sandbox_runner_secret_file: str | None = None
+    sandbox_runner_bind_host: str = "0.0.0.0"  # noqa: S104
+    sandbox_runner_bind_port: int = 8700
+    sandbox_runner_max_skew_seconds: int = Field(default=60, ge=5, le=600)
+    sandbox_runner_max_concurrency: int = Field(default=8, ge=1, le=64)
 
     node_integrity_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_INTEGRITY_PATHS))
 
@@ -107,9 +126,35 @@ class Settings(BaseSettings):
         "alpine/git:v2.54.1"
         "@sha256:29cff25811f790b9f72fc266bf8009a5a911714c0e03c31c47339c50909d9aef"
     )
+    layer_image: str = (
+        "python:3.12.16-alpine"
+        "@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc"
+    )
+    yarax_image: str = (
+        "zgrep/yara-x:1.25.0"
+        "@sha256:b4f1f2d4dfff06bcd7288aab6a06c2223cafea389a1575f370a532d027114304"
+    )
+    image_layer_scans_enabled: bool = True
+    image_layer_max_archive_bytes: int = Field(default=4 * 1024**3, ge=1)
+    image_layer_max_bytes: int = Field(default=4 * 1024**3, ge=1)
+    image_layer_max_files: int = Field(default=500_000, ge=1)
+    yarax_max_file_bytes: int = Field(default=64 * 1024**2, ge=1)
+
+    mcp_scanner_image: str = ""
+
+    @field_validator("mcp_scanner_image")
+    @classmethod
+    def _optional_image_is_pinned(cls, value: str) -> str:
+        value = value.strip()
+        if value and not PINNED_IMAGE.fullmatch(value):
+            raise ValueError("a scanner image must be pinned as name:version@sha256:digest")
+        if value and PINNED_IMAGE.fullmatch(value)["tag"] == "latest":
+            raise ValueError("a scanner image must name a version, not latest")
+        return value
 
     @field_validator(
-        "gitleaks_image", "trivy_image", "syft_image", "git_image", mode="before"
+        "gitleaks_image", "trivy_image", "syft_image", "git_image", "layer_image",
+        "yarax_image", mode="before"
     )
     @classmethod
     def _blank_image_means_default(cls, value: Any, info: Any) -> Any:
@@ -122,9 +167,17 @@ class Settings(BaseSettings):
     csaf_providers: str = ""
     csaf_documents_per_poll: int = Field(default=500, ge=1)
 
+    csaf_signature_required: str = ""
+
     @property
     def csaf_provider_list(self) -> list[str]:
         return [p.strip() for p in self.csaf_providers.split(",") if p.strip()]
+
+    def csaf_requires_signature(self, provider: str) -> bool:
+        from athena.intel.csaf import provider_key
+
+        wanted = {p.strip() for p in self.csaf_signature_required.split(",") if p.strip()}
+        return "*" in wanted or provider_key(provider) in {provider_key(p) for p in wanted}
 
     notify_max_per_window: int = 10
     notify_window_minutes: int = 60
@@ -162,6 +215,19 @@ class Settings(BaseSettings):
 
     investigation_floor: str = "all"
 
+    nvd_enabled: bool = True
+    nvd_api_key: str | None = None
+    nvd_api_key_file: str | None = None
+    nvd_backfill_days: int = Field(default=120, ge=1, le=3650)
+    nvd_window_days: int = Field(default=7, ge=1, le=120)
+    nvd_windows_per_poll: int = Field(default=4, ge=1)
+
+    cve_services_url: str = "https://cveawg.mitre.org/api/cve/{cve}"
+
+    vulnerability_lookup_url: str = ""
+    vulnerability_lookup_api_key_file: str | None = None
+    vulnerability_lookup_api_key: str | None = None
+
     log_level: str = "INFO"
     environment: str = Field(default="production")
 
@@ -169,6 +235,10 @@ class Settings(BaseSettings):
     def _resolve_secret_files(self) -> Settings:
         self.db_password = self.db_password or _read_secret_file(self.db_password_file)
         self.master_key = self.master_key or _read_secret_file(self.master_key_file)
+        self.nvd_api_key = self.nvd_api_key or _read_secret_file(self.nvd_api_key_file)
+        self.vulnerability_lookup_api_key = self.vulnerability_lookup_api_key or (
+            _read_secret_file(self.vulnerability_lookup_api_key_file)
+        )
         return self
 
     @property

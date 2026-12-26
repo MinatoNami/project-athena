@@ -1,4 +1,4 @@
-export const CODE_FINDING_KINDS = ['secret', 'misconfiguration', 'startup-hook'] as const
+export const CODE_FINDING_KINDS = ['secret', 'misconfiguration', 'startup-hook', 'malicious_package', 'supply-chain'] as const
 export type CodeFindingKind = (typeof CODE_FINDING_KINDS)[number]
 export type CodeFindingFilter = 'all' | CodeFindingKind
 
@@ -16,6 +16,12 @@ export const CODE_KIND_LABELS: Record<CodeFindingKind, CodeKindLabels> = {
   },
   'startup-hook': {
     tag: 'start-up hook', filter: 'Start-up hooks', tile: 'Start-up hooks', scanned: 'start-up hook',
+  },
+  'malicious_package': {
+    tag: 'YARA match', filter: 'YARA matches', tile: 'YARA matches', scanned: 'YARA rule match',
+  },
+  'supply-chain': {
+    tag: 'supply chain', filter: 'Supply chain', tile: 'Supply-chain traces', scanned: 'supply-chain trace',
   },
 }
 

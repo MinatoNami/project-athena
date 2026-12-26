@@ -17,6 +17,7 @@ from athena.db.models import (
     Asset,
     AssetComponent,
     Component,
+    Evidence,
     Finding,
     IntelSource,
     Job,
@@ -590,3 +591,25 @@ def test_first_and_last_statuses_bound_the_range_on_their_side(status, bounds):
 
     [mod_ssl] = csaf.parse(document).advisories[1].ranges
     assert (mod_ssl.introduced, mod_ssl.fixed, mod_ssl.last_affected) == bounds
+
+
+@pytest.mark.usefixtures("engine")
+def test_an_eus_host_is_cleared_by_its_stream_fix_and_flagged_without_it(session):
+    csaf.ingest_document(session, _load("rhsa-2099_0001.json"))
+    eus_patched = _host(session, "httpd", "2.4.53-11.el9_2.10", "9.2")
+    eus_behind = _host(session, "httpd", "2.4.53-11.el9_2.4", "9.2")
+    mainline_behind = _host(session, "httpd", "2.4.57-8.el9", "9.2")
+    correlate_advisory(session, "CVE-2099-10001")
+
+    assert _findings(session, "CVE-2099-10001", eus_patched) == []
+    [behind] = _findings(session, "CVE-2099-10001", eus_behind)
+    assert (behind.fix_channel, behind.fixed_version) == ("eus", "2.4.53-11.el9_2.5")
+    note = (
+        session.query(Evidence)
+        .filter_by(finding_id=behind.id, kind="fix_availability")
+        .one()
+        .claim
+    )
+    assert "EUS subscription" in note and "Ubuntu" not in note
+    [mainline] = _findings(session, "CVE-2099-10001", mainline_behind)
+    assert (mainline.fix_channel, mainline.fixed_version) == ("standard", "2.4.62-1.el9")

@@ -6,6 +6,10 @@ if (!me.value) await navigateTo('/login')
 const { data: asset, refresh } = await useAsyncData(`asset-${route.params.id}`, () =>
   api<any>(`assets/${route.params.id}`),
 )
+const { data: hostNode } = await useAsyncData(`asset-node-${route.params.id}`, async () => {
+  const listed = await api<{ nodes: any[] }>('nodes').catch(() => null)
+  return listed?.nodes.find(n => n.asset_id === route.params.id && !n.revoked) ?? null
+})
 const scanning = ref(false)
 const scanNote = ref<{ text: string; failed: boolean } | null>(null)
 const showPackages = ref(false)
@@ -101,6 +105,7 @@ async function exportDoc(kind: 'sbom' | 'vex') {
           {{ exporting === 'vex' ? 'Exporting…' : 'Export VEX' }}
         </button>
         <span class="actsep" aria-hidden="true" />
+        <NuxtLink v-if="hostNode" :to="`/nodes/${hostNode.id}`" class="btn">Host state</NuxtLink>
         <NuxtLink v-if="unclassified" to="/assets/classify" class="btn">Classify</NuxtLink>
         <button v-if="asset.scan?.supported" class="btn primary" :disabled="scanning" @click="rescan">
           {{ scanning ? 'Queued…' : scanLabel }}
@@ -197,8 +202,10 @@ async function exportDoc(kind: 'sbom' | 'vex') {
       </div>
     </div>
 
-    <div v-if="asset.kind === 'repository'" class="card codecard">
-      <div class="lbl codelbl">Secrets &amp; configuration in this repository</div>
+    <div v-if="asset.kind === 'repository' || asset.kind === 'image'" class="card codecard">
+      <div class="lbl codelbl">
+        {{ asset.kind === 'image' ? 'Start-up hooks & YARA matches in this image' : 'Secrets & configuration in this repository' }}
+      </div>
       <CodeFindingsPanel :asset-id="String(route.params.id)" compact />
     </div>
 

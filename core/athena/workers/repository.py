@@ -5,6 +5,7 @@ from typing import Any
 
 import structlog
 
+from athena.aiassets import scan as ai_assets
 from athena.audit import record
 from athena.codefindings import record_code_scan
 from athena.config import get_settings
@@ -18,8 +19,16 @@ from athena.inventory.service import (
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
 from athena.scanners import manifests, misconfig, secrets, startup_hooks, syft
-from athena.scanners.git import CheckoutError, clone, remove_checkout
+from athena.scanners.git import (
+    CheckoutError,
+    clone,
+    ensure_full_history,
+    remote_heads,
+    remove_checkout,
+)
 from athena.scanners.sandbox import SandboxError
+from athena.supplychain import agent_framework, wfx
+from athena.workers import content_scans
 
 log = structlog.get_logger(__name__)
 
@@ -46,9 +55,13 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
         checkout, commit = clone(url, work_volume=work_volume, ref=ref)
         if get_settings().code_scans_enabled:
             try:
-                _scan_code(asset_id, checkout, work_volume=work_volume, commit=commit)
+                _scan_code(asset_id, checkout, work_volume=work_volume, commit=commit, url=url)
             except Exception as exc:  # noqa: BLE001
                 log.warning("repository.code_scan_aborted", asset=asset_id, error=str(exc))
+            try:
+                _scan_supply_chain(asset_id, checkout, url=url, ref=ref, commit=commit)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("repository.supply_chain_aborted", asset=asset_id, error=str(exc))
         result, tool_version = syft.scan_directory(checkout, work_volume=work_volume)
 
         if not result.ok:
@@ -82,6 +95,7 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
         count = record_components(session, asset=asset, run=run, components=components)
 
         status = "partial" if warnings else "succeeded"
+        malicious = agent_framework.evaluate(session, asset, complete=status == "succeeded")
         finish_scan(
             session,
             run,
@@ -96,6 +110,7 @@ def scan_repository(payload: dict[str, Any]) -> dict[str, Any]:
                 "warnings": len(warnings),
                 "warning_sample": warnings[:10],
                 "notes": sorted(set(notes))[:10],
+                "malicious_packages": malicious,
             },
             error=_gap_summary(warnings, gap_count=len(manifest_gaps)),
         )
@@ -135,8 +150,21 @@ def _image_version(image: str) -> str | None:
     return tail.split(":", 1)[1] if ":" in tail else None
 
 
-def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -> None:
+def _history_complete(url: str | None, checkout: str, *, work_volume: str) -> bool:
+    if not url:
+        return False
+    try:
+        return ensure_full_history(url, checkout, work_volume=work_volume)
+    except (CheckoutError, SandboxError) as exc:
+        log.warning("repository.history_not_deepened", checkout=checkout, error=str(exc)[:200])
+        return False
+
+
+def _scan_code(
+    asset_id: str, checkout: str, *, work_volume: str, commit: str, url: str | None = None
+) -> None:
     settings = get_settings()
+    history_complete = _history_complete(url, checkout, work_volume=work_volume)
     scanners = (
         ("secrets", "gitleaks", settings.gitleaks_image),
         ("misconfiguration", "trivy", settings.trivy_image),
@@ -148,16 +176,15 @@ def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -
         error = None
         try:
             if scan_kind == "secrets":
-                result = secrets.scan(checkout, work_volume=work_volume)
-            else:
-                result = misconfig.scan(checkout, work_volume=work_volume)
-            if not result.ok:
+                found = secrets.run(
+                    checkout, work_volume=work_volume, work_dir=settings.work_dir,
+                    history_complete=history_complete,
+                )
+                status, observations, error = found.status, found.observations, found.error
+                stats.update(found.stats)
+            elif not (result := misconfig.scan(checkout, work_volume=work_volume)).ok:
                 status = "timeout" if result.timed_out else "failed"
                 error = f"{tool} failed: {result.diagnosis}: {result.stderr.strip()[-300:]}"
-            elif scan_kind == "secrets":
-                observations = secrets.parse(result.stdout, checkout=checkout)
-                status = "succeeded"
-                stats["scope"] = "working tree only; history not searched"
             else:
                 observations, summary = misconfig.parse(result.stdout)
                 version = misconfig.version_of(result.stdout) or version
@@ -194,6 +221,17 @@ def _scan_code(asset_id: str, checkout: str, *, work_volume: str, commit: str) -
         log.info("repository.code_scanned", asset=asset_id, tool=tool, status=status,
                  **counts)
     _scan_startup_hooks(asset_id, checkout, commit=commit)
+    content_scans.scan_yara(asset_id, checkout, stats={"commit": commit[:12]})
+    _scan_ai_assets(asset_id, checkout, commit=commit)
+
+
+def _scan_ai_assets(asset_id: str, checkout: str, *, commit: str) -> None:
+    try:
+        ai_assets.scan_checkout(
+            asset_id, pathlib.Path(get_settings().work_dir) / checkout, commit=commit
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("repository.ai_assets_failed", asset=asset_id, error=type(exc).__name__)
 
 
 def _scan_startup_hooks(asset_id: str, checkout: str, *, commit: str) -> None:
@@ -231,6 +269,82 @@ def _scan_startup_hooks(asset_id: str, checkout: str, *, commit: str) -> None:
         publish(session, topic="assets", subject_id=str(asset_id))
     log.info("repository.code_scanned", asset=asset_id, tool=startup_hooks.TOOL,
              status=status, **counts)
+
+
+WORKFLOW_BASELINE = "workflow_files"
+
+
+def _scan_supply_chain(
+    asset_id: str, checkout: str, *, url: str, ref: str | None, commit: str
+) -> None:
+    root = pathlib.Path(get_settings().work_dir) / checkout
+    with session_scope() as session:
+        asset = session.get(Asset, asset_id)
+        if asset is None:
+            return
+        baseline = (asset.attributes or {}).get(WORKFLOW_BASELINE)
+    baseline = baseline if isinstance(baseline, dict) else None
+    if baseline is not None and baseline.get("ref") != ref:
+        baseline = None
+
+    observations: list = []
+    problems: list[str] = []
+    stats: dict[str, Any] = {"commit": commit[:12]}
+    snapshot = None
+    try:
+        snapshot = wfx.workflow_snapshot(root)
+        observations += wfx.workflow_names(snapshot.files, commit=commit)
+        if baseline is not None:
+            observations += wfx.workflow_changes(
+                snapshot.files,
+                baseline.get("files") or {},
+                commit=commit,
+                previous_commit=baseline.get("commit"),
+            )
+        stats.update(
+            workflows=len(snapshot.files),
+            workflow_baseline="compared" if baseline is not None else "recorded",
+            workflows_unread=snapshot.unread[:20],
+        )
+        if not snapshot.complete:
+            problems.append(
+                f"{len(snapshot.unread)} workflow file(s) not read"
+                + ("; workflow limit reached" if snapshot.truncated else "")
+            )
+        observations += wfx.probe_file(root, commit=commit)
+    except Exception as exc:  # noqa: BLE001
+        snapshot = None
+        problems.append(f"workflows: {type(exc).__name__}: {exc}"[:300])
+
+    try:
+        heads = wfx.parse_heads(remote_heads(url))
+        observations += wfx.branches(heads)
+        stats.update(branches=len(heads.branches), branches_truncated=heads.truncated)
+        if not heads.complete:
+            problems.append(
+                f"{heads.malformed} malformed branch line(s)"
+                + ("; branch limit reached" if heads.truncated else "")
+            )
+    except (CheckoutError, SandboxError) as exc:
+        problems.append(f"branches not listed: {exc}"[:300])
+
+    status = "succeeded" if not problems else "partial"
+    with session_scope() as session:
+        asset = session.get(Asset, asset_id)
+        if asset is None:
+            return
+        counts = record_code_scan(
+            session, asset=asset, kind=wfx.KIND, tool=wfx.TOOL,
+            tool_version=wfx.TOOL_VERSION, status=status, observations=observations,
+            error="; ".join(problems)[:500] or None, stats=stats,
+        )
+        if snapshot is not None and snapshot.complete:
+            asset.attributes = {
+                **asset.attributes,
+                WORKFLOW_BASELINE: {"ref": ref, "commit": commit, "files": snapshot.files},
+            }
+        publish(session, topic="assets", subject_id=str(asset_id))
+    log.info("repository.code_scanned", asset=asset_id, tool=wfx.TOOL, status=status, **counts)
 
 
 def _gap_summary(warnings: list[str], *, gap_count: int) -> str | None:

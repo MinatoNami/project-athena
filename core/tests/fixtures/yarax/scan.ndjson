@@ -1,0 +1,3 @@
+{"path":"/work/checkout-0123456789ab/site-packages/agent_framework.pth","rules":[{"identifier":"pth_hook_runs_encoded_payload","namespace":"default","meta":{"description":"A .pth-style start-up line decodes and runs a hidden payload","severity":"critical","reference":"agent-framework 1.26.1 and 1.26.2"}}]}
+error: scanning "/work/checkout-0123456789ab/locked.bin": Permission denied (os error 13)
+{"path":"/work/checkout-0123456789ab/.github/workflows/ci.yml","rules":[{"identifier":"workflow_dumps_runner_secrets","namespace":"ci","tags":["wfx"],"meta":[["description","A CI workflow reads runner memory or dumps every secret"],["severity","bogus"],["score",90]]},{"identifier":"no_meta_rule"}]}

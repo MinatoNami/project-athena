@@ -25,6 +25,7 @@ from athena.nodes import host_state
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
 from athena.remediation import link_image_source
+from athena.supplychain import agent_framework
 
 log = structlog.get_logger(__name__)
 
@@ -78,7 +79,7 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             with session.begin_nested():
                 stats = _apply(
                     session, asset=asset, run=run, capability=capability, data=data,
-                    tool_version=node.agent_version,
+                    tool_version=node.agent_version, node_id=node.id,
                 )
         except Exception as exc:  # noqa: BLE001
             finish_scan(
@@ -131,11 +132,12 @@ def _newer_observation_applied(session, *, task: NodeTask, asset: Asset) -> bool
 
 
 def _apply(
-    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None
+    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None,
+    node_id=None,
 ) -> dict[str, Any]:
     stats = _dispatch(
         session, asset=asset, run=run, capability=capability, data=data,
-        tool_version=tool_version,
+        tool_version=tool_version, node_id=node_id,
     )
 
     if capability in ("list_ports", "inspect_docker"):
@@ -144,7 +146,8 @@ def _apply(
 
 
 def _dispatch(
-    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None
+    session, *, asset: Asset, run, capability: str, data: Any, tool_version: str | None = None,
+    node_id=None,
 ) -> dict[str, Any]:
     match capability:
         case "get_system_info":
@@ -160,13 +163,19 @@ def _dispatch(
         case "inspect_docker":
             return _docker(session, asset=asset, data=data)
         case "check_file_integrity":
-            return host_state.file_integrity(session, asset=asset, run=run, data=data)
+            return host_state.file_integrity(
+                session, asset=asset, run=run, data=data, node_id=node_id
+            )
         case "list_pth_files":
             return host_state.pth_files(
                 session, asset=asset, run=run, data=data, tool_version=tool_version
             )
         case "list_agent_configs":
-            return host_state.agent_configs(session, asset=asset, run=run, data=data)
+            node = session.get(Node, node_id) if node_id else None
+            return host_state.agent_configs(
+                session, asset=asset, run=run, data=data,
+                user_paths=node.user_paths if node is not None else None,
+            )
         case "list_binaries":
             return host_state.binaries(session, asset=asset, run=run, data=data)
         case "list_auth_events":
@@ -236,7 +245,8 @@ def _packages(session, *, asset: Asset, run, data: list) -> dict[str, Any]:
     count = record_components(
         session, asset=asset, run=run, components=components, conclusive=malformed == 0
     )
-    return {"packages": count}
+    malicious = agent_framework.evaluate(session, asset, complete=malformed == 0)
+    return {"packages": count, "malicious_packages": malicious}
 
 
 def _process_name(raw: str | None) -> str | None:

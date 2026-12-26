@@ -13,9 +13,11 @@ from athena.scanners.sandbox import Mount, SandboxSpec, run_sandboxed
 log = structlog.get_logger(__name__)
 
 CLONE_TIMEOUT = 600
+LS_REMOTE_TIMEOUT = 120
 
 _SAFE_URL = re.compile(r"^(https://|git@|ssh://)[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 CLONE_PURPOSE = "git.clone"
+LS_REMOTE_PURPOSE = "git.ls-remote"
 
 
 class CheckoutError(RuntimeError):
@@ -31,7 +33,7 @@ def _validate(url: str) -> None:
             raise CheckoutError(f"Refusing to clone a URL containing {scheme!r}")
 
 
-def clone_egress(url: str) -> EgressAllowlist:
+def clone_egress(url: str, *, purpose: str = CLONE_PURPOSE) -> EgressAllowlist:
     parts = urlsplit(url)
     if parts.scheme != "https":
         raise CheckoutError(
@@ -43,7 +45,7 @@ def clone_egress(url: str) -> EgressAllowlist:
     except (EgressPolicyError, ValueError) as exc:
         raise CheckoutError(f"Refusing to clone from an unusable host: {exc}") from exc
     return EgressAllowlist(
-        purpose=CLONE_PURPOSE,
+        purpose=purpose,
         destinations=(destination,),
         subject=_without_credentials(url),
     )
@@ -100,6 +102,26 @@ def clone(
     return checkout, commit
 
 
+def remote_heads(url: str) -> str:
+    _validate(url)
+    egress = clone_egress(url, purpose=LS_REMOTE_PURPOSE)
+    result = run_sandboxed(
+        SandboxSpec(
+            image=get_settings().git_image,
+            command=["ls-remote", "--heads", "--", url],
+            egress=egress,
+            timeout=LS_REMOTE_TIMEOUT,
+            env={"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+    )
+    if not result.ok:
+        raise CheckoutError(
+            f"Listing branches failed ({'timeout' if result.timed_out else result.exit_code}): "
+            f"{result.stderr.strip()[-400:]}"
+        )
+    return result.stdout
+
+
 def remove_checkout(checkout: str, *, work_volume: str) -> None:
     if not re.fullmatch(r"checkout-[0-9a-f]{12}", checkout):
         log.warning("checkout.refused_removal", checkout=checkout)
@@ -112,3 +134,46 @@ def remove_checkout(checkout: str, *, work_volume: str) -> None:
             timeout=120,
         )
     )
+
+
+DEEPEN_TIMEOUT = 900
+_CHECKOUT = re.compile(r"checkout-[0-9a-f]{12}")
+
+
+def is_shallow(checkout: str, *, work_volume: str) -> bool | None:
+    if not _CHECKOUT.fullmatch(checkout):
+        raise CheckoutError(f"Refusing to inspect an unexpected checkout name {checkout!r}")
+    result = run_sandboxed(
+        SandboxSpec(
+            image=get_settings().git_image,
+            command=["-C", f"/work/{checkout}", "rev-parse", "--is-shallow-repository"],
+            mounts=[Mount(volume=work_volume, target="/work", read_only=True)],
+            timeout=60,
+            env={"GIT_CONFIG_NOSYSTEM": "1", "HOME": "/tmp"},  # noqa: S108
+        )
+    )
+    answer = result.stdout.strip()
+    if not result.ok or answer not in ("true", "false"):
+        return None
+    return answer == "true"
+
+
+def ensure_full_history(url: str, checkout: str, *, work_volume: str) -> bool:
+    shallow = is_shallow(checkout, work_volume=work_volume)
+    if shallow is False:
+        return True
+    _validate(url)
+    result = run_sandboxed(
+        SandboxSpec(
+            image=get_settings().git_image,
+            command=["-C", f"/work/{checkout}", "fetch", "--unshallow", "--quiet", "origin"],
+            mounts=[Mount(volume=work_volume, target="/work", read_only=False)],
+            egress=clone_egress(url),
+            timeout=DEEPEN_TIMEOUT,
+            env={"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+    )
+    if not result.ok:
+        log.warning("checkout.deepen_failed", checkout=checkout, reason=result.diagnosis)
+        return False
+    return is_shallow(checkout, work_volume=work_volume) is False

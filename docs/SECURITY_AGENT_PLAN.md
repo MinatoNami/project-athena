@@ -113,7 +113,7 @@ Extension patterns used below:
   - A replayed key returns the original response.
   - Break-glass writes an audit entry.
 - **Done when:** two users with different roles exist, and one cannot approve their own request.
-- **Status, 28 November 2026:** **Partial.** Route roles and step-up are done: 9c6e747, a3ba2f9, 5ed85db, ce4b85c, 48afb8b, a2f790f. TOTP (b7d200d), break-glass (7d07b91), user management (e0ace1f, cf23d01) and BFF CSRF protection (f3bce6c) have landed. `Idempotency-Key` replay landed in 2cc4556, 90bd1f9 and 1bf6189. An independent review then led to five fixes: a TOTP failure lockout (49a9c7c), ASCII-only codes (5733e89), a last-admin guard (1f5c5ba), invite expiry (282a419) and a safe 0021 downgrade (6957176). A second review hardened these paths. `Idempotency-Key` now reserves the key before the handler runs, so an overlapping or post-crash retry gets 409 and never re-executes; credential-bearing responses (invite, MFA enrolment, enrol tokens) are never stored; the query string is part of the fingerprint; and human node mutations replay while agent endpoints stay outside. MFA checks and login take the account's row lock before the lockout count and the password check. IP-level rate limiting landed on 21 December 2026 (0aec995, 0c553bf): login, bootstrap, step-up and MFA confirmation share a per-address sliding window that answers 429 with `Retry-After`, audits each trip once, and trusts forwarded addresses only from `ATHENA_TRUSTED_PROXIES`; the BFF always sends the client address it observed. The limiter is in-process, so each additional API process gets its own budget. Open: the self-approval check, which needs the approvals of 1.1.
+- **Status, 28 November 2026:** **Partial.** Route roles and step-up are done: 9c6e747, a3ba2f9, 5ed85db, ce4b85c, 48afb8b, a2f790f. TOTP (b7d200d), break-glass (7d07b91), user management (e0ace1f, cf23d01) and BFF CSRF protection (f3bce6c) have landed. `Idempotency-Key` replay landed in 2cc4556, 90bd1f9 and 1bf6189. An independent review then led to five fixes: a TOTP failure lockout (49a9c7c), ASCII-only codes (5733e89), a last-admin guard (1f5c5ba), invite expiry (282a419) and a safe 0021 downgrade (6957176). A second review hardened these paths. `Idempotency-Key` now reserves the key before the handler runs, so an overlapping or post-crash retry gets 409 and never re-executes; credential-bearing responses (invite, MFA enrolment, enrol tokens) are never stored; the query string is part of the fingerprint; and human node mutations replay while agent endpoints stay outside. MFA checks and login take the account's row lock before the lockout count and the password check. IP-level rate limiting landed on 21 December 2026 (0aec995, 0c553bf): login, bootstrap, step-up and MFA confirmation share a per-address sliding window that answers 429 with `Retry-After`, audits each trip once, and trusts forwarded addresses only from `ATHENA_TRUSTED_PROXIES`; the BFF always sends the client address it observed. The limiter is in-process, so each additional API process gets its own budget. Open: the self-approval check lands with 1.1 on the Phase 1 branch; the signer already refuses self-approval (7f54d0b).
 
 **0.2 Allowlist the jobs API.**
 
@@ -130,7 +130,7 @@ Extension patterns used below:
   - On existing installs the conditional grants in `core/athena/db/migrations/versions/0003_executor_role.py` already ran as no-ops, and 0003 grants only SELECT on `job` and INSERT on `audit_event` anyway. So migration `0024_roles_and_grants` re-grants explicitly, including SELECT and UPDATE on the new grants table.
 - **Touch:** `deploy/compose.yaml` (per-service credentials), `deploy/scripts/gen-secrets.sh`, and `athena doctor` failing when a role is missing.
 - **Tests:** connecting as each role, forbidden statements fail; for example, api cannot `DROP TRIGGER`, and the executor cannot write `finding`. Under the deployed roles, audit appends succeed, `GET /audit` and `GET /audit/verify` pass, and `UPDATE` and `DELETE` on `audit_event` are denied.
-- **Status, 21 December 2026:** **Partial:** 2c0f94d, fbe4698, 807588d, ccd3abb. Migration 0024 creates NOLOGIN roles for api, worker, scheduler, signer and executor and grants a fixed matrix derived from what each service's code writes; `audit_event` is SELECT and INSERT only for every role. Later migrations grant their own tables, and a test fails on any table no service is granted. The egress proxy has its own role limited to the sandbox tables, and no master or node signing key. `athena migrate` turns on each role's login from its password file using a SCRAM verifier, compose gives every service its own credentials, and `athena doctor` fails when a role is missing or a service connects as a superuser. Open: migrate still connects as the Postgres bootstrap superuser rather than a dedicated `athena_migrate` owner, and the signer's grants arrive with 0.4.
+- **Status, 21 December 2026:** **Partial:** 2c0f94d, fbe4698, 807588d, ccd3abb. Migration 0024 creates NOLOGIN roles for api, worker, scheduler, signer and executor and grants a fixed matrix derived from what each service's code writes; `audit_event` is SELECT and INSERT only for every role. Later migrations grant their own tables, and a test fails on any table no service is granted. The egress proxy has its own role limited to the sandbox tables, and no master or node signing key. `athena migrate` turns on each role's login from its password file using a SCRAM verifier, compose gives every service its own credentials, and `athena doctor` fails when a role is missing or a service connects as a superuser. The 0.4 signer role and grants arrived with 51fbb05. Since 21 December 2026, migrate connects as a dedicated non-superuser `athena_migrate` owner created once by `athena db-bootstrap`, the only step that uses the superuser, and `athena doctor` reports a superuser migrate (94341fe). Open: nothing.
 
 **0.4 A signer service and grants.**
 
@@ -145,7 +145,7 @@ Extension patterns used below:
   - The signer signs the canonical JSON that `GrantVerifier` checks.
 - **Touch:** a new service in `deploy/compose.yaml`; the grants and `change_record` tables in migration 0022.
 - **Tests:** a sign and verify round trip; refusal of expired, replayed, wrong-target, wrong-key and dry-run-mismatched grants; the signer refuses an approval row inserted directly into the database without a valid approver-signed proof; a signer acceptance test connects as the api role, writes approval, session and `step_up_at` state however it likes, and confirms no grant is issued; proofs bound to a different action, target, parameters or dry-run digest are refused; submitting one assertion repeatedly or concurrently yields at most one grant; an expired challenge yields none; a recurring identical action needs a new challenge; enrolment succeeds from an empty credential table through the host-local command, is rejected through the api role, and needs an existing admin proof once a credential exists.
-- **Status, 28 November 2026:** **Not started.** No service loads the grant private key yet.
+- **Status, 21 December 2026:** **Done:** 51fbb05, 7f54d0b, 2f9130a, 217e171, 67a4f52. The signer runs as its own service and is the only holder of the grant and mandate private keys. It issues a grant only for a WebAuthn assertion over its own single-use challenge, bound to the change record's dry-run hash, and refuses self-approval and a halted system. Callers authenticate with per-caller HMAC secrets and reach only their own endpoints. Mandates are checked against their finding and policy before signing and stored append-only. Grants can be revoked through `POST /api/v1/grants/{id}/revoke`. Open: attestation formats other than `none`.
 
 **0.5 Executor skeleton.**
 
@@ -159,7 +159,7 @@ Extension patterns used below:
   - A new `executor/tests/` suite.
   - A cross-implementation test in `core/tests/`, with the executor package installed as a test dependency, that hashes the same records both ways and requires identical chains.
 - **Done when:** on a database migrated through Phase 0 only (no 0024), a `noop` change record is created, approved with a signer-verified assertion, granted and run end to end with audit entries, `GET /audit/verify` passes, and the executor still imports without core.
-- **Status, 28 November 2026:** **Partial.** The action registry, plan-hash runner and stricter grant checks (1684834), the audit writer that extends core's chain (8cbdb05) and the parity test in CI (332e211) exist. Open: grant claiming and database wiring; `main.py` still idles.
+- **Status, 21 December 2026:** **Done:** fc4c240, 73161d7, 279e710, 3fd319a, 1266401. `main.py` runs the executor service: it polls issued grants with SKIP LOCKED, refuses while halted, verifies signature, lifetime and payload against the grant row and change record, claims under the trigger-enforced contract, applies, verifies, and finalizes record, grant and audit entry in one transaction. Failed applies roll back, irreversible failures go to `needs_human`, and startup recovery is idempotent. A noop created through the API and approved with a WebAuthn assertion runs end to end with `/audit/verify` intact. Credentials are sealed to the executor's X25519 key, which core cannot open, and are opened only during apply, verify and rollback for grants that name them. The `executor-egress` proxy admits only the grant's hosts while it is applying and logs every attempt. Open: sealing in the browser, credential listing and revocation, a connection log view, and a live Docker run.
 
 **0.6 Extend the boundary tests.** Extend `core/tests/test_boundaries.py`:
 
@@ -168,7 +168,7 @@ Extension patterns used below:
 - Only the signer references the private-key paths.
 - The investigation registry stays read-only. Strengthen `core/tests/test_investigation.py`, which checks only names today, to run every tool inside a read-only transaction with outbound network blocked and assert no writes and no remote calls.
 
-**Status, 21 December 2026:** **Partial.** The executor-side checks (3c0793b), the registry's read-only behaviour (8b66132), and the approval and remediation import checks (bd40458), which follow imports transitively and pick up future approval modules by name, are done. Open: the private-key path check, which waits for the signer in 0.4.
+**Status, 21 December 2026:** **Done:** 3c0793b, 8b66132, bd40458, 217e171, 3fd319a. Only `athena_signer` names a grant or mandate private-key path and only the signer mounts them; only the executor names and mounts its sealing key, and core has no code path that opens a sealed credential. Open: nothing.
 
 **0.7 Kill switch and pause.**
 
@@ -179,7 +179,7 @@ Extension patterns used below:
 - **Why:** CrowdStrike's AI Kill Switch.
 - **Touch:** migration `0022_control_state`.
 - **Tests:** while halted, refusals are logged and queued work stays queued, never dropped.
-- **Status, 28 November 2026:** **Partial:** 67713f4, d0f2b4a, 1a08cb3. The halt, per-finding pause and cancel, and the gateway and claim checks have landed, behind step-up routes. Triage jobs obey the same checks as investigations: a halted or held `triage.finding` is neither scheduled, claimed nor run, a halt after claim returns the job to the queue without a verdict, and cancel removes it. Open: the signer and executor checks (neither is wired to the database yet), and the dashboard banner.
+- **Status, 21 December 2026:** **Done:** 67713f4, d0f2b4a, 1a08cb3, 7f54d0b, 73161d7. The signer refuses grants and mandates while halted, and the executor leaves issued grants unclaimed with one audit entry per halt. The dashboard shows the halt banner. Open: nothing.
 
 **0.8 CI coverage.** Run `python -m evals.harness --deterministic-only` (`core/evals/harness.py`) against CI Postgres; `core/evals/README.md` says it runs in CI, but it does not. Also run `npm test` in `web/` and the executor tests, on Go 1.27.3.
 
@@ -279,6 +279,8 @@ Extension patterns used below:
 
 **Status, 21 December 2026:** **Partial:** d8559ea, d66cdab. `finding.kind`, `class_uid`, subject columns and per-kind fingerprints landed in migration 0027, with a CHECK that keeps the vulnerability columns required for vulnerabilities; every vulnerability query filters on kind explicitly; `GET /export/ocsf` exports OCSF 1.10 JSON. Open: moving `code_finding` into this lifecycle, producers and views for the new kinds, and checking the OCSF field names against the pinned 1.10 schema.
 
+**Status, 21 December 2026 (Phase 2 close):** **Done:** a245b05, 3e02dce, 890e3d4, 2d2ede9, 7376c52, d431e16, 06c12fa. Migration 0050 moves `code_finding` rows into `finding` and leaves a read-only `code_finding` view; `record_code_scan` keeps its signature and writes `secret`, `misconfiguration`, `malicious_package` and `ai_asset` findings, resolving only after a succeeded scan. Matches on malicious advisories raise `malicious_package` findings alongside the vulnerability. `GET /kind-findings` and the `/kind-findings` page show the non-vulnerability kinds. The OCSF export was checked against the published 1.10.0 schema, fixed, and is tested against a vendored subset (ADR 0030). Follow-ups, not blockers: a state-change API for these kinds and a curated feed of known-bad `.pth` hashes.
+
 **2.2 Vulnerability intel breadth.**
 
 - **Build:**
@@ -300,6 +302,8 @@ Extension patterns used below:
 
 **Status, 21 December 2026:** **Partial:** 6aea7ea, e3916b2, 0de5e0d, c8023cc, 972416f. CSAF 2.0 and 2.1 ingestion (provider discovery, ROLIE and `changes.csv`, rpm ranges per release, withdrawal of revoked 2.1 documents, providers from `ATHENA_CSAF_PROVIDERS`), the node now reports rpm epochs, and 38 new version vectors, one of which fixed Java update-number ordering. No migration was needed. Open: Vulnerability-Lookup aliases, CISA ADP from CVE Services, end-of-life findings, an NVD feed, retracting CSAF 2.0 documents that disappear, checking `.sha256` and `.asc` signatures, and EUS hosts also matching mainline ranges.
 
+**Status, 21 December 2026 (Phase 2 close):** **Done:** f2d9dc5, 081e808, fcbf6dd, 3a61412, 6cb3af6, 062dd9e, 04d71fa. CSAF 2.0 documents that vanish from a complete listing are retracted through the withdrawal path; `.sha256`, `.sha512` and `.asc` are checked (gpg with fingerprints pinned from provider metadata; anything unverifiable is recorded as unverified, never signed) with `ATHENA_CSAF_SIGNATURE_REQUIRED` (migration 0052, ADR 0032). OS end-of-life dates from endoflife.date raise `exposure` findings. NVD API 2.0 is a partial source: its CPE ranges never override an ecosystem source and NVD alone never clears a pair. CISA ADP data comes from CVE Services and replaces the Vulnrichment repo. Vulnerability-Lookup aliases are fetched over HTTP only, off by default (migration 0051, ADR 0033, `docs/VULNERABILITY_LOOKUP.md`). EUS, AUS, E4S and TUS hosts match both their stream and the mainline ranges. Not verified live: the endoflife.date slugs for rhel, rocky-linux, sles, opensuse and oracle-linux, the EUVD response shape, and gpg against a real provider. Runtime end-of-life is not built.
+
 **2.3 Read-only node collectors.**
 
 - **Build:**
@@ -312,6 +316,8 @@ Extension patterns used below:
 - **Tests:** Go fixture tests; `core/tests/test_node_ingest.py`; the CI no-shell grep still passes.
 
 **Status, 21 December 2026:** **Partial:** dbcb28a, 97884e9, 37c78d7. Processes, services, file integrity, `.pth` files (classified as code findings), agent and MCP configs (names and hashes only), ELF build IDs and auth events are collected with fixed arguments and stored in migration 0029; only a complete run replaces a host's rows. Open: the journal drop-in for auth events, the per-user opt-in, an API and views for host state, and findings for integrity changes.
+
+**Status, 21 December 2026 (Phase 2 close):** **Done:** 1b3ee77, 76743c5, 898f584, 0c2ac2f, 5ea5898, 6297d62, 508bf5a, 26fd7d5. Each node's processes, services, files, binaries and auth events are served under `/nodes/{id}/...` and shown on `/nodes/[id]`. File-integrity changes against an accepted baseline raise audited `misconfiguration` findings that never auto-resolve, and an operator accepts a new baseline with step-up (migration 0053, ADR 0031). `deploy/node/athena-node.service.d/auth-journal.conf` is the opt-in journal drop-in (`install-node.sh --auth-journal`). Per-user paths are opt-in through `user-paths.conf.template` and `--user-path`, recorded on enrolment and audited; the agent reads only paths both core and the host list (migration 0059, ADR 0038). Limits: a listed file must be readable by `athena-node`, and changing the list means re-enrolling.
 
 **2.4 Supply-chain detections.**
 
@@ -328,6 +334,8 @@ Extension patterns used below:
 - **Touch:** `core/athena/workers/repository.py`, `core/athena/workers/image.py`, and the malicious-source handling from `0020_source_malicious.py`. The workflow-run checks need the forge connector (1.2).
 - **Risks:** the indicators come from vendor blogs, and the counts differ.
 
+**Status, 21 December 2026 (Phase 2 close):** **Partial, waiting on 1.2 and 5.4:** ea2ebe2, 0d16988, d940693, 7f92151, 46cc4c2, 8879ccf, 98f22a4, 995f4e9, a1db17d. Images are exported and extracted in the sandbox with path, link, size and file-count limits; an incomplete extraction makes every scan of it partial (ADR 0034). The `agent-framework` rules flag 1.26.1 and 1.26.2 (clean pin 1.26.0) and both published `.pth` hooks in repositories, host site-packages and image layers, stepping aside once the OSV malicious advisory exists (ADR 0037). The wfx-loot checks that need no forge run on repository scans: changed workflow files, `build-audit-*` workflows and the probe file, and `wfx-docs`, random `chore/` and `ci-check-` branches from `ls-remote`. Open: the run-number gap and probe-PR checks are built and tested behind `ForgeReader` (`core/athena/supplychain/forge.py`) but wait on the forge connector (1.2); the cloud indicators wait on 5.4; PyPI provenance waits on a machine-readable signal; changed-workflow findings have no operator-accepted baseline yet.
+
 **2.5 Secrets.**
 
 - **Build:**
@@ -338,6 +346,8 @@ Extension patterns used below:
   - Betterleaks v2 is a release candidate (rc.9 removed `reason`), so use stable v1.10.1.
   - TruffleHog is AGPL and may run only as a subprocess.
 
+**Status, 21 December 2026 (Phase 2 close):** **Partial, waiting on 4.2:** 0c44dc3, 6bff588. Gitleaks now runs with the defaults plus 42 AI-provider rules vendored from Betterleaks v1.10.1 (MIT, licence and source commit recorded beside the rules). It scans the full git history as well as the working tree, deepening shallow clones; history-only hits carry the commit, author time and path, and a clone that stays shallow makes the run partial. Only an HMAC of each value and a short preview are stored (ADR 0036). Open: live validation, an executor action under a grant (4.2). Not verified: the rules were taken from extracted page text, not a byte-checked download, and have not run against the real gitleaks image.
+
 **2.6 AI asset inventory.**
 
 - **Build:**
@@ -346,7 +356,11 @@ Extension patterns used below:
   - Export AI assets as AI-BOM components, moving `core/athena/export/cyclonedx.py` from `SPEC_VERSION = "1.6"` to 1.7 (2.0 is not yet ratified).
 - **Why:** MCP gateways had vulnerabilities fixed this month. Snyk agent-scan sends data off the box, which conflicts with `local_only`.
 
+**Status, 21 December 2026 (Phase 2 close):** **Done:** 6b6dec9, ff47ec7, 1a955a4, af5ad8a, 6bbff1c. MCP and agent configs are inventoried from repositories (a documented list of client config locations) and from the node collector, with secrets redacted and only env and header names kept (migration 0055). Risky configs raise `ai_asset` findings. Cisco MCP Scanner runs in static YARA mode in the sandbox with no network; its image must be pinned by version and digest and is refused otherwise, and upstream publishes none, so until a release pipeline builds one every scan records a failed run, never a clean one. CycloneDX export is now 1.7 with AI-BOM services and components (ADR 0035). `GET /ai-assets` and the `/ai` page show them. LLM mode stays off until it can run through the gateway.
+
 **2.7 YARA-X.** A new sandboxed scanner, `core/athena/scanners/yarax.py`, with its image pinned, for repository checkouts and extracted image layers (2.4). Rules must be recompiled on engine upgrades: 1.25 (26 November 2026) changed the compiled format.
+
+**Status, 21 December 2026 (Phase 2 close):** **Done:** 0d16988, 29b9d40, 61f53aa. `core/athena/scanners/yarax.py` runs YARA-X in the sandbox over repository checkouts and extracted image layers. Rules ship as source; compiled rules are cached by engine version, image digest and rules hash, and an engine change recompiles. Matches become `malicious_package` findings. Not verified: the default image is a community build pinned by digest, because VirusTotal publishes none; operators should build `deploy/scanners/yarax/Dockerfile` and pin their own. The shipped rules have not been compiled by a real `yr`.
 
 ### Phase 3: Investigation depth
 
@@ -479,7 +493,7 @@ Extension patterns used below:
 
 ### Track S: Self-protection (throughout)
 
-- **S.1 A dedicated sandbox runner.** The worker's read-write Docker socket (`deploy/compose.yaml`, line 94) exists only for `docker run` and `docker pull` in `core/athena/scanners/sandbox.py`. Image reads already go through the read-only proxy, which cannot launch containers (`POST: 0`). A sandbox-runner service takes the socket and exposes one narrow API: run a validated `SandboxSpec` with a pinned digest, an allowlisted network, no privileged mode and no host mounts. The worker loses the socket. This is M8's sandbox-launcher privilege reduction.
+- **S.1 A dedicated sandbox runner.** The worker's read-write Docker socket (`deploy/compose.yaml`, line 94) exists only for `docker run` and `docker pull` in `core/athena/scanners/sandbox.py`. Image reads already go through the read-only proxy, which cannot launch containers (`POST: 0`). A sandbox-runner service takes the socket and exposes one narrow API: run a validated `SandboxSpec` with a pinned digest, an allowlisted network, no privileged mode and no host mounts. The worker loses the socket. This is M8's sandbox-launcher privilege reduction. **Status, 21 December 2026: Done** (fa446bf, 50ad864): a separate `sandbox-runner` service holds the Docker socket and re-checks every launch against its image and spec allowlist; the worker reaches it over an HMAC-signed channel with replay protection, and holds no socket. Open: a live Docker run.
 - **S.2 Self-scan.** Athena scans its own repository, images and dependencies on every release. A KEV-listed or malicious hit fails the release. **Status, 21 December 2026: Done in CI** (3836321): `self-scan.yml` runs OSV-Scanner and Trivy on pull requests, main, daily and releases, gated by `.github/scripts/self_scan_gate.py` with an expiring allowlist; not yet run in GitHub Actions.
 - **S.3 SLSA and Sigstore.** SLSA provenance and Sigstore signing for the images and the node binary. Verify them in `deploy/deploy.sh` and `deploy/node/install-node.sh`. **Status, 21 December 2026: Partial** (42330e6, cad4ee2): a tag-triggered release signs images and the node binary keylessly with provenance, the identity is pinned in `deploy/release-identity.env`, and `deploy.sh --release` and `install-node.sh` verify before use, failing closed unless `--skip-verify REASON` is given and logged. Open: multi-arch images, provenance checks in node install, and a first run in GitHub Actions.
 - **S.4 Behavioural baselines for Athena's own agents.** Build them from the audit chain and egress log: tool mix, model calls, evidence and grant requests, and egress destinations. Drift raises an alert, and optionally a pause (0.7).

@@ -34,6 +34,8 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/suppressions/{suppression_id}/revoke"),
     ("POST", "/api/v1/nodes/enrol-token"),
     ("DELETE", "/api/v1/nodes/{node_id}"),
+    ("DELETE", "/api/v1/nodes/{node_id}/user-paths"),
+    ("POST", "/api/v1/nodes/{node_id}/files/accept"),
     ("POST", "/api/v1/auth/mfa/enrol"),
     ("POST", "/api/v1/users/invite"),
     ("POST", "/api/v1/users/{user_id}/role"),
@@ -47,6 +49,13 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/notify/channels"),
     ("POST", "/api/v1/notify/channels/{channel_id}/disable"),
     ("POST", "/api/v1/notify/channels/{channel_id}/test"),
+    ("POST", "/api/v1/change-records"),
+    ("POST", "/api/v1/change-records/{record_id}/approval-challenge"),
+    ("POST", "/api/v1/change-records/{record_id}/approvals"),
+    ("POST", "/api/v1/signer/enrolments/challenge"),
+    ("POST", "/api/v1/signer/enrolments"),
+    ("POST", "/api/v1/grants/{grant_id}/revoke"),
+    ("POST", "/api/v1/executor/credentials"),
 }
 
 MUTATION_WORDS = {"apply", "rotate", "block", "isolate", "revoke", "execute", "delete"}
@@ -204,6 +213,8 @@ READ_ROUTES = [
     "/api/v1/notifications",
     "/api/v1/metrics",
     "/api/v1/code-findings",
+    "/api/v1/ai-assets",
+    "/api/v1/kind-findings",
     "/api/v1/export/openvex",
     "/api/v1/control",
 ]

@@ -22,6 +22,7 @@ dev = ["pytest==9.2.0", "ruff==0.17.3", "mypy>=1.13"]
 
 [project.scripts]
 athena = "athena.cli:main"
+athena-signer = "athena_signer.cli:main"
 
 [build-system]
 requires = ["setuptools>=75"]
@@ -32,6 +33,7 @@ include = ["athena*"]
 
 [tool.setuptools.package-data]
 "athena.llm" = ["rules/*.toml"]
+"athena.scanners" = ["yara_rules/*.yar", "rules/*.toml", "rules/*.md", "rules/*-LICENSE"]
 
 [tool.ruff]
 line-length = 100

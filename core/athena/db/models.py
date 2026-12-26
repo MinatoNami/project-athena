@@ -276,6 +276,7 @@ class Node(Base):
     platform: Mapped[str | None] = mapped_column(Text)
     arch: Mapped[str | None] = mapped_column(Text)
     capabilities: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    user_paths: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     enrolled_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -383,6 +384,7 @@ class HostFile(Base):
     first_seen: Mapped[datetime] = _observed_at()
     observed_at: Mapped[datetime] = _observed_at()
     changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    baseline: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class HostBinary(Base):
@@ -413,6 +415,31 @@ class HostAuthEvent(Base):
     observed_at: Mapped[datetime] = _observed_at()
 
 
+class AiAsset(Base):
+    __tablename__ = "ai_asset"
+
+    asset_id: Mapped[uuid.UUID] = _host_asset_key()
+    source: Mapped[str] = mapped_column(String(16), primary_key=True)
+    config_path: Mapped[str] = mapped_column(Text, primary_key=True)
+    asset_type: Mapped[str] = mapped_column(String(24), primary_key=True)
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    client: Mapped[str] = mapped_column(String(32), nullable=False)
+    transport: Mapped[str | None] = mapped_column(String(16))
+    command: Mapped[str | None] = mapped_column(Text)
+    args: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    url: Mapped[str | None] = mapped_column(Text)
+    package: Mapped[str | None] = mapped_column(Text)
+    package_ecosystem: Mapped[str | None] = mapped_column(String(16))
+    package_version: Mapped[str | None] = mapped_column(Text)
+    package_pinned: Mapped[bool | None] = mapped_column(Boolean)
+    env_keys: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    config_sha256: Mapped[str | None] = mapped_column(Text)
+    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    first_seen: Mapped[datetime] = _observed_at()
+    observed_at: Mapped[datetime] = _observed_at()
+
+
 class Vulnerability(Base):
     __tablename__ = "vulnerability"
 
@@ -435,6 +462,7 @@ class Vulnerability(Base):
     kev_forensic_triage: Mapped[bool | None] = mapped_column(Boolean)
     ssvc_cisa: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     ssvc_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    aliases_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cvss_scoring_vector: Mapped[str | None] = mapped_column(Text)
     malicious: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
@@ -488,6 +516,23 @@ class AdvisorySource(Base):
     malicious: Mapped[bool | None] = mapped_column(Boolean)
 
 
+class VulnerabilityAlias(Base):
+    __tablename__ = "vulnerability_alias"
+
+    vulnerability_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("vulnerability.id", ondelete="CASCADE"), primary_key=True
+    )
+    alias: Mapped[str] = mapped_column(Text, primary_key=True)
+    source: Mapped[str] = mapped_column(String(32), primary_key=True)
+    namespace: Mapped[str] = mapped_column(String(16), nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class IntelSource(Base):
     __tablename__ = "intel_source"
 
@@ -498,6 +543,24 @@ class IntelSource(Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     cursor: Mapped[str | None] = mapped_column(Text)
     advisories: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class CsafDocument(Base):
+    __tablename__ = "csaf_document"
+
+    provider: Mapped[str] = mapped_column(Text, primary_key=True)
+    url: Mapped[str] = mapped_column(Text, primary_key=True)
+    source_record: Mapped[str | None] = mapped_column(Text)
+    integrity: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="unchecked", server_default="unchecked"
+    )
+    integrity_detail: Mapped[str | None] = mapped_column(Text)
+    first_listed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    read_revision: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 FINDING_STATES = (
@@ -789,30 +852,23 @@ class InvestigationRecord(Base):
 
 class CodeFinding(Base):
     __tablename__ = "code_finding"
+    __table_args__ = {"info": {"is_view": True}}
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
-    asset_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("asset.id", ondelete="CASCADE"), nullable=False
-    )
-    kind: Mapped[str] = mapped_column(String(24), nullable=False)
-    tool: Mapped[str] = mapped_column(Text, nullable=False)
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    asset_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    kind: Mapped[str] = mapped_column(String(24))
+    finding_kind: Mapped[str] = mapped_column(String(24))
+    tool: Mapped[str] = mapped_column(Text)
     tool_version: Mapped[str | None] = mapped_column(Text)
-    rule_id: Mapped[str] = mapped_column(Text, nullable=False)
-    title: Mapped[str] = mapped_column(Text, nullable=False)
-    severity: Mapped[str] = mapped_column(String(16), nullable=False)
-    path: Mapped[str] = mapped_column(Text, nullable=False)
+    rule_id: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    severity: Mapped[str] = mapped_column(String(16))
+    path: Mapped[str] = mapped_column(Text)
     line: Mapped[int | None] = mapped_column(Integer)
-    fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
-    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    first_seen: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
-    )
-    last_seen: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
-    )
+    fingerprint: Mapped[str] = mapped_column(Text)
+    detail: Mapped[dict] = mapped_column(JSONB)
+    scan_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-    __table_args__ = (
-        UniqueConstraint("asset_id", "fingerprint", name="uq_code_finding_identity"),
-    )
+    state: Mapped[str] = mapped_column(finding_state_enum)
