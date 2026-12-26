@@ -349,6 +349,97 @@ def test_findings_per_run_are_capped(session, monkeypatch):
     assert len(_findings(session, host)) == 2
 
 
+def _paths(session, host):
+    from athena.db.models import HostFile
+
+    return set(
+        session.execute(select(HostFile.path).where(HostFile.asset_id == host.id)).scalars()
+    )
+
+
+def test_every_change_past_the_cap_is_reported_over_successive_scans(session):
+    host, node = _host_and_node(session)
+    cap = integrity.MAX_FINDINGS_PER_RUN
+    kept = [f"/etc/d/f{i:03}" for i in range(cap + 1)]
+    gone = ["/etc/d/y-gone", "/etc/d/z-gone"]
+    root = _dir("/etc/d")
+    _collect(session, host, node, root, *(_file(p, "a") for p in kept + gone))
+
+    changed = [root, *(_file(p, "b") for p in kept)]
+    first = _collect(session, host, node, *changed)
+    assert first["integrity_changes"] == cap + 3 and first["integrity_findings_capped"]
+    assert first["integrity_findings"] == {"created": cap}
+    assert first["removed"] == 0
+    assert _baseline(session, host, gone[0])["sha256"] == _sha("a")
+
+    second = _collect(session, host, node, *changed)
+    assert second["integrity_findings"] == {"created": 3, "refreshed": cap - 3}
+    findings = _findings(session, host)
+    assert set(findings) == {*kept, *gone}
+    for path in gone:
+        assert findings[path].detail["change"] == "disappeared"
+        assert findings[path].detail["baseline"]["sha256"] == _sha("a")
+    assert second["removed"] == 2 and _paths(session, host) == {"/etc/d", *kept}
+
+    third = _collect(session, host, node, *changed)
+    assert third["integrity_findings"] == {"refreshed": cap}
+
+
+def test_a_held_missing_file_is_compared_with_its_baseline_when_it_returns(session, monkeypatch):
+    monkeypatch.setattr(integrity, "MAX_FINDINGS_PER_RUN", 1)
+    host, node = _host_and_node(session)
+    root, a = _dir("/etc/d"), _file("/etc/d/a", "1")
+    _collect(session, host, node, root, a, _file("/etc/d/x", "1"), _file("/etc/d/y", "1"))
+    _collect(session, host, node, root, _file("/etc/d/a", "2"))
+    assert {"/etc/d/x", "/etc/d/y"} <= _paths(session, host)
+
+    outcome = _collect(session, host, node, root, a, _file("/etc/d/x", "1"),
+                       _file("/etc/d/y", "2"))
+    assert outcome["integrity_changes"] == 1
+    finding = _findings(session, host)["/etc/d/y"]
+    assert finding.detail["change"] == "modified"
+    assert finding.detail["baseline"]["sha256"] == _sha("1")
+
+
+def test_an_outdated_finding_past_the_cap_is_updated_and_can_be_accepted_as_missing(
+    session, monkeypatch
+):
+    host, node = _host_and_node(session)
+    root = _dir("/etc/d")
+    names = ("/etc/d/a", "/etc/d/b", "/etc/d/c")
+    _collect(session, host, node, root, *(_file(p, "1") for p in names))
+    _collect(session, host, node, root, *(_file(p, "2") for p in names))
+    monkeypatch.setattr(integrity, "MAX_FINDINGS_PER_RUN", 1)
+
+    # a stays as recorded, b and c disappear: both updates outrank the refresh of a.
+    _collect(session, host, node, root, _file("/etc/d/a", "2"))
+    changes = {p: f.detail["change"] for p, f in _findings(session, host).items()}
+    assert changes == {names[0]: "modified", names[1]: "disappeared", names[2]: "modified"}
+
+    # c is held as missing, so that is the state an operator reviews and accepts.
+    accepted = integrity.accept_baseline(
+        session, asset_id=host.id, path=names[2], actor="user:x", reason="gone",
+        reviewed={"file_type": "missing"},
+    )
+    assert accepted["accepted"] and accepted["resolved"] == 1
+    session.flush()
+    _collect(session, host, node, root, _file("/etc/d/a", "2"))
+    assert _paths(session, host) == {"/etc/d", names[0]}
+    assert _findings(session, host)[names[2]].state == "resolved"
+
+
+def test_findings_that_keep_changing_do_not_starve_one_another(session, monkeypatch):
+    host, node = _host_and_node(session)
+    names = ("/etc/a", "/etc/b", "/etc/c")
+    _collect(session, host, node, *(_file(p, "0") for p in names))
+    _collect(session, host, node, *(_file(p, "1") for p in names))
+    monkeypatch.setattr(integrity, "MAX_FINDINGS_PER_RUN", 1)
+    for turn in "234":
+        _collect(session, host, node, *(_file(p, turn) for p in names))
+    recorded = {f.detail["observed"]["sha256"] for f in _findings(session, host).values()}
+    assert recorded == {_sha(turn) for turn in "234"}
+
+
 def test_ingest_raises_integrity_findings_against_the_reporting_node(session, monkeypatch):
     from contextlib import contextmanager
     from datetime import UTC, datetime, timedelta

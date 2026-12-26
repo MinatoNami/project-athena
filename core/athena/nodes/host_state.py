@@ -351,14 +351,18 @@ def file_integrity(
     unhashed = sum(1 for r in rows if r["file_type"] == "file" and not r["sha256"])
     integrity.lock_asset(session, asset.id)
     previous = integrity.snapshot(session, asset)
+    # Unseen rows are dropped only after evaluation, which keeps the ones it has yet to report.
     stats = _store_files(
-        session, asset=asset, run=run, category=CATEGORY_INTEGRITY, rows=rows, complete=complete
+        session, asset=asset, run=run, category=CATEGORY_INTEGRITY, rows=rows, complete=False
     )
     if complete:
         stats.update(
             integrity.evaluate(
-                session, asset=asset, node_id=node_id, rows=rows, previous=previous
+                session, asset=asset, node_id=node_id, run_id=run.id, rows=rows, previous=previous
             )
+        )
+        stats["removed"] = _drop_unseen(
+            session, HostFile, asset=asset, run_id=run.id, category=CATEGORY_INTEGRITY
         )
     return {
         **stats,

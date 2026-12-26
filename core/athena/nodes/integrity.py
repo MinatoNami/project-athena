@@ -5,12 +5,18 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import bindparam, select, update
+from sqlalchemy import bindparam, null, select, update
 from sqlalchemy.orm import Session
 
 from athena.audit import record
 from athena.db.models import Asset, Finding, HostFile
-from athena.findings.kinds import CLOSED_STATES, FindingSpec, Subject, record_finding
+from athena.findings.kinds import (
+    CLOSED_STATES,
+    FindingSpec,
+    Subject,
+    fingerprint,
+    record_finding,
+)
 
 KIND = "misconfiguration"
 KEY_PREFIX = "file-integrity:"
@@ -156,14 +162,93 @@ def _watched_parent(
     return parent is not None and (parent[1] or {}).get("file_type") == "dir"
 
 
+def _by_urgency(
+    session: Session, *, subject: Subject, changes: list[tuple[str, dict, dict, list[str]]]
+) -> list[tuple[str, dict, dict, list[str]]]:
+    """Order changes so the cap goes to what is not reported yet.
+
+    Changes with no live finding come first, then those whose finding records another state, then
+    plain refreshes. Findings evaluated longest ago lead within a group, so none waits forever.
+    """
+    recorded = {
+        row.fingerprint: row
+        for row in session.execute(
+            select(
+                Finding.fingerprint,
+                Finding.state,
+                Finding.last_evaluated_at,
+                Finding.detail["baseline"].label("baseline"),
+                Finding.detail["observed"].label("observed"),
+            ).where(
+                Finding.kind == KIND,
+                Finding.asset_id == subject.asset_id,
+                Finding.group_key.startswith(GROUP_PREFIX, autoescape=True),
+            )
+        )
+    }
+
+    def order(change: tuple[str, dict, dict, list[str]]) -> tuple[int, float, str]:
+        path, baseline, observed, _ = change
+        finding = recorded.get(fingerprint(KIND, subject, f"{KEY_PREFIX}{path}"))
+        if finding is None or finding.state == "resolved":
+            return (0, 0.0, path)
+        same = finding.baseline == baseline and finding.observed == observed
+        evaluated = finding.last_evaluated_at
+        return (2 if same else 1, evaluated.timestamp() if evaluated else 0.0, path)
+
+    return sorted(changes, key=order)
+
+
+def _hold_missing(
+    session: Session, *, asset: Asset, run_id: uuid.UUID, paths: list[str]
+) -> None:
+    """Keep the rows of files found missing but not reported yet, so their baseline survives.
+
+    Each row becomes an observation of this run that the path is missing.
+    """
+    if not paths:
+        return
+    table = HostFile.__table__
+    now = datetime.now(UTC)
+    held = update(table).where(
+        table.c.asset_id == asset.id,
+        table.c.category == CATEGORY,
+        table.c.path == bindparam("p"),
+    )
+    rows = [{"p": path} for path in paths]
+    connection = session.connection()
+    connection.execute(
+        held.where(table.c.file_type != "missing").values(
+            file_type="missing",
+            previous_sha256=table.c.sha256,
+            sha256=null(),
+            size=null(),
+            mode=null(),
+            uid=null(),
+            gid=null(),
+            mtime=null(),
+            detail={},
+            changed_at=now,
+        ),
+        rows,
+    )
+    connection.execute(held.values(scan_run_id=run_id, observed_at=now), rows)
+
+
 def evaluate(
     session: Session,
     *,
     asset: Asset,
     node_id: uuid.UUID | None,
+    run_id: uuid.UUID,
     rows: list[dict[str, Any]],
     previous: dict[str, tuple[str, dict | None]],
 ) -> dict[str, Any]:
+    """Raise findings for changes against the baselines, at most MAX_FINDINGS_PER_RUN per run.
+
+    Call it before dropping the rows this run did not see: a missing file whose change is over the
+    cap keeps its row, and so its baseline, for the next run.
+    """
     subject = subject_for(asset.id, node_id)
     actor = f"node:{node_id}" if node_id else "system:host-state"
     current = {row["path"]: row for row in rows}
@@ -213,7 +298,20 @@ def evaluate(
             baselines,
         )
 
-    changes.sort(key=lambda change: change[0])
+    if len(changes) > MAX_FINDINGS_PER_RUN:
+        changes = _by_urgency(session, subject=subject, changes=changes)
+    else:
+        changes.sort(key=lambda change: change[0])
+    _hold_missing(
+        session,
+        asset=asset,
+        run_id=run_id,
+        paths=[
+            path
+            for path, _, _, _ in changes[MAX_FINDINGS_PER_RUN:]
+            if path not in current
+        ],
+    )
     outcomes: dict[str, int] = {}
     for path, baseline, observed, fields in changes[:MAX_FINDINGS_PER_RUN]:
         outcome = _raise(
