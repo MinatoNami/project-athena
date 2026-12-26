@@ -10,7 +10,7 @@ from athena.cloud.ingest import identity_problem, ingest
 from athena.db.base import session_scope
 from athena.db.models import CloudAccount
 from athena.inventory.service import finish_scan, start_scan
-from athena.queue import holds_claim, publish
+from athena.queue import Claim, publish, stop_when_claim_lost
 from athena.queue.registry import handler
 from athena.scanners import prowler
 from athena.scanners.sandbox import SandboxError
@@ -20,13 +20,13 @@ log = structlog.get_logger(__name__)
 SCAN_CLOUD = "scan.cloud"
 TOOL = "prowler"
 SCAN_KIND = "cloud"
-LOST_CLAIM = {"status": "cancelled", "reason": "another worker claimed this scan"}
 
 
 @handler(SCAN_CLOUD)
+@stop_when_claim_lost
 def scan_cloud(payload: dict[str, Any]) -> dict[str, Any]:
     account_id = payload["cloud_account_id"]
-    claim = (payload.get("job_id"), payload.get("claim_generation"))
+    claim = Claim.of(payload)
     with session_scope() as session:
         account = session.get(CloudAccount, account_id)
         if account is None:
@@ -46,27 +46,23 @@ def scan_cloud(payload: dict[str, Any]) -> dict[str, Any]:
         )
     except SandboxError as exc:
         error = str(exc)
-        if not _finish(account_id, claim, status="failed", error=error[:500], version=None):
-            return LOST_CLAIM
+        _finish(account_id, claim, status="failed", error=error[:500], version=None)
         return {"status": "failed", "reason": error[:200]}
 
     if run.records is None:
         status = "timeout" if run.result.timed_out else "failed"
-        if not _finish(account_id, claim, status=status, error=run.problem, version=None):
-            return LOST_CLAIM
+        _finish(account_id, claim, status=status, error=run.problem, version=None)
         return {"status": status, "reason": run.problem}
 
     with session_scope() as session:
         mismatch = identity_problem(session.get(CloudAccount, account_id), run.records)
     if mismatch:
-        if not _finish(account_id, claim, status="failed", error=mismatch, version=run.version):
-            return LOST_CLAIM
+        _finish(account_id, claim, status="failed", error=mismatch, version=run.version)
         return {"status": "failed", "reason": mismatch}
 
     status = "succeeded" if run.complete else "partial"
     with session_scope() as session:
-        if not _still_ours(session, account_id, claim):
-            return LOST_CLAIM
+        claim.lock(session)
         account = session.get(CloudAccount, account_id)
         scan = start_scan(session, asset=None, kind=SCAN_KIND, tool=TOOL, tool_version=run.version)
         outcome = ingest(
@@ -97,15 +93,6 @@ def scan_cloud(payload: dict[str, Any]) -> dict[str, Any]:
     return {"status": status, **outcome.stats()}
 
 
-def _still_ours(session, account_id: str, claim: tuple[Any, int | None]) -> bool:
-    """Lock the claim until the caller commits, so a newer scan's results are never overwritten."""
-    job_id, generation = claim
-    if generation is None or holds_claim(session, job_id=job_id, generation=generation):
-        return True
-    log.warning("cloud.claim_lost", account=str(account_id), job_id=job_id, generation=generation)
-    return False
-
-
 def _stamp(session, account: CloudAccount, scan_id, status: str) -> None:
     account.last_scan_at = datetime.now(UTC)
     account.last_scan_status = status
@@ -115,15 +102,14 @@ def _stamp(session, account: CloudAccount, scan_id, status: str) -> None:
 
 def _finish(
     account_id: str,
-    claim: tuple[Any, int | None],
+    claim: Claim,
     *,
     status: str,
     error: str | None,
     version: str | None,
-) -> bool:
+) -> None:
     with session_scope() as session:
-        if not _still_ours(session, account_id, claim):
-            return False
+        claim.lock(session)
         account = session.get(CloudAccount, account_id)
         scan = start_scan(session, asset=None, kind=SCAN_KIND, tool=TOOL, tool_version=version)
         finish_scan(
@@ -143,4 +129,3 @@ def _finish(
             detail={"status": status, "scan_run_id": str(scan.id), "error": (error or "")[:300]},
         )
     log.warning("cloud.scan_failed", account=str(account_id), error=error)
-    return True

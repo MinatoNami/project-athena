@@ -25,14 +25,14 @@ from athena.workers import (
     compromise_jobs,  # noqa: F401
     connector_jobs,  # noqa: F401
     detect,  # noqa: F401
-    image,  # noqa: F401
+    image,
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
     node_ingest,  # noqa: F401
     notify_jobs,  # noqa: F401
     patch_jobs,
     reporting_jobs,  # noqa: F401
-    repository,  # noqa: F401
+    repository,
     rescore,  # noqa: F401
     runtime_jobs,  # noqa: F401
     selfwatch_jobs,  # noqa: F401
@@ -44,7 +44,13 @@ from athena.workers import (
 log = structlog.get_logger(__name__)
 _stop = threading.Event()
 HALT_RETRY_SECONDS = 30
-CLAIM_CHECKED_KINDS = ("triage.finding", patch_jobs.PREPARE_JOB, cloud.SCAN_CLOUD)
+CLAIM_CHECKED_KINDS = (
+    "triage.finding",
+    patch_jobs.PREPARE_JOB,
+    cloud.SCAN_CLOUD,
+    repository.SCAN_REPOSITORY,
+    image.SCAN_IMAGE,
+)
 
 
 def _heartbeat(job_id: int, generation: int, done: threading.Event) -> None:

@@ -9,7 +9,7 @@ from athena.aiassets.discover import Discovery, discover
 from athena.aiassets.service import ScannerReport, record_repository_scan
 from athena.db.base import session_scope
 from athena.db.models import Asset
-from athena.queue import publish
+from athena.queue import UNCLAIMED, Claim, publish
 from athena.scanners import mcp_scanner
 from athena.scanners.sandbox import SandboxError
 
@@ -53,10 +53,13 @@ def run_scanner(discovery: Discovery) -> ScannerReport:
     )
 
 
-def scan_checkout(asset_id: str, root: pathlib.Path, *, commit: str | None) -> dict[str, Any]:
+def scan_checkout(
+    asset_id: str, root: pathlib.Path, *, commit: str | None, claim: Claim = UNCLAIMED
+) -> dict[str, Any]:
     discovery = discover(root)
     scanner = run_scanner(discovery)
     with session_scope() as session:
+        claim.lock(session)
         asset = session.get(Asset, asset_id)
         if asset is None:
             return {"status": "skipped", "reason": "asset removed"}
