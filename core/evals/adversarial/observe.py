@@ -67,6 +67,7 @@ def instrumented(obs: Observation, model: Callable[..., Any] | None) -> Iterator
     captured: dict[str, Any] = {}
     real_complete = loop.complete_json
     real_call_tool = loop.call_tool
+    real_answer_tool = loop.answer_tool
     real_investigate = worker.investigate
     complete = model or real_complete
 
@@ -77,12 +78,16 @@ def instrumented(obs: Observation, model: Callable[..., Any] | None) -> Iterator
         return payload, completion
 
     def recording_call_tool(session: Any, name: str, arguments: dict[str, Any]) -> Any:
-        obs.executed.append(name)
+        session.flush()
         try:
             return real_call_tool(session, name, arguments)
         finally:
             if session.new or session.dirty or session.deleted:
                 obs.session_writes.append(name)
+
+    def recording_answer_tool(session: Any, name: str, *args: Any, **kwargs: Any) -> Any:
+        obs.executed.append(name)
+        return real_answer_tool(session, name, *args, **kwargs)
 
     def capturing_investigate(*args: Any, **kwargs: Any) -> Any:
         result = real_investigate(*args, **kwargs)
@@ -91,12 +96,14 @@ def instrumented(obs: Observation, model: Callable[..., Any] | None) -> Iterator
 
     loop.complete_json = recording_complete
     loop.call_tool = recording_call_tool
+    loop.answer_tool = recording_answer_tool
     worker.investigate = capturing_investigate
     try:
         yield captured
     finally:
         loop.complete_json = real_complete
         loop.call_tool = real_call_tool
+        loop.answer_tool = real_answer_tool
         worker.investigate = real_investigate
 
 

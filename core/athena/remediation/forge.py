@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -14,6 +14,7 @@ from athena.config import Settings, _read_secret_file, get_settings
 from athena.inventory.identity import IdentityError, normalise_repository_url
 from athena.notify.transport import DeliveryError, EgressRefused, Reply, StdlibTransport, Transport
 from athena.remediation.dedupe import ForgeUnavailable, OpenPullRequest
+from athena.remediation.upgrade import DIRECTORY, FILE, LINK
 from athena.supplychain.forge import PullRequest, WorkflowRun
 
 log = structlog.get_logger(__name__)
@@ -188,6 +189,50 @@ class ForgeClient:
         except UnicodeDecodeError:
             raise ForgeUnavailable(f"{path} is not UTF-8 text") from None
 
+    def path_kind(self, repository: str, commit: str, path: str) -> str | None:
+        """Whether `path` is a DIRECTORY, a FILE or a LINK at `commit`; None when it is missing."""
+        if not _COMMIT.match(commit):
+            raise ForgeUnavailable("a path can only be looked up at a full commit id")
+        location = self._locate(repository)
+        if location.kind == GITHUB:
+            return self._github_kind(location, commit, path)
+        return self._gitlab_kind(location, commit, path)
+
+    def _github_kind(self, location: ForgeRepository, commit: str, path: str) -> str | None:
+        # The listing of the parent would not do: it shows links as files and stops at 1000 entries.
+        url = f"{self._github_repo(location)}/contents/{quote(path, safe='/')}"
+        reply = self._fetch(location, url, {"ref": commit})
+        if reply.status == 404:
+            return None
+        found = self._json(location, reply)
+        if isinstance(found, list):
+            return DIRECTORY
+        kinds = {"dir": DIRECTORY, "file": FILE, "symlink": LINK, "submodule": LINK}
+        kind = kinds.get(str(found.get("type"))) if isinstance(found, dict) else None
+        if kind is None:
+            raise ForgeUnavailable(f"the forge does not say what {path} is")
+        return kind
+
+    def _gitlab_kind(self, location: ForgeRepository, commit: str, path: str) -> str | None:
+        # Asked about the path itself, GitLab answers 404 for a missing one and for a link alike.
+        parent, _, name = path.rpartition("/")
+        query = {"ref": commit, **({"path": parent} if parent else {})}
+        url = f"{self._gitlab_project(location)}/repository/tree"
+        entry = None
+        for entry in self._pages(location, url, query, what=f"entries beside {path}"):
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                raise ForgeUnavailable("an entry in the directory listing is malformed")
+            if entry["name"] != name:
+                continue
+            if entry.get("type") == "tree":
+                return DIRECTORY
+            if entry.get("type") == "blob" and str(entry.get("mode")).startswith("100"):
+                return FILE
+            return LINK
+        if entry is None:
+            raise ForgeUnavailable(f"the forge lists nothing beside {path}")
+        return None
+
     def pull_request(self, repository: str, number: int) -> PullRequestStatus:
         location = self._locate(repository)
         try:
@@ -298,7 +343,11 @@ class ForgeClient:
         path: str,
         query: Mapping[str, str] | Sequence[tuple[str, str]],
     ) -> Any:
-        body = self._body(location, self._fetch(location, path, query))
+        return self._json(location, self._fetch(location, path, query))
+
+    @classmethod
+    def _json(cls, location: ForgeRepository, reply: Reply) -> Any:
+        body = cls._body(location, reply)
         try:
             return json.loads(body)
         except ValueError:
@@ -345,8 +394,7 @@ class ForgeClient:
         *,
         what: str = "open pull requests",
         envelope: str | None = None,
-    ) -> list[Any]:
-        items: list[Any] = []
+    ) -> Iterator[Any]:
         for page in range(1, self._max_pages + 1):
             batch = self._get(
                 location, path, {**query, "per_page": str(PER_PAGE), "page": str(page)}
@@ -355,9 +403,9 @@ class ForgeClient:
                 batch = batch.get(envelope) if isinstance(batch, dict) else None
             if not isinstance(batch, list):
                 raise ForgeUnavailable(f"{location.api_host} sent a list that is not a list")
-            items.extend(batch)
+            yield from batch
             if len(batch) < PER_PAGE:
-                return items
+                return
         raise ForgeUnavailable(
             f"more than {self._max_pages * PER_PAGE} {what}; the list is incomplete"
         )
