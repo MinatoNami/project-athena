@@ -712,7 +712,7 @@ def test_a_cached_verdict_is_reused_only_for_the_same_fitted_evidence(ingest_ses
         estate, [{"value": f"a{n}-".ljust(500, "x")} for n in range(3)], minutes=1
     )
     large = _stored(
-        estate, [{"value": f"b{n}-".ljust(500, "y")} for n in range(6)], minutes=2
+        estate, [{"value": f"large-{n}-".ljust(500, "y")} for n in range(6)], minutes=2
     )
     prompts = _answering(monkeypatch, lambda: None)
 
@@ -724,7 +724,7 @@ def test_a_cached_verdict_is_reused_only_for_the_same_fitted_evidence(ingest_ses
 
     assert ask(small) == "investigated"
     assert ask(large) == "investigated"
-    assert "b5-" not in prompts[0] and "b5-" in prompts[1]
+    assert "large-5-" not in prompts[0] and "large-5-" in prompts[1]
     assert ask(small) == "cached" and ask(large) == "cached"
     assert len(prompts) == 2
 
