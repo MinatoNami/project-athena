@@ -20,6 +20,7 @@ from athena.api.idempotency import withhold_from_replay
 from athena.audit import record, record_isolated
 from athena.db.models import EvidenceRequestRecord, Node, NodeEnrolmentToken, NodeNonce, NodeTask
 from athena.nodes.keys import task_signing_key, task_signing_public_key
+from athena.nodes.paths import MAX_USER_PATHS, validate_user_paths
 from athena.nodes.protocol import (
     CAPABILITIES,
     EVIDENCE_CAPABILITY,
@@ -89,6 +90,7 @@ class EnrolRequest(BaseModel):
     platform: str | None = None
     arch: str | None = None
     agent_version: str | None = None
+    user_paths: list[str] = Field(default_factory=list, max_length=MAX_USER_PATHS)
 
 
 @router.post("/enrol-token", status_code=status.HTTP_201_CREATED)
@@ -145,6 +147,10 @@ def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) 
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     if len(public_key) != 32:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Expected an Ed25519 public key")
+    try:
+        user_paths = validate_user_paths(body.user_paths)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
     from athena.inventory.identity import AssetKind, IdentityError, host_identity
     from athena.inventory.service import register_asset
@@ -175,6 +181,7 @@ def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) 
         platform=body.platform,
         arch=body.arch,
         capabilities=OBSERVE_CAPABILITIES,
+        user_paths=user_paths,
     )
     session.add(node)
     session.flush()
@@ -194,13 +201,23 @@ def enrol(body: EnrolRequest, request: Request, session: Session = Depends(db)) 
             "asset_id": str(asset.id),
             "new_asset": created,
             "capabilities": OBSERVE_CAPABILITIES,
+            "user_paths": user_paths,
         },
     )
+    if user_paths:
+        record(
+            session,
+            actor=f"node:{node.id}",
+            action="NODE_READ_SCOPE_WIDENED",
+            subject=f"node:{node.id}",
+            detail={"user_paths": user_paths, "enrolment_token": str(row.id)},
+        )
 
     return {
         "node_id": str(node.id),
         "asset_id": str(asset.id),
         "capabilities": OBSERVE_CAPABILITIES,
+        "user_paths": user_paths,
         "core_public_key": b64(task_signing_public_key()),
     }
 
@@ -531,6 +548,7 @@ def list_nodes(
                 "arch": n.arch,
                 "agent_version": n.agent_version,
                 "capabilities": n.capabilities,
+                "user_paths": n.user_paths,
                 "enrolled_at": n.enrolled_at,
                 "last_seen_at": n.last_seen_at,
                 "revoked": n.revoked_at is not None,
@@ -591,6 +609,31 @@ def revoke_node(
         detail={"display_name": node.display_name},
     )
     return {"revoked": True}
+
+
+@router.delete("/{node_id}/user-paths")
+def narrow_read_scope(
+    node_id: str,
+    principal: Principal = Depends(administer_with_step_up),
+    session: Session = Depends(db),
+) -> dict:
+    try:
+        key = uuid.UUID(node_id)
+    except ValueError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such node") from None
+    node = session.get(Node, key)
+    if node is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such node")
+    removed = list(node.user_paths or [])
+    node.user_paths = []
+    record(
+        session,
+        actor=principal.actor,
+        action="NODE_READ_SCOPE_NARROWED",
+        subject=f"node:{node.id}",
+        detail={"removed": removed},
+    )
+    return {"user_paths": [], "removed": removed}
 
 
 def sweep_nonces(session: Session) -> int:

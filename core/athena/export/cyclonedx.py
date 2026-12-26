@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -8,10 +10,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from athena import __version__
-from athena.db.models import Asset, AssetComponent, Component, ScanRun
+from athena.aiassets.configs import MCP_SERVER, MODEL, is_secret_name, parse_package
+from athena.db.models import AiAsset, Asset, AssetComponent, Component, ScanRun
 from athena.inventory.purl import build_purl, parse_purl
 
-SPEC_VERSION = "1.6"
+SPEC_VERSION = "1.7"
 
 _ASSET_TYPE = {
     "image": "container",
@@ -34,7 +37,16 @@ def component_purl(component: Component) -> str | None:
         return None
 
 
-CODE_SCAN_KINDS = ("secret", "misconfiguration", "startup-hook")
+CODE_SCAN_KINDS = (
+    "secret",
+    "misconfiguration",
+    "startup-hook",
+    "malicious_package",
+    "ai-asset",
+    "ai-asset-scan",
+    "supply-chain",
+)
+AI_INVENTORY_KIND = "ai-asset"
 HOST_PACKAGES_TOOL = "athena-node/list_packages"
 
 
@@ -127,7 +139,11 @@ def sbom_for(session: Session, asset: Asset) -> dict[str, Any]:
             }
         )
 
-    return {
+    ai_components, services, dependencies, ai_properties = ai_bom(session, asset)
+    components += ai_components
+    properties += ai_properties
+
+    bom: dict[str, Any] = {
         "bomFormat": "CycloneDX",
         "specVersion": SPEC_VERSION,
         "serialNumber": f"urn:uuid:{uuid.uuid4()}",
@@ -144,3 +160,133 @@ def sbom_for(session: Session, asset: Asset) -> dict[str, Any]:
         },
         "components": components,
     }
+    if services:
+        bom["services"] = services
+    if dependencies:
+        bom["dependencies"] = dependencies
+    return bom
+
+
+def _prop(name: str, value: Any) -> dict[str, str]:
+    return {"name": name, "value": str(value)}
+
+
+def _ai_ref(row: AiAsset, prefix: str) -> str:
+    identity = "\x1f".join((row.source, row.config_path, row.asset_type, row.name))
+    return f"{prefix}:{hashlib.sha256(identity.encode()).hexdigest()[:32]}"
+
+
+def _ai_properties(row: AiAsset) -> list[dict[str, str]]:
+    props = [
+        _prop("athena:ai_asset:type", row.asset_type),
+        _prop("athena:ai_asset:source", row.source),
+        _prop("athena:ai_asset:client", row.client),
+        _prop("athena:ai_asset:config_path", row.config_path),
+    ]
+    if row.asset_type != MCP_SERVER:
+        return props
+    props.append(_prop("athena:mcp:server_name", row.name))
+    if row.transport:
+        props.append(_prop("athena:mcp:transport", row.transport))
+    if row.command:
+        props.append(_prop("athena:mcp:command", row.command))
+    if row.args:
+        props.append(_prop("athena:mcp:args", " ".join(row.args)))
+    if row.url:
+        props.append(_prop("athena:mcp:url", row.url))
+    if row.package:
+        props.append(_prop("athena:mcp:package", row.package))
+        props.append(_prop("athena:mcp:package_pinned", str(bool(row.package_pinned)).lower()))
+    for key in row.env_keys or []:
+        props.append(_prop("athena:mcp:env_key", key))
+    return props
+
+
+def _package_component(row: AiAsset) -> dict[str, Any] | None:
+    if not row.package or row.package_ecosystem not in ("npm", "pypi", "oci"):
+        return None
+    package = parse_package(row.package_ecosystem, row.package)
+    if package is None:
+        return None
+    entry: dict[str, Any] = {
+        "type": "container" if row.package_ecosystem == "oci" else "application",
+        "bom-ref": _ai_ref(row, "ai-package"),
+        "name": package.name,
+        "properties": [
+            _prop("athena:ai_asset:type", "mcp_server_package"),
+            _prop("athena:ecosystem", row.package_ecosystem),
+            _prop("athena:mcp:package_pinned", str(bool(package.pinned)).lower()),
+        ],
+    }
+    if package.version:
+        entry["version"] = package.version
+    if package.pinned and row.package_ecosystem in ("npm", "pypi"):
+        with contextlib.suppress(ValueError):
+            entry["purl"] = build_purl(row.package_ecosystem, package.name, package.version)
+    return entry
+
+
+def ai_bom(
+    session: Session, asset: Asset
+) -> tuple[list[dict], list[dict], list[dict], list[dict[str, str]]]:
+    rows = (
+        session.execute(
+            select(AiAsset)
+            .where(AiAsset.asset_id == asset.id)
+            .order_by(AiAsset.source, AiAsset.config_path, AiAsset.asset_type, AiAsset.name)
+        )
+        .scalars()
+        .all()
+    )
+    components: list[dict] = []
+    services: list[dict] = []
+    dependencies: list[dict] = []
+    for row in rows:
+        if row.asset_type == MCP_SERVER:
+            service: dict[str, Any] = {
+                "bom-ref": _ai_ref(row, "ai-service"),
+                "name": row.name,
+                "properties": _ai_properties(row),
+            }
+            if row.url:
+                service["endpoints"] = [row.url]
+            if (row.detail or {}).get("header_keys") or any(
+                is_secret_name(k) for k in row.env_keys or []
+            ):
+                service["authenticated"] = True
+            services.append(service)
+            if package := _package_component(row):
+                components.append(package)
+                dependencies.append({"ref": service["bom-ref"], "dependsOn": [package["bom-ref"]]})
+            continue
+        entry: dict[str, Any] = {
+            "type": "machine-learning-model" if row.asset_type == MODEL else "file",
+            "bom-ref": _ai_ref(row, "ai-asset"),
+            "name": row.name if row.asset_type == MODEL else row.config_path,
+            "properties": _ai_properties(row),
+        }
+        if row.config_sha256 and row.asset_type != MODEL:
+            entry["hashes"] = [{"alg": "SHA-256", "content": row.config_sha256}]
+        components.append(entry)
+
+    properties: list[dict[str, str]] = []
+    if rows:
+        properties.append(_prop("athena:ai_assets", len(rows)))
+    last = (
+        session.execute(
+            select(ScanRun)
+            .where(ScanRun.asset_id == asset.id, ScanRun.kind == AI_INVENTORY_KIND)
+            .order_by(ScanRun.started_at.desc())
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if last is not None and last.status != "succeeded":
+        properties.append(
+            _prop(
+                "athena:ai_assets_completeness",
+                f"the most recent AI asset inventory was {last.status}; AI assets may be missing",
+            )
+        )
+    return components, services, dependencies, properties

@@ -11,9 +11,11 @@ from urllib.parse import quote, urlencode
 import structlog
 
 from athena.config import Settings, _read_secret_file, get_settings
+from athena.inventory.identity import IdentityError, normalise_repository_url
 from athena.notify.transport import DeliveryError, EgressRefused, Reply, StdlibTransport, Transport
 from athena.remediation.dedupe import ForgeUnavailable, OpenPullRequest
 from athena.remediation.upgrade import DIRECTORY, FILE, LINK
+from athena.supplychain.forge import PullRequest, WorkflowRun
 
 log = structlog.get_logger(__name__)
 
@@ -26,6 +28,7 @@ CLOSED = "closed"
 MERGED = "merged"
 MAX_REPLY_BYTES = 4 * 1024 * 1024
 ACCEPT = {GITHUB: "application/vnd.github+json", GITLAB: "application/json"}
+GITLAB_PIPELINE = ".gitlab-ci.yml"
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOST = re.compile(rf"^{_LABEL}(?:\.{_LABEL})+$")
@@ -96,6 +99,25 @@ def locate(repository: str, hosts: Mapping[str, str]) -> ForgeRepository:
             return ForgeRepository(kind, host, "api.github.com", "", path)
         return ForgeRepository(kind, host, host, "/api/v3", path)
     return ForgeRepository(kind, host, host, "/api/v4", path)
+
+
+def _when(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def repository_on_forge(url: str, settings: Settings | None = None) -> str | None:
+    settings = settings or get_settings()
+    try:
+        repository = normalise_repository_url(url)
+        locate(repository, parse_forge_hosts(settings.forge_hosts))
+    except (IdentityError, ValueError):
+        return None
+    return repository
 
 
 def credential_name(host: str) -> str:
@@ -371,11 +393,14 @@ class ForgeClient:
         query: dict[str, str],
         *,
         what: str = "open pull requests",
+        envelope: str | None = None,
     ) -> Iterator[Any]:
         for page in range(1, self._max_pages + 1):
             batch = self._get(
                 location, path, {**query, "per_page": str(PER_PAGE), "page": str(page)}
             )
+            if envelope is not None:
+                batch = batch.get(envelope) if isinstance(batch, dict) else None
             if not isinstance(batch, list):
                 raise ForgeUnavailable(f"{location.api_host} sent a list that is not a list")
             yield from batch
@@ -384,6 +409,70 @@ class ForgeClient:
         raise ForgeUnavailable(
             f"more than {self._max_pages * PER_PAGE} {what}; the list is incomplete"
         )
+
+    def workflow_runs(self, repository: str) -> list[WorkflowRun]:
+        location = self._locate(repository)
+        if location.kind == GITHUB:
+            owner, repo = location.path.split("/")
+            path = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/actions/runs"
+            listed = self._pages(location, path, {}, what="workflow runs", envelope="workflow_runs")
+        else:
+            path = f"/projects/{quote(location.path, safe='')}/pipelines"
+            listed = self._pages(location, path, {}, what="pipelines")
+        runs = []
+        for item in listed:
+            try:
+                if location.kind == GITHUB:
+                    workflow = str(item.get("path") or item["workflow_id"])
+                    number, run_id = int(item["run_number"]), str(item["id"])
+                else:
+                    workflow = GITLAB_PIPELINE
+                    number, run_id = int(item["iid"]), str(item["id"])
+                runs.append(
+                    WorkflowRun(
+                        workflow=workflow,
+                        run_number=number,
+                        run_id=run_id,
+                        created_at=_when(item.get("created_at")),
+                    )
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise ForgeUnavailable("a workflow run in the list is malformed") from None
+        return runs
+
+    def pull_requests(self, repository: str) -> list[PullRequest]:
+        location = self._locate(repository)
+        if location.kind == GITHUB:
+            owner, repo = location.path.split("/")
+            path = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls"
+            query = {"state": "all", "sort": "created", "direction": "desc"}
+        else:
+            path = f"/projects/{quote(location.path, safe='')}/merge_requests"
+            query = {"state": "all", "order_by": "created_at", "sort": "desc"}
+        found = []
+        for item in self._pages(location, path, query, what="pull requests"):
+            try:
+                if location.kind == GITHUB:
+                    number, ref = int(item["number"]), str(item["head"]["ref"])
+                    author = (item.get("user") or {}).get("login")
+                    state = "merged" if item.get("merged_at") else str(item["state"])
+                else:
+                    number, ref = int(item["iid"]), str(item["source_branch"])
+                    author = (item.get("author") or {}).get("username")
+                    state = str(item["state"])
+                found.append(
+                    PullRequest(
+                        number=number,
+                        title=str(item["title"]),
+                        head_ref=ref,
+                        state=state,
+                        author=str(author) if author else None,
+                        created_at=_when(item.get("created_at")),
+                    )
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise ForgeUnavailable("a pull request in the list is malformed") from None
+        return found
 
     def _github(self, location: ForgeRepository) -> list[OpenPullRequest]:
         path = f"{self._github_repo(location)}/pulls"

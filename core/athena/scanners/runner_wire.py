@@ -5,8 +5,10 @@ import re
 import uuid
 from typing import Any
 
+from athena.cloud.accounts import MAX_REGIONS
 from athena.config import Settings
 from athena.scanners.egress import Destination, EgressAllowlist, EgressPolicyError
+from athena.scanners.prowler import CloudScan, ProwlerSpecError, build_spec
 from athena.scanners.sandbox import (
     NO_NETWORK,
     PROXY_ENV,
@@ -35,6 +37,7 @@ MOUNT_KEYS = frozenset({"volume", "target", "read_only", "subpath"})
 EGRESS_KEYS = frozenset({"purpose", "subject", "destinations"})
 DESTINATION_KEYS = frozenset({"host", "port", "internal"})
 PULL_KEYS = frozenset({"image"})
+CLOUD_SCAN_KEYS = frozenset({"provider", "account_ref", "regions", "profile", "scratch"})
 
 MAX_COMMAND_ARGS = 64
 MAX_ARG_LENGTH = 4096
@@ -81,18 +84,21 @@ class SpecRefused(SandboxError):
 
 
 def allowed_images(settings: Settings) -> frozenset[str]:
-    return frozenset(
-        {
-            settings.gitleaks_image,
-            settings.trivy_image,
-            settings.syft_image,
-            settings.git_image,
-            settings.osv_scanner_image,
-            settings.node_image,
-            settings.python_image,
-            settings.golang_image,
-        }
-    )
+    images = {
+        settings.gitleaks_image,
+        settings.trivy_image,
+        settings.syft_image,
+        settings.git_image,
+        settings.osv_scanner_image,
+        settings.layer_image,
+        settings.yarax_image,
+        settings.mcp_scanner_image,
+        settings.prowler_image,
+        settings.node_image,
+        settings.python_image,
+        settings.golang_image,
+    }
+    return frozenset(image for image in images if image)
 
 
 def declared_network(spec: SandboxSpec, settings: Settings) -> str:
@@ -100,6 +106,8 @@ def declared_network(spec: SandboxSpec, settings: Settings) -> str:
 
 
 def spec_to_wire(spec: SandboxSpec, settings: Settings) -> dict[str, Any]:
+    if spec.credential_profile is not None:
+        raise SpecRefused("a cloud credential profile is used only by a cloud scan")
     return {
         "image": spec.image,
         "command": list(spec.command),
@@ -341,6 +349,38 @@ def spec_from_wire(payload: Any, settings: Settings) -> SandboxSpec:
         env=_env(entry["env"], settings),
         tmpfs_size=_size(entry["tmpfs_size"], "tmpfs_size", max_mb=MAX_TMPFS_MB),
     )
+
+
+def cloud_scan_to_wire(scan: CloudScan) -> dict[str, Any]:
+    return {
+        "provider": scan.provider,
+        "account_ref": scan.account_ref,
+        "regions": list(scan.regions),
+        "profile": scan.profile,
+        "scratch": scan.scratch,
+    }
+
+
+def cloud_scan_from_wire(payload: Any, settings: Settings) -> SandboxSpec:
+    entry = _keys(payload, CLOUD_SCAN_KEYS, "cloud scan")
+    missing = sorted(CLOUD_SCAN_KEYS - set(entry))
+    if missing:
+        raise SpecRefused(f"cloud scan is missing {', '.join(missing)}")
+    regions = entry["regions"]
+    if not isinstance(regions, list) or len(regions) > MAX_REGIONS:
+        raise SpecRefused(f"regions must be a list of at most {MAX_REGIONS} names")
+    check_image(settings.prowler_image, settings)
+    scan = CloudScan(
+        provider=_text(entry["provider"], "provider", limit=16),
+        account_ref=_text(entry["account_ref"], "account_ref", limit=64),
+        regions=tuple(_text(region, "region", limit=64) for region in regions),
+        profile=_text(entry["profile"], "profile", limit=64),
+        scratch=_text(entry["scratch"], "scratch", limit=64),
+    )
+    try:
+        return build_spec(scan, settings)
+    except ProwlerSpecError as exc:
+        raise SpecRefused(str(exc)) from exc
 
 
 def pull_from_wire(payload: Any, settings: Settings) -> str:

@@ -4,7 +4,6 @@ import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
 
 import structlog
 
@@ -18,20 +17,22 @@ from athena.queue import (
     get_handler,
     handlers,  # noqa: F401
     publish,
+    release,
+    renew,
 )
 from athena.workers import (
-    cloud,  # noqa: F401
+    cloud,
     compromise_jobs,  # noqa: F401
     connector_jobs,  # noqa: F401
     detect,  # noqa: F401
-    image,  # noqa: F401
+    image,
     intel_jobs,  # noqa: F401
     investigate,  # noqa: F401
     node_ingest,  # noqa: F401
     notify_jobs,  # noqa: F401
     patch_jobs,
     reporting_jobs,  # noqa: F401
-    repository,  # noqa: F401
+    repository,
     rescore,  # noqa: F401
     runtime_jobs,  # noqa: F401
     selfwatch_jobs,  # noqa: F401
@@ -43,6 +44,36 @@ from athena.workers import (
 log = structlog.get_logger(__name__)
 _stop = threading.Event()
 HALT_RETRY_SECONDS = 30
+CLAIM_CHECKED_KINDS = (
+    "triage.finding",
+    patch_jobs.PREPARE_JOB,
+    cloud.SCAN_CLOUD,
+    repository.SCAN_REPOSITORY,
+    image.SCAN_IMAGE,
+)
+
+
+def _heartbeat(job_id: int, generation: int, done: threading.Event) -> None:
+    interval = max(1.0, get_settings().job_lease_seconds / 3)
+    while not done.wait(interval):
+        try:
+            with session_scope() as session:
+                if not renew(session, job_id=job_id, generation=generation):
+                    log.warning("job.lease_lost", job_id=job_id, generation=generation)
+                    return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job.lease_renew_failed", job_id=job_id, error=str(exc))
+
+
+def _execute(kind: str, payload: dict, job_id: int, generation: int):
+    done = threading.Event()
+    beat = threading.Thread(target=_heartbeat, args=(job_id, generation, done), daemon=True)
+    beat.start()
+    try:
+        return get_handler(kind)(payload)
+    finally:
+        done.set()
+        beat.join()
 
 
 def _install_signal_handlers() -> None:
@@ -62,28 +93,36 @@ def _run_one() -> bool:
         if job is None:
             return False
         job_id, kind, payload = job.id, job.kind, dict(job.payload)
-        if kind in ("triage.finding", patch_jobs.PREPARE_JOB):
+        generation = job.claim_generation
+        if kind in CLAIM_CHECKED_KINDS:
             payload["job_id"] = str(job_id)
+            payload["claim_generation"] = generation
 
     log.info("job.start", job_id=job_id, kind=kind)
     started = time.monotonic()
 
     try:
-        result = get_handler(kind)(payload)
+        result = _execute(kind, payload, job_id, generation)
     except Halted as exc:
         with session_scope() as session:
-            j = session.get(Job, job_id)
-            if j is not None:
-                j.attempts = max(0, j.attempts - 1)
-                j.lease_until = None
-                j.run_after = datetime.now(UTC) + timedelta(seconds=HALT_RETRY_SECONDS)
-        log.info("job.held_by_halt", job_id=job_id, kind=kind, reason=str(exc))
+            released = release(
+                session, job_id=job_id, generation=generation, delay_seconds=HALT_RETRY_SECONDS
+            )
+        if released:
+            log.info("job.held_by_halt", job_id=job_id, kind=kind, reason=str(exc))
+        else:
+            log.warning("job.lease_lost", job_id=job_id, generation=generation)
         return True
     except Exception as exc:  # noqa: BLE001
         with session_scope() as session:
             j = session.get(Job, job_id)
-            if j is not None:
-                finish(session, j, succeeded=False, error=f"{type(exc).__name__}: {exc}")
+            if j is not None and finish(
+                session,
+                j,
+                succeeded=False,
+                error=f"{type(exc).__name__}: {exc}",
+                generation=generation,
+            ):
                 record(
                     session,
                     actor="system:worker",
@@ -97,8 +136,9 @@ def _run_one() -> bool:
 
     with session_scope() as session:
         j = session.get(Job, job_id)
-        if j is not None:
-            finish(session, j, succeeded=True, result=result)
+        if j is not None and finish(
+            session, j, succeeded=True, result=result, generation=generation
+        ):
             publish(session, topic="jobs", subject_id=str(job_id))
     log.info("job.done", job_id=job_id, kind=kind, ms=round((time.monotonic() - started) * 1000))
     return True

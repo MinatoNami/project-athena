@@ -26,6 +26,10 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("intel-kev", HOUR, "intel.poll.kev", {}),
     ("intel-epss", DAY, "intel.poll.epss", {}),
     ("intel-vulnrichment", HOUR, "intel.enrich.vulnrichment", {}),
+    ("intel-eol", DAY, "intel.poll.eol", {}),
+    ("intel-nvd", HOUR, "intel.poll.nvd", {}),
+    ("intel-cisa-adp", HOUR, "intel.enrich.cisa_adp", {}),
+    ("intel-aliases", HOUR, "intel.enrich.aliases", {}),
     ("correlate-stale", HOUR, "correlate.stale", {}),
     ("suppression-review", HOUR, "suppression.review", {}),
     ("notify-dispatch", 5 * 60, "notify.dispatch", {}),
@@ -37,6 +41,7 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("reporting-deadlines", 5 * 60, "reporting.remind", {}),
     ("connector-observations", 60, "connector.observations", {}),
     ("runtime-deployments", 60, "runtime.deployments", {}),
+    ("baseline-scores", 2 * 60, "rescore.baseline", {}),
 ]
 
 

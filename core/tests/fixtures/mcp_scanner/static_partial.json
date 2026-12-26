@@ -1,0 +1,25 @@
+{
+  "server_url": "static:/scan/mcpscan-0123456789ab/tools.json",
+  "scan_results": [
+    {
+      "status": "failed",
+      "is_safe": null,
+      "tool_name": "t0000",
+      "item_type": "tool",
+      "analyzer_errors": [
+        {"analyzer": "YARA", "content_type": "description", "message": "RuntimeError during analysis"}
+      ],
+      "findings": {
+        "yara_analyzer": {
+          "severity": "UNKNOWN",
+          "total_findings": 0,
+          "status": "error",
+          "errors": [
+            {"analyzer": "YARA", "content_type": "description", "message": "RuntimeError during analysis"}
+          ]
+        }
+      }
+    }
+  ],
+  "requested_analyzers": ["yara"]
+}

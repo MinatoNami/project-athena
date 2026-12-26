@@ -33,7 +33,10 @@ type AuthReport struct {
 	Truncated bool        `json:"truncated"`
 }
 
-func AuthEvents(map[string]any) (AuthReport, error) {
+func AuthEvents(args map[string]any) (AuthReport, error) {
+	if isDarwin() {
+		return darwinAuthEvents(args)
+	}
 	if err := canReadSystemJournal(); err != nil {
 		return AuthReport{}, err
 	}

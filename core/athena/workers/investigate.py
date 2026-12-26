@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from athena.audit import record
 from athena.codefindings.reachability import reachable_in_code
@@ -55,7 +55,7 @@ from athena.investigation.sources import (
 from athena.investigation.tools import ToolError
 from athena.investigation.verdict import Signal, Verdict
 from athena.llm.screen import screen
-from athena.queue import publish
+from athena.queue import holds_claim, publish
 from athena.queue.registry import handler
 from athena.risk import Signals, component_role, score
 from athena.risk.scoring import MATCH_FLOOR
@@ -787,13 +787,10 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
         if is_investigation_blocked(session, finding.id):
             raise Halted("investigation was halted or paused during triage; verdict not recorded")
         job_id = payload.get("job_id")
-        if job_id is not None:
-            still_open = session.execute(
-                text("SELECT 1 FROM job WHERE id = :id AND finished_at IS NULL"),
-                {"id": job_id},
-            ).first()
-            if still_open is None:
-                return {"status": "cancelled"}
+        if job_id is not None and not holds_claim(
+            session, job_id=job_id, generation=payload["claim_generation"]
+        ):
+            return {"status": "cancelled"}
 
         finding.triage_disposition = outcome.disposition
         finding.triage_reason = outcome.reason

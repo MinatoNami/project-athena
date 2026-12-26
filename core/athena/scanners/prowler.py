@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import re
 import shutil
@@ -11,15 +10,19 @@ from typing import Any
 
 import structlog
 
-from athena.cloud.accounts import CloudSecret
-from athena.config import get_settings
+from athena.cloud.accounts import (
+    InvalidCloudAccount,
+    validate_account_ref,
+    validate_profile,
+    validate_regions,
+)
+from athena.config import Settings, get_settings
 from athena.scanners.egress import HTTPS_PORT, Destination, EgressAllowlist
 from athena.scanners.sandbox import (
     Mount,
     SandboxError,
     SandboxResult,
     SandboxSpec,
-    run_sandboxed,
 )
 
 log = structlog.get_logger(__name__)
@@ -28,6 +31,8 @@ PURPOSE = "prowler.cloud"
 TIMEOUT = 3600
 MEMORY = "2g"
 SCRATCH_ROOT = "/scratch"
+SCRATCH_NAME = re.compile(r"^cloudscan-[0-9a-f]{12}$")
+PRIVATE_HOME = "/tmp"  # noqa: S108
 OUTPUT_NAME = "athena"
 OUTPUT_SUFFIX = ".ocsf.json"
 CREDENTIALS_FILE = "gcp-credentials.json"
@@ -69,6 +74,15 @@ _ERROR_LINE = re.compile(r"\b(?:ERROR|CRITICAL)\b")
 
 class ProwlerSpecError(SandboxError):
     pass
+
+
+@dataclass(frozen=True)
+class CloudScan:
+    provider: str
+    account_ref: str
+    regions: tuple[str, ...]
+    profile: str
+    scratch: str
 
 
 @dataclass
@@ -143,69 +157,71 @@ def build_command(
     return command
 
 
-def secret_environment(secret: CloudSecret) -> dict[str, str]:
-    values = secret.values
-    if secret.provider == "aws":
-        env = {
-            "AWS_ACCESS_KEY_ID": values["access_key_id"],
-            "AWS_SECRET_ACCESS_KEY": values["secret_access_key"],
-        }
-        if values.get("session_token"):
-            env["AWS_SESSION_TOKEN"] = values["session_token"]
-        return env
-    if secret.provider == "azure":
-        return {
-            "AZURE_TENANT_ID": values["tenant_id"],
-            "AZURE_CLIENT_ID": values["client_id"],
-            "AZURE_CLIENT_SECRET": values["client_secret"],
-        }
-    return {}
+RUNNER_PROVIDERS = ("aws", "azure")
 
 
-def build_spec(
-    *,
-    provider: str,
-    account_ref: str,
-    regions: list[str],
-    secret: CloudSecret,
-    scratch: str,
-) -> SandboxSpec:
-    if secret.provider != provider:
-        raise ProwlerSpecError("The credential belongs to a different provider")
-    settings = get_settings()
-    sandbox_path = f"{SCRATCH_ROOT}/{scratch}"
-    credentials_file = f"{sandbox_path}/{CREDENTIALS_FILE}" if provider == "gcp" else None
+def credential_profile(provider: str, profile: str) -> str:
+    return f"cloud:{provider}:{profile}"
+
+
+def checked(scan: CloudScan) -> CloudScan:
+    try:
+        account_ref = validate_account_ref(scan.provider, scan.account_ref)
+        regions = tuple(validate_regions(scan.provider, list(scan.regions)))
+        profile = validate_profile(scan.profile)
+    except InvalidCloudAccount as exc:
+        raise ProwlerSpecError(str(exc)) from exc
+    if scan.provider not in RUNNER_PROVIDERS:
+        raise ProwlerSpecError(
+            f"{scan.provider} scans need a credential file the sandbox runner cannot deliver yet"
+        )
+    if not SCRATCH_NAME.fullmatch(scan.scratch):
+        raise ProwlerSpecError(f"{scan.scratch!r} is not a cloud scan output directory")
+    return CloudScan(scan.provider, account_ref, regions, profile, scan.scratch)
+
+
+def build_spec(scan: CloudScan, settings: Settings | None = None) -> SandboxSpec:
+    settings = settings or get_settings()
+    scan = checked(scan)
+    provider, account_ref, regions = scan.provider, scan.account_ref, list(scan.regions)
     env = {
-        "HOME": sandbox_path,
-        "TMPDIR": sandbox_path,
-        "XDG_CACHE_HOME": sandbox_path,
+        "HOME": PRIVATE_HOME,
+        "TMPDIR": PRIVATE_HOME,
+        "XDG_CACHE_HOME": PRIVATE_HOME,
     }
     if provider == "aws":
         env["AWS_EC2_METADATA_DISABLED"] = "true"
         env["AWS_DEFAULT_REGION"] = regions[0]
     return SandboxSpec(
         image=settings.prowler_image,
-        command=build_command(
-            provider,
-            account_ref,
-            regions,
-            output_dir=sandbox_path,
-            credentials_file=credentials_file,
-        ),
-        mounts=[Mount(volume=settings.work_volume, target=SCRATCH_ROOT, read_only=False)],
+        command=build_command(provider, account_ref, regions, output_dir=SCRATCH_ROOT),
+        mounts=[
+            Mount(
+                volume=settings.work_volume,
+                target=SCRATCH_ROOT,
+                read_only=False,
+                subpath=scan.scratch,
+            )
+        ],
         egress=cloud_egress(provider, account_ref, regions),
         timeout=TIMEOUT,
         memory=MEMORY,
         env=env,
-        secret_env=secret_environment(secret),
+        credential_profile=credential_profile(provider, scan.profile),
     )
 
 
-def run_prowler(spec: SandboxSpec) -> SandboxResult:
-    refuse_fixers(spec.command)
-    if spec.egress is None or spec.egress.purpose != PURPOSE:
-        raise ProwlerSpecError("A Prowler sandbox must declare the cloud egress allowlist")
-    return run_sandboxed(spec)
+def run_prowler(scan: CloudScan) -> SandboxResult:
+    from athena.scanners.runner_client import RunnerClient
+
+    scan = checked(scan)
+    settings = get_settings()
+    if not settings.sandbox_runner_url:
+        raise SandboxError(
+            f"credential profile {credential_profile(scan.provider, scan.profile)} is held only "
+            "by the sandbox runner; set ATHENA_SANDBOX_RUNNER_URL"
+        )
+    return RunnerClient.from_settings(settings).cloud_scan(scan)
 
 
 def stderr_errors(stderr: str) -> list[str]:
@@ -228,25 +244,21 @@ def version_of(records: list[dict[str, Any]]) -> str | None:
     return None
 
 
-def scan(*, provider: str, account_ref: str, regions: list[str], secret: CloudSecret) -> ProwlerRun:
+def scan(*, provider: str, account_ref: str, regions: list[str], profile: str) -> ProwlerRun:
     settings = get_settings()
     scratch = f"cloudscan-{uuid.uuid4().hex[:12]}"
     local = pathlib.Path(settings.work_dir) / scratch
     local.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
-        if provider == "gcp":
-            key = local / CREDENTIALS_FILE
-            descriptor = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(secret.values["service_account"], handle)
-        spec = build_spec(
-            provider=provider,
-            account_ref=account_ref,
-            regions=regions,
-            secret=secret,
-            scratch=scratch,
+        result = run_prowler(
+            CloudScan(
+                provider=provider,
+                account_ref=account_ref,
+                regions=tuple(regions),
+                profile=profile,
+                scratch=scratch,
+            )
         )
-        result = run_prowler(spec)
         return _collect(result, local / f"{OUTPUT_NAME}{OUTPUT_SUFFIX}")
     finally:
         shutil.rmtree(local, ignore_errors=True)

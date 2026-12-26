@@ -41,6 +41,7 @@ include = ["athena*"]
 "athena.detection" = ["rules/*.yml"]
 "athena.playbooks" = ["d3fend.toml", "NOTICE-d3fend.md", "shipped/*.json"]
 "athena.export" = ["schemas/*.json", "schemas/*.md"]
+"athena.scanners" = ["yara_rules/*.yar", "rules/*.toml", "rules/*.md", "rules/*-LICENSE"]
 
 [tool.ruff]
 line-length = 100
