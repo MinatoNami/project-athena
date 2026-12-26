@@ -11,7 +11,8 @@ from athena.db.models import Asset
 from athena.inventory.service import finish_scan, record_components, scan_tag, start_scan
 from athena.queue import UNCLAIMED, Claim, ClaimLost, publish, stop_when_claim_lost
 from athena.queue.registry import handler
-from athena.scanners import layers, syft
+from athena.scanners import image_identity, layers, syft
+from athena.scanners.image_identity import IdentityUnconfirmed, ImageNotFound, LocalImage
 from athena.scanners.sandbox import SandboxError
 from athena.supplychain import agent_framework
 from athena.workers import content_scans
@@ -32,7 +33,7 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
         asset = session.get(Asset, asset_id)
         if asset is None:
             raise LookupError(f"No such asset {asset_id}")
-        digest = asset.attributes.get("digest")
+        digest = image_identity.usable_digest(asset.attributes.get("digest"), asset.identity_key)
         repository = asset.attributes.get("repository")
         tag = asset.attributes.get("tag")
         display = asset.display_name
@@ -41,24 +42,33 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
         _fail(asset_id, claim, "Image has no repository reference, so it cannot be located")
         return {"status": "failed", "reason": "unreferencable image"}
 
-    if tag and tag != "<none>":
-        reference, by_digest = f"{repository}:{tag}", False
-    elif digest and digest.startswith("sha256:"):
-        reference, by_digest = f"{repository}@{digest}", True
-    else:
-        _fail(asset_id, claim, "Image has neither a usable tag nor a repository digest")
-        return {"status": "failed", "reason": "unreferencable image"}
+    layer_scans = get_settings().image_layer_scans_enabled
+    try:
+        local = image_identity.locate(repository, tag, digest)
+    except (IdentityUnconfirmed, ImageNotFound, layers.ExtractionFailed, SandboxError) as exc:
+        if layer_scans:
+            content_scans.record_unscanned(
+                asset_id, f"image not scanned: {exc}", stats={}, claim=claim
+            )
+        if isinstance(exc, IdentityUnconfirmed):
+            return _inconclusive(asset_id, claim, exc)
+        _fail(asset_id, claim, str(exc))
+        unavailable = isinstance(exc, SandboxError)
+        return {
+            "status": "failed",
+            "reason": "sandbox unavailable" if unavailable else "image not located",
+        }
 
-    if get_settings().image_layer_scans_enabled:
+    if layer_scans:
         try:
-            _scan_layers(asset_id, reference, claim=claim)
+            _scan_layers(asset_id, local, claim=claim)
         except ClaimLost:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning("image.layer_scan_aborted", asset=asset_id, error=str(exc))
 
     try:
-        result, tool_version = syft.scan_image(reference)
+        result, tool_version = syft.scan_image(local.id)
     except SandboxError as exc:
         _fail(asset_id, claim, str(exc))
         return {"status": "failed", "reason": "sandbox unavailable"}
@@ -75,6 +85,10 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
         return {"status": "failed", "reason": reason}
 
     document = result.json()
+    try:
+        image_identity.confirm_syft(document, local)
+    except IdentityUnconfirmed as exc:
+        return _inconclusive(asset_id, claim, exc, tool_version=tool_version)
     components, warnings, notes = syft.parse(document)
     image_os = syft.image_os(document)
 
@@ -95,8 +109,9 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
             status=status,
             stats={
                 "components": count,
-                "reference": reference,
-                "by_digest": by_digest,
+                "reference": local.reference,
+                "image_id": local.id,
+                "by_digest": local.by_digest,
                 **scan_tag(payload),
                 "sandbox_run": str(result.egress_run) if result.egress_run else None,
                 "warnings": len(warnings),
@@ -114,7 +129,7 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
             actor="system:worker",
             action="IMAGE_SCANNED",
             subject=f"asset:{asset_id}",
-            detail={"components": count, "status": status, "by_digest": by_digest},
+            detail={"components": count, "status": status, "by_digest": local.by_digest},
         )
         publish(session, topic="assets", subject_id=str(asset_id))
 
@@ -132,10 +147,10 @@ def scan_image(payload: dict[str, Any]) -> dict[str, Any]:
     return {"status": status, "components": count}
 
 
-def _scan_layers(asset_id: str, reference: str, *, claim: Claim = UNCLAIMED) -> None:
-    stats: dict[str, Any] = {"reference": reference}
+def _scan_layers(asset_id: str, local: LocalImage, *, claim: Claim = UNCLAIMED) -> None:
+    stats: dict[str, Any] = {"reference": local.reference, "image_id": local.id}
     try:
-        with layers.extracted(reference) as tree:
+        with layers.extracted(local.id) as tree:
             stats["extraction"] = {
                 key: tree.summary.get(key)
                 for key in ("layers", "files", "bytes", "symlinks", "special", "whiteouts",
@@ -158,6 +173,19 @@ def _scan_layers(asset_id: str, reference: str, *, claim: Claim = UNCLAIMED) -> 
         )
 
 
+def _inconclusive(
+    asset_id: str, claim: Claim, why: IdentityUnconfirmed, *, tool_version: str | None = None
+) -> dict[str, Any]:
+    _fail(
+        asset_id,
+        claim,
+        f"inconclusive, nothing was recorded: {why}",
+        tool_version=tool_version,
+        stats={"inconclusive": True},
+    )
+    return {"status": "inconclusive", "reason": "image identity not confirmed"}
+
+
 def _fail(
     asset_id: str,
     claim: Claim,
@@ -165,6 +193,7 @@ def _fail(
     *,
     status: str = "failed",
     tool_version: str | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> None:
     with session_scope() as session:
         claim.lock(session)
@@ -172,5 +201,5 @@ def _fail(
         run = start_scan(
             session, asset=asset, kind="image", tool="syft", tool_version=tool_version
         )
-        finish_scan(session, run, status=status, error=error)
+        finish_scan(session, run, status=status, error=error, stats=stats)
     log.warning("image.scan_failed", asset=asset_id, error=error)

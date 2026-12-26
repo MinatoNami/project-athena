@@ -10,6 +10,7 @@ from sqlalchemy import select
 from athena.db.models import Asset, AuditEvent, Finding, ScanRun
 from athena.findings.kinds import FindingSpec, Subject, record_finding
 from athena.inventory.service import ObservedComponent, record_components, start_scan
+from athena.scanners.image_identity import LocalImage
 from athena.supplychain import agent_framework
 from athena.workers import image, repository
 
@@ -192,6 +193,9 @@ def test_an_image_scan_evaluates_the_rule_and_a_partial_scan_keeps_it_open(sessi
         "scan_image",
         lambda *_: (SimpleNamespace(ok=True, json=lambda: {}, egress_run=None), "1.0.0"),
     )
+    local = LocalImage("sha256:" + "a1" * 32, (), "ghcr.io/acme/api:1", by_digest=False)
+    monkeypatch.setattr(image.image_identity, "locate", lambda *_: local)
+    monkeypatch.setattr(image.image_identity, "confirm_syft", lambda *_: None)
     monkeypatch.setattr(image.syft, "image_os", lambda _: None)
     monkeypatch.setattr(
         image.syft, "parse", lambda _: ([_pypi("agent-framework", "1.26.2")], [], [])

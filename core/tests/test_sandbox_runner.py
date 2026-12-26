@@ -362,13 +362,17 @@ def test_pull_accepts_only_allowlisted_pinned_images():
             pull_from_wire(bad, SETTINGS)
 
 
+IMAGE_ID = "sha256:" + "a1" * 32
+
+
 @pytest.fixture
 def scanner_specs(monkeypatch, tmp_path):
     captured: list[SandboxSpec] = []
 
     def capture(spec):
         captured.append(spec)
-        return SandboxResult(exit_code=0, stdout='{"complete": true}', stderr="")
+        summary = {"complete": True, "images": [], "image_ids": [IMAGE_ID]}
+        return SandboxResult(exit_code=0, stdout=json.dumps(summary), stderr="")
 
     for module in (git, syft, secrets, misconfig, osv, layers, yarax, mcp_scanner):
         monkeypatch.setattr(module, "run_sandboxed", capture)
@@ -391,7 +395,8 @@ def scanner_specs(monkeypatch, tmp_path):
     )
     rules = secrets.stage_rules(str(tmp_path))
     secrets.scan_history(checkout, work_volume="athena-work", rules=rules)
-    with layers.extracted("ghcr.io/acme/api:1.0") as tree:
+    layers.inspect(["ghcr.io/acme/api:1.0"])
+    with layers.extracted(IMAGE_ID) as tree:
         with pytest.raises(yarax.CompileFailed):
             yarax.compiled_rules()
         compiled = yarax.CompiledRules("yarax-cache/a.yarc", "1.0", "0" * 64, compiled_now=False)
@@ -407,7 +412,7 @@ def scanner_specs(monkeypatch, tmp_path):
 
 def test_every_scanner_in_athena_passes_the_runner_unchanged(scanner_specs):
     settings = get_settings()
-    assert len(scanner_specs) == 17
+    assert len(scanner_specs) == 18
     built_elsewhere = {
         settings.prowler_image, settings.node_image, settings.python_image, settings.golang_image
     }

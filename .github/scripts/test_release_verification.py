@@ -552,6 +552,114 @@ def docker_available():
 
 
 @unittest.skipUnless(docker_available(), "docker is not running")
+class VerifyAsRootTests(unittest.TestCase):
+    """As root, the shared verifier runs only tools that no other account can replace."""
+
+    PREPARE = textwrap.dedent(
+        """\
+        useradd --create-home dev
+        tool() {
+            printf '#!/bin/bash\\necho "ran $0 HOME=$HOME ${!SIGSTORE_*}${!TUF_*}${!COSIGN_*}" >> /tmp/calls\\n' > "$1"
+            chmod 0755 "$1"
+        }
+        echo x > /tmp/file; echo {} > /tmp/bundle; touch /tmp/calls; chmod 0666 /tmp/calls
+        tool /usr/bin/gh
+        blob() {
+            . /deploy/scripts/release-verify.sh
+            release_identity_load /deploy/release-identity.env
+            release_verify_blob /tmp/file /tmp/bundle v1.2.3 && echo VERIFIED
+        }
+        """
+    )
+
+    def run_root(self, script):
+        return subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "docker", "run", "--rm", "--network", "none",
+                "-v", f"{REPO_ROOT}:/repo:ro", "-v", f"{REPO_ROOT / 'deploy'}:/deploy:ro",
+                InstallNodeAsRootTests.IMAGE, "bash", "-c",
+                self.PREPARE + script + "\ncat /tmp/calls",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_a_tool_another_account_can_replace_is_refused(self):
+        own = "mkdir -p /opt/x/bin; tool /opt/x/bin/cosign; "
+        cases = {
+            "/opt/x/bin/cosign is owned by uid": own + "chown dev /opt/x/bin/cosign",
+            "/opt/x/bin/cosign is writable": own + "chmod 0775 /opt/x/bin/cosign",
+            "/opt/x/bin is owned by uid": own + "chown dev /opt/x/bin",
+            "/opt/x is writable": own + "chmod 0777 /opt/x",
+            "/home/dev is owned by uid": (
+                "mkdir -p /opt/x/bin; tool /home/dev/cosign; chown root /home/dev/cosign;"
+                "ln -s ../../../home/dev/cosign /opt/x/bin/cosign"
+            ),
+            "/opt/x/link is owned by uid": (
+                own + "mv /opt/x/bin/cosign /usr/bin/real; ln -s /usr/bin/real /opt/x/link;"
+                "chown -h dev /opt/x/link; ln -s /opt/x/link /opt/x/bin/cosign"
+            ),
+            "is not an absolute path": "cd /opt; tool cosign; PATH=.:$PATH",
+        }
+        for reason, setup in cases.items():
+            with self.subTest(reason=reason):
+                result = self.run_root(f"{setup}; export PATH=/opt/x/bin:$PATH; blob")
+                self.assertIn(reason, result.stderr, result.stdout)
+                self.assertIn("as root", result.stderr)
+                self.assertNotIn("VERIFIED", result.stdout)
+                self.assertNotIn("ran ", result.stdout)
+
+    def test_a_root_only_tool_runs_by_its_path_without_the_users_trust_settings(self):
+        result = self.run_root(
+            "mkdir -p /opt/x/bin; tool /usr/bin/real; ln -s /usr/bin/real /opt/x/bin/cosign;"
+            "export PATH=/opt/x/bin:$PATH HOME=/home/dev SIGSTORE_ROOT_FILE=/x TUF_ROOT=/x COSIGN_X=1;"
+            "blob; echo after=$HOME,$TUF_ROOT"
+        )
+        self.assertIn("VERIFIED\n", result.stdout, result.stderr)
+        self.assertIn("ran /opt/x/bin/cosign HOME=/root \n", result.stdout)
+        self.assertIn("after=/home/dev,/x\n", result.stdout)
+
+    def test_another_account_may_use_its_own_tool(self):
+        result = self.run_root(
+            "tool /home/dev/cosign; chown dev /home/dev/cosign; export -f blob;"
+            "runuser -u dev -- env HOME=/home/dev PATH=/home/dev:$PATH bash -c blob"
+        )
+        self.assertIn("VERIFIED\n", result.stdout, result.stderr)
+        self.assertIn("ran /home/dev/cosign HOME=/home/dev", result.stdout)
+
+    def test_an_image_needs_a_trusted_gh_too(self):
+        result = self.run_root(
+            "tool /usr/bin/cosign; chown dev /usr/bin/gh; . /deploy/scripts/release-verify.sh;"
+            "release_identity_load /deploy/release-identity.env;"
+            "release_verify_image ghcr.io/x/y v1.2.3 && echo VERIFIED"
+        )
+        self.assertIn("not running /usr/bin/gh as root", result.stderr)
+        self.assertNotIn("VERIFIED", result.stdout)
+        self.assertNotIn("ran ", result.stdout)
+
+    def test_deploy_as_root_does_not_run_an_untrusted_gh(self):
+        result = self.run_root(
+            "chown dev /usr/bin/gh; tool /usr/bin/git; tool /usr/bin/rsync; tool /usr/bin/ssh;"
+            """echo '[[ "$*" != *"bash -s"* ]] || printf "OK\\tDocker 27\\t50\\tnone\\n"' >> /usr/bin/ssh;"""
+            "bash /repo/deploy/deploy.sh --host box --yes --dry-run --allow-dirty --release v1.2.3"
+        )
+        self.assertIn("not running /usr/bin/gh as root", result.stderr, result.stdout)
+        self.assertNotIn("ran /usr/bin/gh", result.stdout)
+
+    def test_the_linux_installer_refuses_an_untrusted_cosign(self):
+        result = self.run_root(
+            "tool /usr/local/bin/cosign; chown dev /usr/local/bin/cosign;"
+            "bash /deploy/node/install-node.sh --core https://core.test --token t --binary /tmp/file"
+            " --bundle /tmp/bundle; id athena-node; ls /usr/local/bin"
+        )
+        self.assertIn("/usr/local/bin/cosign is owned by uid", result.stderr)
+        self.assertIn("refusing to install", result.stderr)
+        self.assertIn("no such user", result.stderr)
+        self.assertNotIn("athena-node", result.stdout)
+
+
+@unittest.skipUnless(docker_available(), "docker is not running")
 class InstallNodeAsRootTests(unittest.TestCase):
     """Runs the installer as root in a throwaway container, with systemd and the agent stubbed."""
 
@@ -646,11 +754,12 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         stub /usr/bin/plutil 'exit 0'
         stub /usr/bin/logger 'echo "logger $*" >> /tmp/calls'
         stub /usr/bin/cosign 'echo "cosign $*" >> /tmp/calls; [[ ! -e /tmp/reject ]]'
+        stub /usr/bin/sleep 'exit 0'
         stub /usr/bin/launchctl '
             echo "launchctl $*" >> /tmp/calls
             case "$1" in
                 bootstrap) touch /tmp/loaded ;;
-                bootout) rm /tmp/loaded ;;
+                bootout) [[ -e /tmp/stuck ]] || rm /tmp/loaded ;;
                 print) [[ -e /tmp/loaded ]] && echo "state = running" ;;
             esac'
         agent() { stub "$1" '# MACHO
@@ -818,6 +927,63 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         self.assertNotIn("/Library/Athena root", result.stdout)
         self.assertNotIn("plist:", result.stdout)
         self.assertIn('identity: {"id":"kept"}', result.stdout)
+
+    def assert_nothing_replaced(self, result):
+        self.assertIn("did not stop; its files were not changed or removed", result.stderr)
+        sums = re.findall(r"^sum: (.*)$", result.stdout, re.M)
+        self.assertEqual(len(sums), 2)
+        self.assertEqual(sums[0], sums[1])
+        self.assertNotIn("bootstrap", result.stdout.split("calls:")[1])
+
+    SUMS = (
+        "sums() { echo \"sum: $(cat /usr/local/bin/athena-node /Library/LaunchDaemons/*.plist "
+        "/Library/Athena/bin/* /Library/Athena/binary-provenance "
+        "'/Library/Application Support/athena-node/node.json' 2>/dev/null | sha256sum)\"; }\n"
+    )
+
+    def test_a_daemon_that_stays_loaded_stops_an_upgrade_and_an_uninstall(self):
+        current = "installer $ENROL $BINARY; : > /tmp/calls; echo '# next' >> /tmp/athena-node-darwin-arm64\n"
+        for install in (self.LEGACY, current):
+            for command in ("installer $BINARY", "installer --uninstall --purge"):
+                with self.subTest(legacy=install is self.LEGACY, command=command):
+                    result = self.run_mac(
+                        self.SUMS + install + f"touch /tmp/stuck; sums; {command}; sums", code=1
+                    )
+                    self.assert_nothing_replaced(result)
+                    self.assertNotIn("removed the agent", result.stdout)
+
+    def test_an_upgrade_that_fails_after_the_stop_starts_the_old_daemon_again(self):
+        blocked = "mkdir -p /Library/Athena/bin/athena-node\n"
+        result = self.run_mac(self.LEGACY + blocked + "installer $BINARY", code=1)
+        self.assertIn("starting the daemon again", result.stderr)
+        self.assertIn("plist: /usr/local/bin/athena-node\n", result.stdout)
+        self.assertIn("legacy: present", result.stdout)
+        calls = result.stdout.split("calls:")[1]
+        self.assertLess(calls.index("launchctl bootout"), calls.index("launchctl bootstrap"))
+
+    def test_cosign_from_a_homebrew_directory_is_never_run(self):
+        brew = "install -d -o brew /opt/homebrew/bin; mv /usr/bin/cosign /opt/homebrew/bin/cosign\n"
+        setups = {
+            "on the PATH": brew + "export PATH=$PATH:/opt/homebrew/bin\n",
+            "through a link": brew + "ln -s /opt/homebrew/bin/cosign /usr/bin/cosign\n",
+        }
+        for name, setup in setups.items():
+            with self.subTest(name):
+                result = self.run_mac(self.LEGACY + setup + "installer $BINARY", code=1)
+                self.assertIn("/opt/homebrew/bin is owned by uid", result.stderr)
+                self.assertIn("deploy/node/README.md", result.stderr)
+                self.assert_legacy_untouched(result)
+                self.assertNotIn("cosign verify-blob", result.stdout)
+
+    def test_cosign_in_the_documented_directory_is_found(self):
+        tools = (
+            "install -d -m 0755 -o root -g wheel /Library/Athena /Library/Athena/tools\n"
+            "mv /usr/bin/cosign /Library/Athena/tools/cosign\n"
+        )
+        result = self.run_mac(tools + "installer $ENROL $BINARY; installer --uninstall;"
+                              " ls /Library/Athena/tools")
+        self.assertIn("cosign verify-blob", result.stdout)
+        self.assertRegex(result.stdout, r"(?m)^cosign$")
 
     def test_the_daemon_searches_only_system_directories(self):
         plist = (REPO_ROOT / "deploy/node/com.athena.node.plist").read_text(encoding="utf-8")

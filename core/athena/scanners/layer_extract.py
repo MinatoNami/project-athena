@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import sys
 import tarfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -16,6 +18,9 @@ REFUSED_SAMPLE = 20
 CHUNK = 1024 * 1024
 FILE_MODE = 0o644
 DIR_MODE = 0o755
+MAX_METADATA = 16 * 1024 * 1024
+BAD_HOST = "docker host must be tcp://host:port"
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class LimitReached(Exception):
@@ -34,6 +39,7 @@ class Extraction:
     whiteouts: int = 0
     replaced: int = 0
     refused: list[str] = field(default_factory=list)
+    image_ids: list[str] = field(default_factory=list)
 
     def refuse(self, name: str, why: str) -> None:
         self.complete = False
@@ -53,6 +59,7 @@ class Extraction:
             "whiteouts": self.whiteouts,
             "replaced": self.replaced,
             "refused": self.refused,
+            "image_ids": self.image_ids,
         }
 
 
@@ -230,15 +237,41 @@ def _extract_file(
     result.bytes += size
 
 
-def _layer_names(archive: tarfile.TarFile) -> list[str]:
-    member = archive.getmember("manifest.json")
+def _metadata(archive: tarfile.TarFile, name: str):
+    member = archive.getmember(name)
     handle = archive.extractfile(member)
-    if handle is None or member.size > 16 * 1024 * 1024:
-        raise ValueError("manifest.json is unreadable")
-    manifest = json.loads(handle.read())
-    if not isinstance(manifest, list) or len(manifest) != 1:
+    if handle is None or member.size > MAX_METADATA:
+        raise ValueError(f"{name} is unreadable")
+    return json.loads(handle.read())
+
+
+def _manifest(archive: tarfile.TarFile) -> dict:
+    manifest = _metadata(archive, "manifest.json")
+    if not isinstance(manifest, list) or len(manifest) != 1 or not isinstance(manifest[0], dict):
         raise ValueError("the archive must hold exactly one image")
-    layers = manifest[0].get("Layers")
+    return manifest[0]
+
+
+def _image_ids(archive: tarfile.TarFile, manifest: dict) -> list[str]:
+    """The IDs Docker can know this image by.
+
+    The classic image store uses the digest of the config, the containerd store that of the
+    manifest or index the image was pulled as.
+    """
+    config = os.path.basename(str(manifest.get("Config"))).removesuffix(".json")
+    ids = [f"sha256:{config}"] if SHA256.fullmatch(config) else []
+    if "index.json" in archive.getnames():
+        index = _metadata(archive, "index.json")
+        entries = index.get("manifests") if isinstance(index, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            digest = entry.get("digest") if isinstance(entry, dict) else None
+            if isinstance(digest, str) and SHA256.fullmatch(digest.removeprefix("sha256:")):
+                ids.append(digest)
+    return ids[:REFUSED_SAMPLE]
+
+
+def _layer_names(manifest: dict) -> list[str]:
+    layers = manifest.get("Layers")
     if not isinstance(layers, list) or not all(isinstance(name, str) for name in layers):
         raise ValueError("manifest.json names no layers")
     return layers
@@ -249,7 +282,9 @@ def extract(archive_path: str, root: str, *, max_files: int, max_bytes: int) -> 
     os.makedirs(root, DIR_MODE, exist_ok=False)
     try:
         with tarfile.open(archive_path, "r:") as archive:
-            for name in _layer_names(archive):
+            manifest = _manifest(archive)
+            result.image_ids = _image_ids(archive, manifest)
+            for name in _layer_names(manifest):
                 if safe_relative(name) is None:
                     result.refuse(name, "layer path escapes the archive")
                     return result
@@ -269,12 +304,47 @@ def extract(archive_path: str, root: str, *, max_files: int, max_bytes: int) -> 
     return result
 
 
-def fetch(docker_host: str, reference: str, out_path: str, *, max_bytes: int) -> dict:
+def _image_url(docker_host: str, reference: str, action: str) -> str | None:
     parts = urllib.parse.urlsplit(docker_host)
     if parts.scheme != "tcp" or not parts.hostname or not parts.port:
-        return {"complete": False, "reason": "docker host must be tcp://host:port", "bytes": 0}
+        return None
     name = urllib.parse.quote(reference, safe="")
-    url = f"http://{parts.hostname}:{parts.port}/images/{name}/get"
+    return f"http://{parts.hostname}:{parts.port}/images/{name}/{action}"
+
+
+def inspect(docker_host: str, references: list[str]) -> dict:
+    """What Docker holds under each reference; one it does not have is left out."""
+    images = []
+    for reference in references:
+        url = _image_url(docker_host, reference, "json")
+        if url is None:
+            return {"complete": False, "reason": BAD_HOST, "images": []}
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:  # noqa: S310
+                body = response.read(MAX_METADATA + 1)
+            if len(body) > MAX_METADATA:
+                raise ValueError("the description is too large")
+            image = json.loads(body)
+            images.append(
+                {
+                    "reference": reference,
+                    "id": image["Id"],
+                    "repo_digests": image.get("RepoDigests") or [],
+                    "layers": (image.get("RootFS") or {}).get("Layers") or [],
+                }
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                return {"complete": False, "reason": f"inspect failed: {exc}"[:300], "images": []}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return {"complete": False, "reason": f"inspect failed: {exc}"[:300], "images": []}
+    return {"complete": True, "reason": None, "images": images}
+
+
+def fetch(docker_host: str, reference: str, out_path: str, *, max_bytes: int) -> dict:
+    url = _image_url(docker_host, reference, "get")
+    if url is None:
+        return {"complete": False, "reason": BAD_HOST, "bytes": 0}
     written = 0
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(out_path, flags, FILE_MODE)
@@ -301,8 +371,13 @@ def main(argv: list[str]) -> int:
     elif len(argv) == 5 and argv[0] == "extract":
         result = extract(argv[1], argv[2], max_files=int(argv[3]), max_bytes=int(argv[4]))
         summary = result.summary()
+    elif len(argv) >= 3 and argv[0] == "inspect":
+        summary = inspect(argv[1], argv[2:])
     else:
-        sys.stderr.write("usage: fetch HOST REF OUT MAX | extract ARCHIVE ROOT FILES BYTES\n")
+        sys.stderr.write(
+            "usage: inspect HOST REF... | fetch HOST REF OUT MAX"
+            " | extract ARCHIVE ROOT FILES BYTES\n"
+        )
         return 2
     sys.stdout.write(json.dumps(summary))
     return 0

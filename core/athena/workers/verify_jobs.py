@@ -7,6 +7,7 @@ from typing import Any
 import structlog
 from sqlalchemy import text
 
+from athena.approvals.host_plans import PIN_PACKAGE
 from athena.approvals.verification import MERGE_RECHECK, OBSERVE_MERGE_JOB
 from athena.audit import record
 from athena.db.base import session_scope
@@ -23,12 +24,13 @@ NO_REFERENCE = "the change recorded no pull request, so its merge cannot be conf
 
 _RUN = text(
     "SELECT v.id, v.change_record_id, v.merge_commit, v.merge_observed_at, "
-    "c.target, c.applied_reference, lower(p.ecosystem) AS ecosystem, p.name AS package, "
-    "p.version, f.fixed_version, (SELECT w.project_dir FROM patch_workspace w "
-    "WHERE w.finding_id = v.finding_id AND w.branch = c.applied_reference ->> 'branch' "
-    "AND w.project_dir IS NOT NULL ORDER BY w.created_at DESC LIMIT 1) AS project_dir "
+    "c.target, c.applied_reference, c.action, lower(p.ecosystem) AS ecosystem, "
+    "p.name AS package, p.version, f.fixed_version, w.project_dir, w.to_version "
     "FROM verification_run v JOIN change_record c ON c.id = v.change_record_id "
     "JOIN finding f ON f.id = v.finding_id LEFT JOIN component p ON p.id = f.component_id "
+    "LEFT JOIN LATERAL (SELECT project_dir, to_version FROM patch_workspace "
+    "WHERE finding_id = v.finding_id AND branch = c.applied_reference ->> 'branch' "
+    "AND project_dir IS NOT NULL ORDER BY created_at DESC LIMIT 1) w ON true "
     "WHERE v.id = :id AND v.state = 'scanning' AND v.awaits_merge"
 )
 _NOTE = text(
@@ -118,9 +120,11 @@ def _build_problem(client: ForgeClient, run: Any, commit: str) -> str | None:
     """Why the files at `commit` do not settle that a merged Go upgrade is what gets built."""
     if run.ecosystem != GOLANG:
         return None
-    upgrade = Upgrade(GOLANG, run.package, run.version, run.fixed_version or run.version)
     if run.project_dir is None:
         return "the changed project is not on record, so what Go builds cannot be checked"
+    pin = run.action == PIN_PACKAGE
+    target = run.to_version if pin else run.fixed_version or run.version
+    upgrade = Upgrade(GOLANG, run.package, run.version, target, exact=pin)
 
     def read(path: str) -> str | None:
         return client.read_file(run.target, commit, path)

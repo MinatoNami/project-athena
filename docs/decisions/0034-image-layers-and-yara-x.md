@@ -26,6 +26,16 @@ Athena had never extracted a container image. Syft reads an image's package data
   - **Limits:** file count (`image_layer_max_files`), total bytes (`image_layer_max_bytes`) and entries per layer are bounded. Reaching a limit stops extraction as incomplete.
 - **Partial never counts as clean:** when extraction is incomplete, both the start-up hook scan and the YARA-X scan of that tree are recorded as `partial` with the reason, so `record_code_scan` resolves nothing. When export or extraction fails outright, both are recorded as `failed`.
 
+### A scan is bound to the asset's digest, never to its tag
+
+*Added 26 December 2026.* An image asset is keyed by the digest `docker image ls --digests` reports, but its tag can be moved to another image at any time, even between the layer scan and Syft.
+
+- **Finding the image:** a sandboxed `GET /images/{name}/json` through the same proxy looks up `repository@digest`, then the bare digest, then the tag. The bare digest is needed because the containerd store drops `repository@digest` when the tag moves.
+- **Accepting it:** the asset's digest must be Docker's own ID for the image, or one of its repository digests. A repository digest is that of the manifest or index the image was pulled as. The classic store's ID is the config digest; the containerd store's ID is the manifest or index digest.
+- **Scanning it:** the layer export and Syft are both given Docker's ID, which no tag move can change.
+- **Checking the result:** the exported archive must name that ID. Syft reports the config digest, so its result must match either the ID or the uncompressed layer digests Docker reported, which are the same in both stores.
+- **Otherwise inconclusive:** when only the tag is found and it names another image, or the identity cannot be confirmed, the runs are recorded as `failed` with `inconclusive` in the image run's stats. Nothing else is recorded and no finding is resolved. A tag pointing at one platform's manifest of an index the asset names is also inconclusive, because Docker does not link the two.
+
 ### Image findings go through `record_code_scan`
 
 Images are assets, and `record_code_scan` resolves stale findings only on a `succeeded` run, scoped to (asset, kind, tool). Image start-up hooks therefore use the existing `startup-hook` kind, with paths relative to the image root, and YARA-X matches use the same producer path for repositories and images. `resolve_absent(kind="malicious_package")` was rejected here: it is scoped only by subject, so a YARA-X run would resolve another producer's `malicious_package` findings on the same asset.

@@ -197,11 +197,15 @@ CSAF_SECURITY_TXT = "https://{domain}/.well-known/security.txt"
 CSAF_DNS = "https://csaf.data.security.{domain}"
 CSAF_MAX_DOCUMENT_BYTES = 32 << 20
 ROLIE_MAX_PAGES = 100
-ROLIE_MAX_REDIRECTS = 5
+CSAF_MAX_REDIRECTS = 10
 
 
 class DocumentError(FeedError):
     """One document is missing or unusable, which says nothing about the rest of the provider."""
+
+
+class RedirectRefused(FeedError):
+    """A listing or metadata request was sent somewhere it must not go. It was not requested."""
 
 
 def _csaf_get(client: httpx.Client, url: str) -> httpx.Response:
@@ -221,6 +225,46 @@ def _csaf_checked(response: httpx.Response, url: str) -> httpx.Response:
     if len(response.content) > CSAF_MAX_DOCUMENT_BYTES:
         raise DocumentError(f"CSAF {url}: larger than {CSAF_MAX_DOCUMENT_BYTES} bytes")
     return response
+
+
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
+
+
+def _page_key(url: httpx.URL) -> str:
+    return str(url.copy_with(fragment=None))
+
+
+def _csaf_follow(
+    client: httpx.Client,
+    url: str,
+    *,
+    origin: httpx.URL | None = None,
+    seen: set[str] | None = None,
+) -> tuple[httpx.Response, set[str]]:
+    """Fetch a URL that decides what a provider lists, and every URL visited on the way.
+
+    Redirects are followed by hand, so each hop is checked before it is requested: it must be
+    https, on `origin` when one is given, and not visited before when `seen` is given.
+    """
+    visited: set[str] = set()
+    try:
+        target = httpx.URL(url)
+        for _ in range(CSAF_MAX_REDIRECTS + 1):
+            if target.scheme != "https" or not target.host:
+                raise RedirectRefused(f"CSAF {url}: refusing a non-https URL {str(target)!r}")
+            if origin is not None and _origin(target) != _origin(origin):
+                raise RedirectRefused(f"CSAF {url}: refusing {str(target)!r} on another origin")
+            if seen is not None and _page_key(target) in seen | visited:
+                raise FeedError(f"CSAF {url}: {str(target)!r} was already read")
+            visited.add(_page_key(target))
+            response = client.get(target, follow_redirects=False)
+            if response.next_request is None:
+                return _csaf_checked(response, str(target)), visited
+            target = response.next_request.url
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise FeedError(f"CSAF {url}: {exc}") from exc
+    raise FeedError(f"CSAF {url}: more than {CSAF_MAX_REDIRECTS} redirects")
 
 
 def _csaf_json(client: httpx.Client, url: str) -> dict[str, Any]:
@@ -245,7 +289,7 @@ def csaf_metadata_candidates(client: httpx.Client, provider: str) -> Iterator[st
     domain = value.strip("/").lower()
     try:
         yield from csaf.security_txt_urls(
-            _csaf_get(client, CSAF_SECURITY_TXT.format(domain=domain)).text
+            _csaf_follow(client, CSAF_SECURITY_TXT.format(domain=domain))[0].text
         )
     except FeedError:
         pass
@@ -254,10 +298,11 @@ def csaf_metadata_candidates(client: httpx.Client, provider: str) -> Iterator[st
 
 
 def discover_csaf_provider(client: httpx.Client, provider: str) -> tuple[str, dict[str, Any]]:
+    """The provider's metadata. It may redirect to another host, but only over https."""
     errors = []
     for url in csaf_metadata_candidates(client, provider):
         try:
-            metadata = _csaf_json(client, url)
+            metadata = csaf_json_object(_csaf_follow(client, url)[0].content, url)
         except FeedError as exc:
             errors.append(str(exc))
             continue
@@ -276,54 +321,53 @@ def csaf_document_index(
 def csaf_document_listing(
     client: httpx.Client, metadata: dict[str, Any]
 ) -> tuple[list[csaf.IndexEntry], bool]:
-    """The merged index, and whether every row of every listing was understood."""
+    """The merged index, and whether every row of every listing was understood.
+
+    A listing that redirects to another origin is not read. The others still are.
+    """
     entries: list[csaf.IndexEntry] = []
     complete = csaf.distributions_understood(metadata)
     for directory in csaf.directory_urls(metadata):
         base = directory if directory.endswith("/") else directory + "/"
-        found, ok = csaf.changes_listing(_csaf_get(client, base + "changes.csv").text, base)
+        url = base + "changes.csv"
+        try:
+            response, _ = _csaf_follow(client, url, origin=_listing_url(url))
+        except RedirectRefused as exc:
+            log.warning("intel.csaf_listing_refused", listing=url, error=str(exc))
+            complete = False
+            continue
+        found, ok = csaf.changes_listing(response.text, base)
         entries += found
         complete = complete and ok
     for feed_url in csaf.public_rolie_feeds(metadata):
-        found, ok = rolie_feed_listing(client, feed_url)
+        try:
+            found, ok = rolie_feed_listing(client, feed_url)
+        except RedirectRefused as exc:
+            log.warning("intel.csaf_listing_refused", listing=feed_url, error=str(exc))
+            complete = False
+            continue
         entries += found
         complete = complete and ok
     return csaf.merge_index(entries), complete
 
 
-def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
-    return url.scheme, url.host, url.port
+def _listing_url(url: str) -> httpx.URL:
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise FeedError(f"CSAF {url!r}: {exc}") from exc
+    if parsed.scheme != "https" or not parsed.host:
+        raise FeedError(f"CSAF: refusing a non-https URL {url!r}")
+    return parsed
 
 
-def _page_key(url: httpx.URL) -> str:
-    return str(url.copy_with(fragment=None))
-
-
-def _next_rolie_page(
-    client: httpx.Client, links: list[Any], page_url: httpx.URL, seen: set[str]
-) -> tuple[httpx.URL, dict[str, Any]]:
-    """Fetch the page a `next` link names, adding every URL visited on the way to `seen`.
-
-    Redirects are followed by hand, so each hop is checked before it is requested.
-    """
+def _next_page_url(links: list[Any], page_url: httpx.URL) -> str:
     if len(links) != 1 or not isinstance(links[0], str) or not links[0].strip():
         raise FeedError(f"CSAF {page_url}: unusable next link")
     try:
-        url = page_url.join(links[0].strip())
-        for _ in range(ROLIE_MAX_REDIRECTS + 1):
-            if url.scheme != "https" or _origin(url) != _origin(page_url):
-                raise FeedError(f"CSAF {page_url}: next page {url} is on another origin")
-            if _page_key(url) in seen:
-                raise FeedError(f"CSAF {page_url}: next page {url} was already read")
-            seen.add(_page_key(url))
-            response = client.get(url, follow_redirects=False)
-            if response.next_request is None:
-                body = _csaf_checked(response, str(url)).content
-                return url, csaf_json_object(body, str(url))
-            url = response.next_request.url
-    except (httpx.HTTPError, httpx.InvalidURL) as exc:
-        raise FeedError(f"CSAF {page_url}: next page: {exc}") from exc
-    raise FeedError(f"CSAF {page_url}: next page redirects too often")
+        return str(page_url.join(links[0].strip()))
+    except httpx.InvalidURL as exc:
+        raise FeedError(f"CSAF {page_url}: unusable next link: {exc}") from exc
 
 
 def rolie_feed_listing(
@@ -331,26 +375,28 @@ def rolie_feed_listing(
 ) -> tuple[list[csaf.IndexEntry], bool]:
     """Every page of a ROLIE feed, and whether the walk reached the end and understood it all.
 
-    A first page that cannot be fetched raises. A later one ends the walk, and what was read
-    before it is kept. No request is conditional, so an unchanged page never hides a later one.
+    Every page, the first included, must stay on the feed's own origin through any redirect. A
+    first page that cannot be fetched raises. A later one ends the walk, and what was read before
+    it is kept. No request is conditional, so an unchanged page never hides a later one.
     """
-    response = _csaf_get(client, feed_url)
+    origin = _listing_url(feed_url)
+    response, seen = _csaf_follow(client, feed_url, origin=origin)
     page = csaf_json_object(response.content, feed_url)
-    asked = httpx.URL(feed_url)
-    url = response.url if _origin(response.url) == _origin(asked) else asked
-    seen = {_page_key(asked), _page_key(url)}
-    entries, complete = csaf.rolie_page(page, str(url))
+    entries, complete = csaf.rolie_page(page, str(response.url))
     pages = 1
     while links := csaf.next_page_links(page):
         try:
             if pages >= ROLIE_MAX_PAGES:
                 raise FeedError(f"CSAF {feed_url}: more than {ROLIE_MAX_PAGES} pages")
-            url, page = _next_rolie_page(client, links, url, seen)
+            following = _next_page_url(links, response.url)
+            response, visited = _csaf_follow(client, following, origin=origin, seen=seen)
+            page = csaf_json_object(response.content, following)
         except FeedError as exc:
             log.warning("intel.rolie_incomplete", feed=feed_url, pages=pages, error=str(exc))
             return entries, False
+        seen |= visited
         pages += 1
-        found, understood = csaf.rolie_page(page, str(url))
+        found, understood = csaf.rolie_page(page, str(response.url))
         entries += [replace(entry, later_page=True) for entry in found]
         complete = complete and understood
     return entries, complete

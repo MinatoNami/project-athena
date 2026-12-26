@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # System tools first: this runs as root, and Homebrew's directories may belong to a user.
-PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+# /Library/Athena/tools is where the README installs cosign.
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:/Library/Athena/tools:$PATH"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LABEL="com.athena.node"
@@ -54,12 +55,19 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || { echo "this installer is for macOS; use install-node.sh on Linux" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || { echo "run with sudo: the agent runs as root so it can see every process and port" >&2; exit 1; }
 
+daemon_loaded() { launchctl print "system/${LABEL}" >/dev/null 2>&1; }
+
+# launchd kills a daemon that ignores the request after 20 seconds, so wait longer than that.
 stop_daemon() {
     launchctl bootout "system/${LABEL}" 2>/dev/null || true
-    for _ in {1..20}; do
-        launchctl print "system/${LABEL}" >/dev/null 2>&1 || return 0
+    for _ in {1..60}; do
+        daemon_loaded || return 0
         sleep 0.5
     done
+    echo "the running $LABEL daemon did not stop; its files were not changed or removed." >&2
+    echo "  stop it with: sudo launchctl bootout system/$LABEL" >&2
+    echo "  then run this again, or restart the Mac first if it still does not stop" >&2
+    return 1
 }
 
 # Earlier installs put the agent here, where a Homebrew user may be able to replace it.
@@ -74,7 +82,7 @@ remove_legacy_binary() {
 }
 
 if (( UNINSTALL )); then
-    stop_daemon
+    stop_daemon || exit 1
     rm -f "$PLIST_DST" "$BIN_DST" "$PROVENANCE_DST"
     remove_legacy_binary
     rmdir "$BIN_DIR" "$ROOT_DIR" 2>/dev/null || true
@@ -107,15 +115,11 @@ refuse_path() {
 }
 
 require_root_only_dir() {
-    local dir="$1" mode owner acl
+    local dir="$1" problem
     [[ ! -L "$dir" ]] || refuse_path "$dir" "is a symbolic link"
     [[ -d "$dir" ]] || refuse_path "$dir" "is not a directory"
-    read -r mode _ owner _ <<< "$(ls -ldn "$dir")"
-    [[ "$owner" == 0 ]] || refuse_path "$dir" "is owned by uid $owner, not root"
-    [[ "${mode:5:1}" != w && "${mode:8:1}" != w ]] || refuse_path "$dir" "is writable by group or others ($mode)"
-    acl="$(ls -lde "$dir")"
-    [[ ! "$acl" =~ \ allow\ [a-z_,]*(write|append|delete|add_|chown) ]] \
-        || refuse_path "$dir" "has an access control entry that allows changes"
+    problem="$(release_not_root_only "$dir")"
+    [[ -z "$problem" ]] || refuse_path "$dir" "$problem"
 }
 
 # Checks every directory from / down. With "create", missing ones are made root:wheel 0755.
@@ -144,7 +148,14 @@ place() {
 # Everything is staged and checked here first; an existing install is untouched until it passes.
 # /tmp, not TMPDIR: under sudo TMPDIR can belong to the user, who could swap the staged copy.
 STAGE="$(mktemp -d /tmp/athena-node.XXXXXXXX)"
-trap 'rm -rf "$STAGE"' EXIT
+RESTART_OLD=0
+cleanup() {
+    rm -rf "$STAGE"
+    (( RESTART_OLD )) || return 0
+    echo "  the install did not finish; starting the daemon again from $PLIST_DST" >&2
+    launchctl bootstrap system "$PLIST_DST" || true
+}
+trap cleanup EXIT
 STAGED_BIN="$STAGE/athena-node"
 # cat, not cp: a browser's quarantine attribute must not follow the binary into the daemon.
 cat "$BINARY" > "$STAGED_BIN"
@@ -173,6 +184,12 @@ plutil -lint "$STAGE/daemon.plist" >/dev/null
 
 require_root_only_path "$(dirname "$PLIST_DST")"
 require_root_only_path "$BIN_DIR" create
+
+# Nothing is replaced until the old daemon is gone. If a later step fails, it is started again.
+WAS_LOADED=0
+if daemon_loaded; then WAS_LOADED=1; fi
+stop_daemon || exit 1
+if (( WAS_LOADED )) && [[ -f "$PLIST_DST" ]]; then RESTART_OLD=1; fi
 place 0755 "$STAGED_BIN" "$BIN_DST"
 place 0644 "$STAGE/provenance" "$PROVENANCE_DST"
 install -d -m 0700 -o root -g wheel "$STATE_DIR"
@@ -185,9 +202,9 @@ else
 fi
 
 place 0644 "$STAGE/daemon.plist" "$PLIST_DST"
-stop_daemon
-remove_legacy_binary
+RESTART_OLD=0
 launchctl bootstrap system "$PLIST_DST"
+remove_legacy_binary
 launchctl enable "system/${LABEL}"
 
 sleep 2
