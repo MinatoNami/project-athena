@@ -589,7 +589,7 @@ def test_an_older_overlapping_verdict_does_not_drop_the_evidence_follow_up(
 
 
 @pytestmark_db
-def test_a_record_from_before_consumed_evidence_was_kept_is_checked_once_from_the_cache(
+def test_a_record_that_does_not_say_what_it_consumed_is_asked_again_once(
     ingest_session, monkeypatch
 ):
     from athena.workers.investigate import investigate_finding
@@ -598,19 +598,138 @@ def test_a_record_from_before_consumed_evidence_was_kept_is_checked_once_from_th
     outcome = _file(estate)
     [task] = _tasks(estate)
     _report(estate, task, data={"status": "ok", "rows": []})
+    unknown = InvestigationRecord(
+        fingerprint=uuid.uuid4().hex,
+        vulnerability_id=estate.finding.vulnerability_id,
+        advisory_revision=1,
+        verdict="applicable",
+        verdict_confidence=0.9,
+        model="older",
+        prompt_hash="h",
+    )
+    estate.session.add(unknown)
+    estate.session.flush()
+    estate.finding.investigation_id = unknown.id
+    estate.finding.state = "confirmed"
+    estate.session.flush()
     prompts = _answering(monkeypatch, lambda: None)
     follow_up = _follow_up(estate, outcome)
-    assert investigate_finding(follow_up)["status"] == "investigated"
-    answer = _answer_of(estate)
-    kept = answer.consumed_evidence_ids
-    answer.consumed_evidence_ids = None
-    estate.session.flush()
 
-    assert investigate_finding(follow_up)["status"] == "cached"
-    assert _answer_of(estate).id == answer.id
-    assert answer.consumed_evidence_ids == kept != []
+    assert investigate_finding(follow_up)["status"] == "investigated"
+    assert len(_answer_of(estate).consumed_evidence_ids) == 1
     assert investigate_finding(follow_up)["status"] == "skipped"
     assert len(prompts) == 1
+
+
+def _stored(estate, rows, *, minutes: int, query_id=QUERY) -> SimpleNamespace:
+    row = EvidenceRequestRecord(
+        id=uuid.uuid4(),
+        finding_id=estate.finding.id,
+        asset_id=str(estate.asset.id),
+        query_id=query_id,
+        requested_by="system:investigation",
+        status="queued",
+    )
+    estate.session.add(row)
+    estate.session.flush()
+    evidence = evidence_service.complete(
+        estate.session, row, data={"status": "ok", "rows": rows}, actor="test"
+    )
+    evidence.observed_at = datetime.now(UTC) + timedelta(minutes=minutes)
+    estate.session.flush()
+    return SimpleNamespace(request_id=str(row.id), evidence_id=str(evidence.id))
+
+
+BULKY = [{"path": f"/usr/lib/{i:0100d}.so", "note": "x" * 300} for i in range(100)]
+
+
+@pytestmark_db
+def test_a_large_older_result_does_not_push_the_newest_out_of_the_prompt(
+    ingest_session, monkeypatch
+):
+    from athena.workers.investigate import investigate_finding
+
+    estate = ingest_session
+    older = _stored(estate, BULKY, minutes=1)
+    newest = _stored(estate, [{"name": "contrary-evidence"}], minutes=2)
+    prompts = _answering(monkeypatch, lambda: None)
+
+    assert investigate_finding(_follow_up(estate, newest))["status"] == "investigated"
+    assert "contrary-evidence" in prompts[0] and newest.request_id in prompts[0]
+    assert older.request_id in prompts[0] and "of 100 row(s) shown" in prompts[0]
+    assert "was cut short here" not in prompts[0]
+    assert set(_answer_of(estate).consumed_evidence_ids) == {
+        older.evidence_id, newest.evidence_id
+    }
+
+
+@pytestmark_db
+def test_several_oversized_results_are_each_shown_in_part(ingest_session, monkeypatch):
+    from athena.workers.investigate import investigate_finding
+
+    estate = ingest_session
+    wide = [{f"column_{c}": f"{n}-" + "y" * 490 for c in range(32)} for n in range(3)]
+    stored = [
+        _stored(estate, wide if n % 2 else BULKY, minutes=n) for n in range(5)
+    ]
+    prompts = _answering(monkeypatch, lambda: None)
+
+    assert investigate_finding(_follow_up(estate, stored[0]))["status"] == "investigated"
+    assert all(s.request_id in prompts[0] for s in stored)
+    assert prompts[0].count("cut to fit this prompt") == 5
+    assert "was cut short here" not in prompts[0]
+    assert set(_answer_of(estate).consumed_evidence_ids) == {s.evidence_id for s in stored}
+
+
+@pytestmark_db
+def test_a_result_left_out_of_one_prompt_is_first_in_its_own_follow_up(
+    ingest_session, monkeypatch
+):
+    from athena.workers.investigate import investigate_finding
+
+    estate = ingest_session
+    stored = [_stored(estate, [{"name": f"row-{n}"}], minutes=n) for n in range(6)]
+    prompts = _answering(monkeypatch, lambda: None)
+
+    assert investigate_finding(_follow_up(estate, stored[5]))["status"] == "investigated"
+    assert stored[0].request_id not in prompts[0]
+    assert stored[0].evidence_id not in _answer_of(estate).consumed_evidence_ids
+
+    follow_up = _follow_up(estate, stored[0])
+    assert investigate_finding(follow_up)["status"] == "investigated"
+    assert "row-0" in prompts[1]
+    assert _answer_of(estate).consumed_evidence_ids[0] == stored[0].evidence_id
+    assert investigate_finding(follow_up)["status"] == "skipped"
+    assert len(prompts) == 2
+
+
+def test_a_result_with_nothing_that_fits_is_left_out_rather_than_claimed():
+    huge = {"query_id": "q", "status": "ok", "asset_id": "a" * 7000, "rows": [{"k": "v"}]}
+    small = {"query_id": "r", "status": "ok", "rows": [{"k": "v"}]}
+    assert loop.fit_evidence([small, huge]) == [small]
+    assert loop.fit_evidence([]) == []
+
+
+@pytest.mark.parametrize("cell", ["x" * 500, "\u2603\U0001f525" * 250, '"\\\n' * 160])
+@pytest.mark.parametrize("columns", [1, 32])
+@pytest.mark.parametrize("count", [1, 2, 5])
+def test_fitted_results_never_exceed_the_quoted_limit(cell, columns, count):
+    ids = {name: str(uuid.uuid4()) for name in ("evidence_id", "request_id", "asset_id")}
+    result = {
+        **ids,
+        "query_id": QUERY,
+        "status": "ok",
+        "reason": None,
+        "row_count": 200,
+        "truncated": False,
+        "rows": [{f"c{c}": cell for c in range(columns)} for _ in range(200)],
+        "observed_at": datetime.now(UTC).isoformat(),
+        "content_hash": "f" * 64,
+    }
+    fitted = loop.fit_evidence([result] * count)
+    assert len(fitted) == count
+    assert all(r["rows"] and r["status"] == "incomplete" for r in fitted)
+    assert len(loop._dump({"evidence_results": fitted})) <= loop.MAX_QUOTED_CHARS
 
 
 @pytestmark_db
@@ -709,7 +828,8 @@ def test_the_loop_dismisses_on_absence_only_when_the_model_saw_the_whole_result(
     )
     assert result.verdict.verdict == expected
     cut = len(json.dumps({"evidence_results": results}, indent=2)) > loop.MAX_QUOTED_CHARS
-    assert ("was cut short here" in prompts[0]) is cut
+    assert ("cut to fit this prompt" in prompts[0]) is cut
+    assert "was cut short here" not in prompts[0]
 
 
 def test_the_loop_treats_a_truncated_tool_answer_as_incomplete(monkeypatch):

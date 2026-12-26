@@ -16,18 +16,26 @@ class Base(DeclarativeBase):
     pass
 
 
-def get_engine() -> Engine:
+def use_engine(engine: Engine) -> None:
+    """Make `engine` the one this process uses."""
     global _engine, _factory
+    _engine = engine
+    _factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
+
+
+def get_engine() -> Engine:
     if _engine is None:
         s = get_settings()
-        _engine = create_engine(
-            s.database_url,
-            pool_pre_ping=True,
-            pool_size=5,
-            max_overflow=10,
-            future=True,
+        use_engine(
+            create_engine(
+                s.database_url,
+                pool_pre_ping=True,
+                pool_size=5,
+                max_overflow=10,
+                future=True,
+            )
         )
-        _factory = sessionmaker(bind=_engine, expire_on_commit=False, future=True)
+    assert _engine is not None
     return _engine
 
 

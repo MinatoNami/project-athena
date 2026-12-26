@@ -12,6 +12,8 @@ from sqlalchemy import text
 
 from athena.approvals.locks import executor_lock_parts
 from athena.config import get_settings
+from athena.db.base import use_engine
+from athena.db.bounded import bounded_engine
 from athena.scanners.egress import HTTPS_PORT, Destination, EgressPolicyError, split_host_port
 from athena.scanners.egress_ledger import RunGrant
 from athena.scanners.egress_proxy import EgressProxy
@@ -128,6 +130,7 @@ def executor_egress_proxy(*, grant_lease: float = GRANT_LEASE, **kwargs: Any) ->
 
 async def serve() -> None:
     settings = get_settings()
+    use_engine(bounded_engine(settings.database_url))
     proxy = executor_egress_proxy()
     server = await proxy.start(
         settings.executor_egress_bind_host, settings.executor_egress_bind_port

@@ -523,7 +523,10 @@ def sweep(session: Session, *, limit: int = 50) -> dict[str, int]:
     return {"dispatched": dispatched, "requeued": requeued, "expired": expired}
 
 
-def evidence_results_for(session: Session, finding_id: Any) -> list[dict[str, Any]]:
+def evidence_results_for(
+    session: Session, finding_id: Any, *, request_id: Any = None
+) -> list[dict[str, Any]]:
+    asked_for = func.coalesce(Evidence.value["request_id"].astext == str(request_id), False)
     rows = (
         session.execute(
             select(Evidence)
@@ -531,14 +534,14 @@ def evidence_results_for(session: Session, finding_id: Any) -> list[dict[str, An
                 Evidence.finding_id == uuid.UUID(str(finding_id)),
                 Evidence.kind == EVIDENCE_KIND,
             )
-            .order_by(Evidence.observed_at.desc(), Evidence.id)
+            .order_by(asked_for.desc(), Evidence.observed_at.desc(), Evidence.id)
             .limit(MAX_RESULTS_FOR_MODEL)
         )
         .scalars()
         .all()
     )
     results = []
-    for evidence in reversed(rows):
+    for evidence in rows:
         value = evidence.value or {}
         results.append(
             {

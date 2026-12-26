@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from athena.inventory.purl import normalise_name
-from athena.remediation.upgrade import EditPlan, Upgrade, declared_floors
+from athena.remediation.upgrade import GO_MOD, EditPlan, Upgrade, declared_floors, go_build_problem
 from athena.versions.compare import UncomparableVersions, UnknownEcosystem, compare
 
 _TARGET_VERSION = re.compile(r"\bto\s+v?(?P<version>\d[0-9A-Za-z.+-]*?)(?=[\s,;)\]]|$)")
@@ -130,4 +130,8 @@ def missing_from(plan: EditPlan, read: Callable[[str], str | None]) -> str | Non
                     f"{path} does not hold {plan.upgrade.package} to "
                     f"{plan.upgrade.to_version}{'' if plan.upgrade.exact else ' or later'}"
                 )
+        if path.rsplit("/", 1)[-1] == GO_MOD:
+            problem = go_build_problem(path, text, plan.upgrade, read)
+            if problem:
+                return problem
     return None
