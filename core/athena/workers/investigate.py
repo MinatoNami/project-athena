@@ -24,7 +24,15 @@ from athena.db.models import (
     InvestigationRecord,
     Vulnerability,
 )
-from athena.investigation.loop import context_fingerprint, fit_evidence, investigate
+from athena.investigation.loop import (
+    EVIDENCE_SOURCE,
+    SEED_SOURCE,
+    context_fingerprint,
+    fit_evidence,
+    investigate,
+    record_flagged,
+    screening_key,
+)
 from athena.investigation.mandate import (
     MandateRejected,
     MandateSigner,
@@ -42,8 +50,14 @@ from athena.investigation.sources import (
     indicator_source,
     outcome,
 )
-from athena.investigation.tools import MAX_ROWS
+from athena.investigation.tools import (
+    MAX_ROWS,
+    get_asset,
+    get_component,
+    list_listening_ports,
+)
 from athena.investigation.verdict import Signal, Verdict
+from athena.llm.screen import screen
 from athena.queue import publish
 from athena.queue.registry import handler
 from athena.risk import Signals, component_role, score
@@ -97,6 +111,13 @@ def _investigate_once(payload: dict[str, Any]) -> dict[str, Any]:
 
     if (cached := _lookup_cache(context["fingerprint"])) is not None:
         verdict, investigation_id, model = cached
+        if (seed_screening := context["seed_screening"]).flagged:
+            record_flagged(
+                seed_screening,
+                subject=f"finding:{finding_id}",
+                context={k: context[k] for k in ("asset_id", "vulnerability_id")},
+                step=None,
+            )
         outcome = _apply(
             finding_id, verdict, model=model, investigation_id=investigation_id,
             tokens=0, from_cache=True, advisory_revision=context["advisory_revision"],
@@ -305,6 +326,10 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
             {
                 "evidence_shown": shown_evidence,
                 "evidence_screened": sorted(r["content_hash"] for r in evidence_results),
+                "evidence_screening": screening_key(
+                    screen({"evidence_results": evidence_results}, source=EVIDENCE_SOURCE),
+                    evidence_results,
+                ),
             }
             if evidence_results else {}
         )
@@ -330,6 +355,7 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
                 "confidence": finding.match_confidence,
             },
         }
+        seed_screening = screen(seed, source=SEED_SOURCE)
         shared_seed = {
             **seed, "asset": {k: v for k, v in seed["asset"].items() if k != "name"}
         }
@@ -353,6 +379,7 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
                 or vulnerability.details
             ),
             "seed": seed,
+            "seed_screening": seed_screening,
             "fingerprint": context_fingerprint(
                 {
                     "vulnerability": vulnerability.id,
@@ -363,6 +390,7 @@ def _load(finding_id: str, *, evidence_request_id: Any = None) -> dict[str, Any]
                     "release": asset.attributes.get("distro_release"),
                     "fixed_in": finding.fixed_version,
                     "seed": shared_seed,
+                    "seed_screening": screening_key(seed_screening, seed),
                     "evidence_menu": [sorted(evidence_ids), max_evidence_requests],
                     "established": sorted(established),
                     "system_facts": system,
@@ -658,7 +686,7 @@ def signals_for(session, finding: Finding, verdict: Verdict) -> Signals:
 
 def system_facts(
     session, *, asset_id: Any, component_id: Any, vulnerability_id: str
-) -> dict[str, str]:
+) -> dict[str, Any]:
     reachability = reachability_for(
         session, asset_id=asset_id, component_id=component_id,
         vulnerability_id=vulnerability_id,
@@ -670,7 +698,19 @@ def system_facts(
         session, asset_id=str(asset_id), vulnerability_id=vulnerability_id,
         limit=MAX_ROWS,
     )
+    tool_text = screen(
+        {
+            "get_asset": get_asset(session, asset_id=asset_id),
+            "get_component": get_component(session, component_id=component_id),
+            "list_listening_ports": list_listening_ports(session, asset_id=asset_id),
+            "get_reachability": reachability,
+            "lookup_indicator": indicators,
+            "query_events": events,
+        },
+        source="tool_text",
+    )
     return {
+        "tool_text": screening_key(tool_text, str(asset_id)),
         "reachability": reachability["status"],
         "indicator_match": outcome(indicators, key="sightings"),
         "exploitation_events": outcome(events, key="events"),

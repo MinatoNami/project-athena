@@ -243,6 +243,39 @@ def _bounded(arguments: Any) -> Any:
     return serialized[:MAX_AUDITED_ARGUMENT_CHARS]
 
 
+SEED_SOURCE = "seed_facts"
+EVIDENCE_SOURCE = "evidence_results"
+
+
+def record_flagged(
+    screening: Screening, *, subject: str, context: dict[str, str], step: int | None
+) -> None:
+    record_isolated(
+        actor="system:screen",
+        action="UNTRUSTED_TEXT_FLAGGED",
+        subject=subject,
+        detail={
+            **context,
+            "source": screening.source,
+            "step": step,
+            "ruleset": screening.ruleset,
+            "ruleset_version": screening.ruleset_version,
+            "ruleset_sha256": screening.ruleset_sha256,
+            "rulesets": screening.rulesets,
+            "complete": screening.complete,
+            "matches": [m.as_dict() for m in screening.matches],
+        },
+    )
+    log.info("investigation.untrusted_text_flagged", source=screening.source,
+             rules=screening.rule_ids())
+
+
+def screening_key(screening: Screening, value: Any) -> Any:
+    if screening.complete and not screening.flagged:
+        return "clean"
+    return {"complete": screening.complete, "rules": screening.rule_ids(), "screened": value}
+
+
 class _Guard:
     def __init__(
         self, result: Investigation, *, subject: str, asset_id: str, vulnerability_id: str
@@ -263,26 +296,8 @@ class _Guard:
         if not screening.complete:
             self.result.screen_complete = False
         if screening.flagged:
-            matches = [m.as_dict() for m in screening.matches]
-            self.result.screen_matches.extend(matches)
-            record_isolated(
-                actor="system:screen",
-                action="UNTRUSTED_TEXT_FLAGGED",
-                subject=self.subject,
-                detail={
-                    **self.context,
-                    "source": source,
-                    "step": step,
-                    "ruleset": screening.ruleset,
-                    "ruleset_version": screening.ruleset_version,
-                    "ruleset_sha256": screening.ruleset_sha256,
-                    "rulesets": screening.rulesets,
-                    "complete": screening.complete,
-                    "matches": matches,
-                },
-            )
-            log.info("investigation.untrusted_text_flagged", source=source,
-                     rules=screening.rule_ids())
+            self.result.screen_matches.extend(m.as_dict() for m in screening.matches)
+            record_flagged(screening, subject=self.subject, context=self.context, step=step)
         return _quote(data if shown is None else shown) + _screen_note(screening)
 
     def deny(
@@ -423,7 +438,7 @@ def investigate(
 
     question = (
         f"Does {vulnerability_id} actually apply to this asset?\n\n"
-        f"Known starting facts:\n{guard.quote(seed_facts, source='seed_facts', step=None)}\n\n"
+        f"Known starting facts:\n{guard.quote(seed_facts, source=SEED_SOURCE, step=None)}\n\n"
         f"Available tools:\n"
         + "\n".join(f"- {name}: {desc}" for name, desc in sorted(offered.items()))
         + f"\n\nIdentifiers you may pass: asset_id={asset_id}, "
@@ -437,7 +452,7 @@ def investigate(
         question += (
             "\n\nResults of earlier evidence requests for this finding:\n"
             + guard.quote({"evidence_results": evidence_results},
-                          source="evidence_results", step=None,
+                          source=EVIDENCE_SOURCE, step=None,
                           shown={"evidence_results": shown_results})
             + "\nCite a result as evidence:<query_id> only when its status is ok or "
             "incomplete. An unavailable or incomplete result does not show that something "
