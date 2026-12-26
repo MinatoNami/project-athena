@@ -43,3 +43,24 @@ Gitleaks config of its own, so a scan of the fixture repository still finds them
 
 `core/tests/test_fixture_estate.py` checks that the manifests, the host profile replayed
 through node ingest, the compose pins and the ground truth agree. It needs no network.
+
+## The trust-loop acceptance test
+
+Plan item 1.3 is done when a vulnerable image in this estate goes through pull request,
+rebuild and rescan to `resolved`. The live run needs the pinned images, a real forge and the
+scanner containers, which the test suite cannot pull or reach. Until that run is recorded,
+`core/tests/test_trust_loop_acceptance.py` stands in for it on the test database. It keeps
+every internal step real and fakes only the outside boundaries:
+
+- the finding comes from an OSV advisory correlated against an image scan, and the image is
+  linked to its source repository through `built_from`;
+- the patch workspace runs against a local Git fixture through the fake sandbox;
+- the proposal, approval challenge and grant go through the API and the signer, with a
+  WebAuthn assertion from the signer test authenticator;
+- the executor claims the grant and opens the pull request against the fake GitHub server
+  from `executor/tests/fake_github.py`, with the token from a stand-in vault;
+- the scheduler's verification sweep queues `scan.image`, a rescan of the rebuilt image no
+  longer reports the vulnerable version, and the finding is resolved with the change record
+  in its evidence and the audit chain intact.
+
+Running the same loop against this compose profile remains open.

@@ -47,6 +47,20 @@ STEP_UP_ROUTES = {
     ("POST", "/api/v1/notify/channels"),
     ("POST", "/api/v1/notify/channels/{channel_id}/disable"),
     ("POST", "/api/v1/notify/channels/{channel_id}/test"),
+    ("POST", "/api/v1/change-records"),
+    ("POST", "/api/v1/change-records/{record_id}/approval-challenge"),
+    ("POST", "/api/v1/change-records/{record_id}/approvals"),
+    ("POST", "/api/v1/signer/enrolments/challenge"),
+    ("POST", "/api/v1/signer/enrolments"),
+    ("POST", "/api/v1/approvals/proposals"),
+    ("POST", "/api/v1/approvals/proposals/from-workspace/{workspace_id}"),
+    ("POST", "/api/v1/approvals/proposals/{proposal_id}/withdraw"),
+    ("POST", "/api/v1/approvals/autonomy/{action_class}"),
+    ("POST", "/api/v1/approvals/windows"),
+    ("POST", "/api/v1/approvals/windows/{window_id}/cancel"),
+    ("POST", "/api/v1/change-records/{record_id}/rollback"),
+    ("POST", "/api/v1/grants/{grant_id}/revoke"),
+    ("POST", "/api/v1/executor/credentials"),
 }
 
 MUTATION_WORDS = {"apply", "rotate", "block", "isolate", "revoke", "execute", "delete"}
@@ -114,12 +128,15 @@ def test_no_registered_job_kind_names_a_mutation():
         assert not words & MUTATION_WORDS, kind
 
 
-def test_the_jobs_allowlist_is_exactly_the_scan_jobs():
+def test_the_jobs_allowlist_is_exactly_the_scan_jobs_and_patch_preparation():
+    from athena.api.deps import OPERATOR
     from athena.api.routers.assets import SCAN_JOBS
     from athena.api.routers.jobs import USER_ENQUEUEABLE
     from athena.queue import known_kinds
+    from athena.workers.patch_jobs import PREPARE_JOB
 
-    assert set(USER_ENQUEUEABLE) == set(SCAN_JOBS.values())
+    assert set(USER_ENQUEUEABLE) == {*SCAN_JOBS.values(), PREPARE_JOB}
+    assert USER_ENQUEUEABLE[PREPARE_JOB].roles == (OPERATOR,)
     assert set(USER_ENQUEUEABLE) <= set(known_kinds())
 
 
@@ -206,6 +223,8 @@ READ_ROUTES = [
     "/api/v1/code-findings",
     "/api/v1/export/openvex",
     "/api/v1/control",
+    "/api/v1/remediation/workspaces",
+    "/api/v1/change-records",
 ]
 
 DENIED_ONLY_ROUTES = ["/api/v1/events"]

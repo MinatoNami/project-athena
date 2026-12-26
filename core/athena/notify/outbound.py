@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ from athena.db.models import Finding, Notification, NotificationChannel, Notific
 from athena.notify import channels
 from athena.notify.message import (
     MessageFacts,
+    facts_for_digest,
     facts_for_finding,
     facts_for_notification,
     facts_for_test,
@@ -127,6 +128,60 @@ def fan_out(session: Session, notification: Notification) -> int:
     return queued
 
 
+def fan_out_digest(session: Session, digest_id: uuid.UUID) -> int:
+    enabled = session.execute(
+        select(NotificationChannel).where(
+            NotificationChannel.disabled_at.is_(None),
+            NotificationChannel.kind.in_(channels.NOTIFY_KINDS),
+            NotificationChannel.min_urgency == "routine",
+        )
+    ).scalars()
+    attempts = get_settings().notify_delivery_attempts
+    queued = 0
+    for channel in enabled:
+        delivery_id = session.execute(
+            insert(NotificationDelivery)
+            .values(
+                id=uuid.uuid4(),
+                channel_id=channel.id,
+                digest_id=digest_id,
+                purpose="digest",
+                max_attempts=attempts,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["channel_id", "digest_id"],
+                index_where=NotificationDelivery.digest_id.is_not(None),
+            )
+            .returning(NotificationDelivery.id)
+        ).scalar_one_or_none()
+        if delivery_id is None:
+            continue
+        _enqueue_delivery(session, session.get(NotificationDelivery, delivery_id))
+        queued += 1
+    return queued
+
+
+def last_digest_at(session: Session) -> datetime | None:
+    return session.execute(
+        select(func.max(NotificationDelivery.created_at)).where(
+            NotificationDelivery.purpose == "digest"
+        )
+    ).scalar_one()
+
+
+def flush_digest(session: Session) -> tuple[int, int]:
+    digest_id = uuid.uuid4()
+    included = session.execute(
+        update(Notification)
+        .where(Notification.state == "digested", Notification.digest_id.is_(None))
+        .values(digest_id=digest_id)
+        .returning(Notification.id)
+    ).scalars().all()
+    if not included:
+        return 0, 0
+    return len(included), fan_out_digest(session, digest_id)
+
+
 def queue_test(session: Session, channel: NotificationChannel) -> NotificationDelivery:
     delivery = NotificationDelivery(
         id=uuid.uuid4(),
@@ -205,6 +260,16 @@ def _prepare(session: Session, delivery_id: uuid.UUID) -> _Attempt | dict[str, A
 
     if delivery.purpose == "test":
         facts = facts_for_test(delivery.id)
+    elif delivery.purpose == "digest":
+        if delivery.digest_id is None:
+            _finish(delivery, "cancelled", "digest no longer exists")
+            return {"cancelled": "digest no longer exists"}
+        count = session.execute(
+            select(func.count())
+            .select_from(Notification)
+            .where(Notification.digest_id == delivery.digest_id)
+        ).scalar_one()
+        facts = facts_for_digest(delivery.digest_id, count)
     elif delivery.purpose == "ticket":
         finding = session.get(Finding, delivery.finding_id) if delivery.finding_id else None
         if finding is None:
@@ -259,6 +324,7 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
 
     status: int | None = None
     digest: str | None = None
+    ticket: channels.TicketRef | None = None
     error: str | None = None
     refused = False
     note: str | None = None
@@ -274,7 +340,7 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
             transport=transport or get_transport(),
             only_recipients=prepared.pending,
         )
-        status, digest = result.status, result.payload_sha256
+        status, digest, ticket = result.status, result.payload_sha256, result.ticket
         note = _mail_note(result)
         if prepared.kind == "email":
             pending = result.deferred or None
@@ -294,6 +360,9 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
         delivery = session.get(NotificationDelivery, delivery_uuid, with_for_update=True)
         delivery.last_status = status
         delivery.payload_sha256 = digest
+        if ticket is not None:
+            delivery.ticket_key = ticket.key
+            delivery.ticket_url = ticket.url
         delivery.undelivered_recipients = list(pending) if pending else None
         delivery.refused_recipients = list(refused_all) if refused_all else None
         if error is None and refused_all:
@@ -320,6 +389,8 @@ def deliver(delivery_id: str, *, transport: Transport | None = None) -> dict[str
         "state": state,
         "delivered": state == "delivered",
     }
+    if ticket is not None:
+        outcome["ticket_key"] = ticket.key
     if error is None:
         event = "notify.delivered" if state == "delivered" else "notify.partial"
         log.info(event, **outcome)

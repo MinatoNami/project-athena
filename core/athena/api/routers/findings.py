@@ -20,6 +20,8 @@ from athena.db.models import (
     Component,
     Evidence,
     Finding,
+    NotificationChannel,
+    NotificationDelivery,
     Vulnerability,
 )
 from athena.findings import FindingQuery, query_findings
@@ -178,6 +180,16 @@ def get_finding(
         )
     ).scalars().all()
 
+    tickets = session.execute(
+        select(NotificationDelivery, NotificationChannel)
+        .join(NotificationChannel, NotificationChannel.id == NotificationDelivery.channel_id)
+        .where(
+            NotificationDelivery.finding_id == finding.id,
+            NotificationDelivery.purpose == "ticket",
+        )
+        .order_by(NotificationDelivery.created_at)
+    ).all()
+
     return {
         "id": str(finding.id),
         "state": finding.state,
@@ -230,6 +242,20 @@ def get_finding(
                 "observed_at": e.observed_at,
             }
             for e in evidence
+        ],
+        "tickets": [
+            {
+                "delivery_id": str(d.id),
+                "channel_id": str(c.id),
+                "channel_name": c.name,
+                "connector": c.kind,
+                "state": d.state,
+                "key": d.ticket_key,
+                "url": d.ticket_url,
+                "requested_at": d.created_at,
+                "finished_at": d.finished_at,
+            }
+            for d, c in tickets
         ],
         "advisory_ranges": [
             {

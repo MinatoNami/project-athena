@@ -509,7 +509,17 @@ Adapters: **Syft** (SBOM), **Trivy** (image/fs/OS/IaC), **OSV-Scanner** (ecosyst
 
 A scanner crash or timeout writes a partial `scan_run` with the failure recorded. **It never marks the target clean.**
 
-**Egress.** A `SandboxSpec` cannot pick a network. A scanner that needs one declares an `EgressAllowlist` (purpose, subject, `host:port` destinations). The runner checks it against `ATHENA_SANDBOX_EGRESS_ALLOW` and Athena's own internal services, records a `sandbox_run`, and starts the container on the internal `athena-sandbox` network with a per-run proxy token. `egress-proxy` (`athena egress-proxy`, `core/athena/scanners/egress_proxy.py`) is the only route off that network: it permits a run's own destinations while the run is open, refuses names resolving to loopback, link-local or (for external hosts) private addresses, and records every attempt in `sandbox_connection`. An open connection does not outlive its grant: the proxy cuts it at the run's `expires_at` and, by re-reading the grant every two seconds, shortly after the run is closed. A peer that stops reading is dropped after the idle timeout. Each sandbox container has a unique name, and the runner force-removes it by that name when the scan times out or is interrupted. Today the git clone declares its repository host and the Syft image scan declares the Docker socket proxy; every other scanner runs with no network.
+**Sandbox runner.** Only `sandbox-runner` (`athena sandbox-runner`, `core/athena/scanners/sandbox_runner.py`) holds the Docker socket. The worker builds a `SandboxSpec` as before and `run_sandboxed` sends it, unchanged, over a dedicated internal `runner` network that only the worker and the runner join. The runner exposes two endpoints, `POST /v1/run` and `POST /v1/pull`, and refuses anything else.
+
+- **Authentication.** Each request carries an HMAC-SHA256 signature over method, path, timestamp, a random nonce and the body digest, keyed by `sandbox_runner_secret`, which only the worker and the runner mount. The runner rejects unsigned or altered requests, timestamps more than 60 seconds off, and any nonce it has already seen in that window. Its answers are signed over the request nonce, so a forged "clean" scan result cannot be injected on the wire. Authentication failures are logged, not written to the audit chain, so an unauthenticated caller cannot grow the chain.
+- **Independent validation** (`core/athena/scanners/runner_wire.py`). The runner rebuilds every spec from a strict wire format and never trusts the worker's checks. It refuses unknown fields (`privileged`, `cap_add`, `devices`, `user` and the like); any image that is not one of the configured scanner images pinned by version and `sha256` digest; any mount other than the scan work volume or one job's own directory on it, and reserved targets such as `/etc` or `/proc`; any network other than `none`, or `athena-sandbox` with a declared allowlist; proxy variables; a `DOCKER_HOST` other than the read-only proxy; and limits out of range. It checks the allowlist against its own `ATHENA_SANDBOX_EGRESS_ALLOW` and launches with the same locked-down `docker run` arguments as before (no network or the sandbox network, `--cap-drop ALL`, `--read-only`, uid 10001, no-new-privileges, memory, pids and CPU limits).
+- **Audit.** The runner records `SANDBOX_RUN` before it starts a container and refuses to start if that write fails. It records `SANDBOX_RUN_FINISHED` with the outcome afterwards, `SANDBOX_REFUSED` for every refused spec, and `SANDBOX_PULL` for pulls. The command line is recorded as a digest, because clone URLs can carry credentials.
+- **Ledger ownership.** The runner opens and closes the `sandbox_run` egress grant itself, as the `athena_sandbox_runner` database role. The worker role lost `INSERT` and `UPDATE` on `sandbox_run` (migration 0031), so a compromised worker cannot write itself a wider grant for the egress proxy to honour.
+- **Local mode.** Without `ATHENA_SANDBOX_RUNNER_URL`, `run_sandboxed` runs docker in-process as before. That mode is for development and tests only; the compose deployment always sets the URL and gives the worker no socket.
+
+The choice of channel is recorded in [ADR 0010](decisions/0010-sandbox-runner-channel.md).
+
+**Egress.** A `SandboxSpec` cannot pick a network. A scanner that needs one declares an `EgressAllowlist` (purpose, subject, `host:port` destinations). The runner checks it against `ATHENA_SANDBOX_EGRESS_ALLOW` and Athena's own internal services, records a `sandbox_run`, and starts the container on the internal `athena-sandbox` network with a per-run proxy token. `egress-proxy` (`athena egress-proxy`, `core/athena/scanners/egress_proxy.py`) is the only route off that network: it permits a run's own destinations while the run is open, refuses names resolving to loopback, link-local or (for external hosts) private addresses, and records every attempt in `sandbox_connection`. An open connection does not outlive its grant: the proxy cuts it at the run's `expires_at` and, by re-reading the grant every two seconds, shortly after the run is closed. A peer that stops reading is dropped after the idle timeout. Each sandbox container has a unique name, and the runner force-removes it by that name when the scan times out or is interrupted. When `sandbox-runner` is told to stop, it refuses new sandboxes, force-removes the live ones and closes their ledger and audit entries before it exits. Today the git clone declares its repository host and the Syft image scan declares the Docker socket proxy; every other scanner runs with no network.
 
 ---
 
@@ -639,7 +649,8 @@ services:
     networks: [private]                  # never published
 
   api:       { image: athena-core,     command: athena serve,      networks: [private] }
-  worker:    { image: athena-core,     command: athena worker,     networks: [private],
+  worker:    { image: athena-core,     command: athena worker,     networks: [private, runner] }
+  sandbox-runner: { image: athena-core, command: athena sandbox-runner, networks: [private, runner],
                volumes: ["/var/run/docker.sock:/var/run/docker.sock"] }   # sandbox launcher
   scheduler: { image: athena-core,     command: athena scheduler,  networks: [private] }
   executor:  { image: athena-executor, command: athena executor,   networks: [private] }
@@ -652,11 +663,11 @@ services:
     networks: [private, public]
 
 volumes: { athena-db: {} }
-networks: { private: {internal: true}, public: {} }
+networks: { private: {internal: true}, runner: {internal: true}, public: {} }
 secrets:  { db_password: {file: ./secrets/db_password} }
 ```
 
-The `docker.sock` mount on `worker` launches the scanner sandbox. It is a real privilege, documented as such; reducing it is a Phase 2 item (§23).
+The `docker.sock` mount on `sandbox-runner` launches the scanner sandbox. It is a real privilege, so it lives in a service that does nothing else: the worker has no socket and can only ask the runner, over a signed channel, to run a validated `SandboxSpec` (§12). The `docker-proxy` service keeps a read-only socket for image reads and cannot start containers.
 
 **Bootstrap:** migrations run automatically → first run prints a single-use admin token to the log → operator creates the account and enables MFA → onboarding wizard (AI mode and data policy → repository → node → network scope) → first patrol, baseline captured.
 
@@ -755,7 +766,7 @@ Import linting enforces the boundaries in CI — `executor` may not import `llm`
 
 # 23. Open Questions
 
-1. **Sandbox launcher privilege.** The Docker socket mount on `worker` is a real privilege. Alternatives: a narrow sandbox-runner service, rootless Podman, gVisor. Decide before Phase 2.
+1. **Sandbox launcher privilege.** Settled: the socket moved from `worker` to a narrow `sandbox-runner` service (§12, [ADR 0010](decisions/0010-sandbox-runner-channel.md)). The runner itself still holds a root-equivalent socket; rootless Podman or gVisor under the runner remain options to shrink it further.
 2. **Reachability analysis.** Call-graph reachability for Python/JS is research-grade. Ship without it and rely on exposure and runtime signals, or restrict it to tractable ecosystems? Materially affects the `reach` factor.
 3. **Repository write access.** Direct PR creation versus diff-only in v1. Diff-only is safer and slower to adopt.
 4. **Minimum viable local model.** Determines whether `local_only` is a real product or a checkbox. Must be measured against the corpus.

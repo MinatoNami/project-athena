@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from athena.config import get_settings
 from athena.db.models import Notification
-from athena.notify.outbound import fan_out
+from athena.notify.outbound import fan_out, flush_digest, last_digest_at
 
 log = structlog.get_logger(__name__)
 
@@ -135,13 +135,22 @@ def dispatch(session: Session, *, now: datetime | None = None) -> dict[str, Any]
         budget -= 1
         outbound += fan_out(session, notification)
 
+    digest_included, digest_queued = 0, 0
+    if not quiet:
+        previous = last_digest_at(session)
+        window = timedelta(minutes=settings.notify_window_minutes)
+        if previous is None or previous <= moment - window:
+            digest_included, digest_queued = flush_digest(session)
+
     outcome = {
         "sent": sent,
         "digested": digested,
         "quiet_hours": quiet,
         "pending_before": len(pending),
         "outbound_queued": outbound,
+        "digest_included": digest_included,
+        "digest_queued": digest_queued,
     }
-    if sent or digested:
+    if sent or digested or digest_included:
         log.info("notify.dispatched", **outcome)
     return outcome

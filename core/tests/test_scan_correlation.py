@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from athena.db.models import Asset, Job, Node, NodeTask
+from athena.db.models import Asset, Job, Node, NodeTask, ScanRun
 from athena.inventory.service import ObservedComponent
 from athena.workers import node_ingest, repository
 
@@ -184,3 +184,14 @@ def test_an_observation_without_components_queues_no_correlation(session, monkey
     node_ingest.ingest({"task_id": str(task.id)})
 
     assert _pending_correlations(session, asset) == []
+
+
+def test_a_scan_names_the_verification_run_that_asked_for_it(session, scanned_repository):
+    run_id = str(uuid.uuid4())
+    for payload in ({}, {"verification_run_id": run_id}):
+        repository.scan_repository({"asset_id": str(scanned_repository.id), **payload})
+    tagged = [
+        r.stats.get("verification_run_id")
+        for r in session.query(ScanRun).filter_by(asset_id=scanned_repository.id, tool="syft")
+    ]
+    assert sorted(tagged, key=str) == sorted([None, run_id], key=str)
