@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -450,6 +451,91 @@ class DeployTests(ShellCase):
         self.assertIn("RELEASE VERIFICATION SKIPPED", result.stderr)
         self.assertTrue(any(c.startswith("logger ") for c in self.calls()))
         self.assertIn("compose.release.yaml pull", result.stdout)
+
+
+
+def docker_available():
+    if os.environ.get("CI"):
+        return True
+    if shutil.which("docker") is None:
+        return False
+    return (
+        subprocess.run(["docker", "info"], capture_output=True, check=False).returncode == 0  # noqa: S603, S607
+    )
+
+
+@unittest.skipUnless(docker_available(), "docker is not running")
+class InstallNodeAsRootTests(unittest.TestCase):
+    """Runs the installer as root in a throwaway container, with systemd and the agent stubbed."""
+
+    IMAGE = "debian:12-slim"
+    PREPARE = textwrap.dedent(
+        """\
+        set -eu
+        printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/systemctl
+        printf '#!/bin/sh\\nexit 0\\n' > /tmp/agent
+        chmod 0755 /usr/local/bin/systemctl /tmp/agent
+        mkdir -p /etc/systemd/system
+        printf 'root only\\n' > /etc/victim
+        chmod 0600 /etc/victim
+        """
+    )
+    ENROLLED = textwrap.dedent(
+        """\
+        useradd --system --no-create-home athena-node
+        install -d -m 0700 -o athena-node -g athena-node /var/lib/athena-node
+        printf '{}' > /var/lib/athena-node/node.json
+        """
+    )
+    INSTALL = "bash /deploy/node/install-node.sh --binary /tmp/agent --skip-verify test"
+    REPORT = textwrap.dedent(
+        """\
+
+        echo "victim: $(cat /etc/victim) $(stat -c %a /etc/victim)"
+        echo "record: $(stat -c '%U %a %F' /etc/athena-node/binary-provenance)"
+        echo "directory: $(stat -c '%U %a' /etc/athena-node) $(ls -A /etc/athena-node)"
+        cat /etc/athena-node/binary-provenance
+        if runuser -u athena-node -- sh -c ': > /etc/athena-node/x' 2>/dev/null; then echo WRITABLE; fi
+        if [ -e /var/lib/athena-node/binary-provenance ] || [ -L /var/lib/athena-node/binary-provenance ]
+        then echo "old path: present"; else echo "old path: gone"; fi
+        """
+    )
+
+    def install(self, setup, *args):
+        script = self.PREPARE + setup + " ".join([self.INSTALL, *args]) + self.REPORT
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "docker", "run", "--rm", "--network", "none",
+                "-v", f"{REPO_ROOT / 'deploy'}:/deploy:ro", self.IMAGE, "bash", "-c", script,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("victim: root only 600", result.stdout)
+        self.assertIn("record: root 644 regular file", result.stdout)
+        self.assertIn("directory: root 755 binary-provenance\n", result.stdout)
+        self.assertIn("UNVERIFIED sha256", result.stdout)
+        self.assertNotIn("WRITABLE", result.stdout)
+        return result
+
+    def test_upgrade_does_not_follow_a_symlink_planted_by_the_agent(self):
+        link = "runuser -u athena-node -- ln -s /etc/victim /var/lib/athena-node/binary-provenance\n"
+        self.assertIn("old path: gone", self.install(self.ENROLLED + link).stdout)
+
+    def test_upgrade_removes_the_record_an_earlier_install_left(self):
+        old = "echo VERIFIED > /var/lib/athena-node/binary-provenance\n"
+        self.assertIn("old path: gone", self.install(self.ENROLLED + old).stdout)
+
+    def test_agent_cannot_block_an_upgrade_with_a_directory_at_the_old_path(self):
+        block = "runuser -u athena-node -- mkdir /var/lib/athena-node/binary-provenance\n"
+        result = self.install(self.ENROLLED + block)
+        self.assertIn("could not remove the old", result.stderr)
+
+    def test_new_host_gets_a_root_owned_record(self):
+        result = self.install("", "--core", "https://core.example", "--token", "t")
+        self.assertIn("old path: gone", result.stdout)
 
 
 if __name__ == "__main__":
