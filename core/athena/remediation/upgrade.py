@@ -3,14 +3,16 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import posixpath
 import re
 import tomllib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from athena.inventory.purl import normalise_name
 from athena.scanners.manifests import SKIP_DIRS
+from athena.versions.compare import UncomparableVersions, compare
 
 NPM = "npm"
 PYPI = "pypi"
@@ -40,6 +42,8 @@ PYTHON_TEST_EXTRAS = ("test", "tests", "dev")
 
 GO_MOD = "go.mod"
 GO_SUM = "go.sum"
+GO_WORK = "go.work"
+MAX_GO_WORK_MODULES = 100
 
 _REQUIREMENTS_FILE = re.compile(
     r"^(?:[A-Za-z0-9_.-]*[-_])?requirements(?:[-_.][A-Za-z0-9_.-]*)?\.txt$"
@@ -567,6 +571,117 @@ def _go_override(text: str, module: str, version: str) -> str | None:
     return None
 
 
+def _go_syntax_problem(text: str) -> str | None:
+    """What keeps a go.mod or go.work from being read with certainty, or None."""
+    in_block = False
+    for number, line in enumerate(text.splitlines(), start=1):
+        tokens = [t for t in _GO_TOKEN.findall(line) if not t.startswith("//")]
+        if _GO_TOKEN.sub("", line).strip() or any(t[0] == '"' and "\\" in t for t in tokens):
+            return f"line {number} is not understood"
+        if in_block:
+            in_block = tokens[:1] != [")"]
+        else:
+            in_block = tokens[1:] == ["("]
+    return "a block is not closed" if in_block else None
+
+
+def _go_work_uses(text: str, package: str) -> list[str]:
+    """The directories a go.work uses; refuses one that replaces the package or is malformed."""
+    problem = _go_syntax_problem(text)
+    if problem:
+        raise UpgradeRefused(f"cannot be read ({problem})")
+    uses = []
+    for index, verb, arguments in _go_directives(text):
+        if verb == "use" and len(arguments) == 1:
+            uses.append(arguments[0])
+        elif verb == "replace" and re.fullmatch(
+            r"\S+( v\S+)? => \S+( v\S+)?", " ".join(a.replace(" ", "_") for a in arguments)
+        ):
+            if package in arguments:
+                raise UpgradeRefused(f"replaces {package}; the replacement decides its version")
+        elif verb not in ("go", "toolchain", "godebug"):
+            raise UpgradeRefused(f"cannot be read (line {index + 1} is not understood)")
+    return uses
+
+
+def go_build_problem(
+    path: str, text: str, upgrade: Upgrade, read: Callable[[str], str | None]
+) -> str | None:
+    """Why the go.mod at `path` does not settle which copy of the package Go builds, or None.
+
+    Go works in workspace mode whenever a go.work lies in the project directory or above it. Its
+    replacements, and the replacements, exclusions and requirements of every module it uses, then
+    decide the build. `read` returns a file of the same commit; it is never asked for a path
+    outside the repository.
+    """
+    package = upgrade.package
+    versions = [version for module, version in _go_requirements(text) if module == package]
+    selected = versions or [go_version(upgrade.to_version)]
+    for version in selected:
+        override = _go_override(text, package, version)
+        if override:
+            return f"{path} {override}"
+
+    project = directory = _parent(path)
+    while (work := read(_join(directory, GO_WORK))) is None:
+        if directory == ".":
+            return None
+        directory = _parent(directory)
+    work_path = _join(directory, GO_WORK)
+    try:
+        uses = _go_work_uses(work, package)
+    except UpgradeRefused as exc:
+        return f"{work_path} {exc}"
+    if len(uses) > MAX_GO_WORK_MODULES:
+        return f"{work_path} uses more than {MAX_GO_WORK_MODULES} modules"
+
+    members = set()
+    for use in uses:
+        member = posixpath.normpath(posixpath.join(directory, use))
+        if use.startswith("/") or "\\" in use or member.split("/")[0] == "..":
+            return f"{work_path} uses {use}, which is outside the repository"
+        members.add(member)
+    if project not in members:
+        return f"{work_path} does not use {project}, so Go does not build that project with it"
+    for member in sorted(members - {project}):
+        problem = _go_member_problem(_join(member, GO_MOD), package, versions, selected, read)
+        if problem:
+            return f"{work_path} uses {member}: {problem}"
+    return None
+
+
+def _go_member_problem(
+    path: str,
+    package: str,
+    versions: list[str],
+    selected: list[str],
+    read: Callable[[str], str | None],
+) -> str | None:
+    text = read(path)
+    if text is None:
+        return f"{path} is missing"
+    problem = _go_syntax_problem(text)
+    if problem:
+        return f"{path} cannot be read ({problem})"
+    if any(verb == "module" and args == [package] for _, verb, args in _go_directives(text)):
+        return f"{path} is a local copy of {package}, which Go builds whatever is required"
+    for version in selected:
+        override = _go_override(text, package, version)
+        if override:
+            return f"{path} {override}"
+    for module, required in _go_requirements(text):
+        if module != package:
+            continue
+        for version in versions:
+            try:
+                higher = compare(GOLANG, required.lstrip("v"), version.lstrip("v")) > 0
+            except UncomparableVersions:
+                higher = True
+            if higher:
+                return f"{path} requires {package} {required}, which Go selects over {version}"
+    return None
+
+
 def go_requirements(text: str) -> dict[str, str]:
     return dict(_go_requirements(text))
 
@@ -610,6 +725,9 @@ def _plan_go(
     relative = _join(project_dir, GO_MOD)
     before = read_text(root, relative) or ""
     after = go_mod_edit(before, upgrade, path=relative)
+    problem = go_build_problem(relative, after, upgrade, lambda path: read_text(root, path))
+    if problem:
+        raise UpgradeRefused(problem)
     return EditPlan(
         upgrade=upgrade,
         project_dir=project_dir,

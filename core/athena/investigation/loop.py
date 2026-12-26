@@ -145,17 +145,68 @@ def _quote(data: dict[str, Any]) -> str:
     )
 
 
-def _incomplete_results(evidence_results: list[dict[str, Any]]) -> frozenset[str]:
-    closing = len("\n  ]\n}")
-    return frozenset(
-        f"evidence:{r.get('query_id')}"
-        for i, r in enumerate(evidence_results, start=1)
-        if isinstance(r.get("query_id"), str)
-        and (
-            r.get("status") == "incomplete"
-            or len(_dump({"evidence_results": evidence_results[:i]})) - closing > MAX_QUOTED_CHARS
-        )
+def _quoted_size(result: dict[str, Any]) -> int:
+    dumped = _dump(result)
+    return len(dumped) + 4 * (dumped.count("\n") + 1) + 2
+
+
+def _shorten_result(result: dict[str, Any], room: int) -> dict[str, Any] | None:
+    result = {k: v for k, v in result.items() if k != "content_hash"}
+    rows = result.get("rows") or []
+    if not rows:
+        for width in (200, 40, 0):
+            shorter = {**result, "reason": str(result.get("reason") or "")[:width]}
+            if _quoted_size(shorter) <= room:
+                return shorter
+        return None
+
+    def partial(shown: list[Any]) -> dict[str, Any]:
+        return {
+            **result,
+            "status": "incomplete",
+            "truncated": True,
+            "reason": (
+                f"cut to fit this prompt: {len(shown)} of {len(rows)} row(s) shown, in full or "
+                "in part; what is missing is not evidence of absence"
+            ),
+            "rows": shown,
+        }
+
+    shown: list[Any] = []
+    for row in rows:
+        if _quoted_size(partial([*shown, row])) > room:
+            break
+        shown.append(row)
+    if shown:
+        return partial(shown)
+    for width in (80, 16):
+        cells: dict[str, str] = {}
+        for name, cell in rows[0].items():
+            wider = {**cells, name: str(cell)[:width]}
+            if _quoted_size(partial([wider])) <= room:
+                cells = wider
+        if cells:
+            return partial([cells])
+    return None
+
+
+def fit_evidence(evidence_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    room = MAX_QUOTED_CHARS - len(_dump({"evidence_results": [None]}))
+    by_size = sorted(
+        range(1, len(evidence_results)), key=lambda i: _quoted_size(evidence_results[i])
     )
+    fitted: dict[int, dict[str, Any]] = {}
+    order = [*by_size, 0] if evidence_results else []
+    for left, i in zip(range(len(order), 0, -1), order, strict=True):
+        share = room // left
+        result: dict[str, Any] | None = evidence_results[i]
+        if _quoted_size(evidence_results[i]) > share:
+            result = _shorten_result(evidence_results[i], share)
+        if result is None:
+            continue
+        fitted[i] = result
+        room -= _quoted_size(result)
+    return [fitted[i] for i in sorted(fitted)]
 
 
 def _evidence_menu(scope: InvestigationScope) -> str:
@@ -200,7 +251,14 @@ class _Guard:
         self.subject = subject
         self.context = {"asset_id": asset_id, "vulnerability_id": vulnerability_id}
 
-    def quote(self, data: dict[str, Any], *, source: str, step: int | None) -> str:
+    def quote(
+        self,
+        data: dict[str, Any],
+        *,
+        source: str,
+        step: int | None,
+        shown: dict[str, Any] | None = None,
+    ) -> str:
         screening = screen(data, source=source)
         if not screening.complete:
             self.result.screen_complete = False
@@ -225,7 +283,7 @@ class _Guard:
             )
             log.info("investigation.untrusted_text_flagged", source=source,
                      rules=screening.rule_ids())
-        return _quote(data) + _screen_note(screening)
+        return _quote(data if shown is None else shown) + _screen_note(screening)
 
     def deny(
         self, *, step: int, name: Any, arguments: Any, rule: str, reason: str,
@@ -372,20 +430,26 @@ def investigate(
         + _evidence_menu(scope)
     )
     if evidence_results:
+        shown_results = fit_evidence(evidence_results)
         question += (
             "\n\nResults of earlier evidence requests for this finding:\n"
             + guard.quote({"evidence_results": evidence_results},
-                          source="evidence_results", step=None)
+                          source="evidence_results", step=None,
+                          shown={"evidence_results": shown_results})
             + "\nCite a result as evidence:<query_id> only when its status is ok or "
             "incomplete. An unavailable or incomplete result does not show that something "
             "is absent."
         )
         tools_called.update(
             f"evidence:{r.get('query_id')}"
-            for r in evidence_results
+            for r in shown_results
             if r.get("status") in ("ok", "incomplete") and isinstance(r.get("query_id"), str)
         )
-        incomplete_evidence.update(_incomplete_results(evidence_results))
+        incomplete_evidence.update(
+            f"evidence:{r.get('query_id')}"
+            for r in shown_results
+            if r.get("status") == "incomplete"
+        )
     result.prompt_hash = hashlib.sha256(
         (SYSTEM_PROMPT + question).encode("utf-8")
     ).hexdigest()
