@@ -229,6 +229,20 @@ class EgressProxy:
 
         assert grant is not None and decision.destination is not None
         deadline = checked_at + grant.seconds_left
+        # Watched from here, so a run closed during DNS or connect is caught before the relay.
+        with self._watch(grant.run_id) as revoked:
+            await self._forward(reader, writer, request, decision, deadline, revoked)
+
+    async def _forward(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        request: ProxyRequest,
+        decision: Decision,
+        deadline: float,
+        revoked: asyncio.Event,
+    ) -> None:
+        assert decision.destination is not None
         try:
             addresses = await asyncio.wait_for(
                 self.resolver(request.host, request.port), CONNECT_TIMEOUT
@@ -248,6 +262,11 @@ class EgressProxy:
                     run_id=decision.run_id,
                 ),
             )
+            return
+
+        ended = _grant_ended(deadline, revoked)
+        if ended:
+            await self._refuse(writer, request, Decision(False, 403, ended, decision.run_id))
             return
 
         try:
@@ -296,13 +315,13 @@ class EgressProxy:
             )
 
         try:
-            cut = await self._while_granted(grant.run_id, deadline, relay())
+            cut = await _while_granted(deadline, revoked, relay)
             if cut:
                 log.info(
                     "egress_proxy.cut",
                     host=request.host,
                     port=request.port,
-                    run=str(grant.run_id),
+                    run=str(decision.run_id),
                     reason=cut,
                 )
         finally:
@@ -315,28 +334,6 @@ class EgressProxy:
                     bytes_up=up.count,
                     bytes_down=down.count,
                 )
-
-    async def _while_granted(
-        self, run_id: uuid.UUID, deadline: float, relay: Coroutine[None, None, None]
-    ) -> str | None:
-        """Run `relay` until it ends or the grant does; return why it was cut short."""
-        with self._watch(run_id) as revoked:
-            relaying = asyncio.create_task(relay)
-            revocation = asyncio.create_task(revoked.wait())
-            try:
-                done, _ = await asyncio.wait(
-                    {relaying, revocation},
-                    timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if relaying in done:
-                    relaying.result()
-                    return None
-                return "sandbox run closed" if revocation in done else "sandbox grant expired"
-            finally:
-                relaying.cancel()
-                revocation.cancel()
-                await asyncio.gather(relaying, revocation, return_exceptions=True)
 
     @contextlib.contextmanager
     def _watch(self, run_id: uuid.UUID) -> Iterator[asyncio.Event]:
@@ -445,6 +442,40 @@ class EgressProxy:
                     sink.write_eof()
             except OSError:
                 pass
+
+
+def _grant_ended(deadline: float, revoked: asyncio.Event) -> str | None:
+    if revoked.is_set():
+        return "sandbox run closed"
+    if asyncio.get_running_loop().time() >= deadline:
+        return "sandbox grant expired"
+    return None
+
+
+async def _while_granted(
+    deadline: float, revoked: asyncio.Event, relay: Callable[[], Coroutine[None, None, None]]
+) -> str | None:
+    """Run `relay` until it ends or the grant does; return why it was cut short."""
+    # A task gets its first step even when `asyncio.wait` has no time left, so check first.
+    ended = _grant_ended(deadline, revoked)
+    if ended:
+        return ended
+    relaying = asyncio.create_task(relay())
+    revocation = asyncio.create_task(revoked.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {relaying, revocation},
+            timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if relaying in done:
+            relaying.result()
+            return None
+        return "sandbox run closed" if revocation in done else "sandbox grant expired"
+    finally:
+        relaying.cancel()
+        revocation.cancel()
+        await asyncio.gather(relaying, revocation, return_exceptions=True)
 
 
 @dataclass
