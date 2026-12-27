@@ -24,6 +24,8 @@ def test_every_scheduled_kind_has_a_handler():
         "intel.poll.kev",
         "intel.poll.epss",
         "intel.enrich.vulnrichment",
+        "intel.enrich.cisa_adp",
+        "intel.poll.nvd",
         "correlate.advisory",
         "correlate.asset",
         "correlate.stale",

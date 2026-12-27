@@ -844,3 +844,43 @@ def test_triage_gateway_halt_is_not_turned_into_a_fallback_verdict(session, monk
     monkeypatch.setattr(triage_module, "_hard_gates", lambda _facts: None)
     with pytest.raises(Halted):
         triage_module.triage({"advisory": {}, "asset": {}})
+
+
+def test_triage_that_lost_its_claim_records_nothing(session, sweep_ready, monkeypatch):
+    from types import SimpleNamespace
+
+    import athena.investigation.triage as triage_module
+    from athena.db.base import session_scope
+    from athena.db.models import Finding, Job
+    from athena.workers import worker
+
+    finding = sweep_ready
+    triage_job = _triage_job(session, finding.id)
+    session.commit()
+
+    def reclaimed_meanwhile(_facts):
+        with session_scope() as other:
+            other.execute(
+                text("UPDATE job SET lease_until = now() - interval '1 hour' WHERE id = :id"),
+                {"id": triage_job},
+            )
+        with session_scope() as other:
+            assert claim(other, kinds=["triage.finding"]).id == triage_job
+        return SimpleNamespace(
+            disposition="investigate", reason="r", confidence=0.9, forced=False, tokens=0
+        )
+
+    monkeypatch.setattr(triage_module, "triage", reclaimed_meanwhile)
+    monkeypatch.setattr(worker, "claim", lambda other: claim(other, kinds=["triage.finding"]))
+    worker._run_one()
+
+    session.expire_all()
+    job = session.get(Job, triage_job)
+    assert job.finished_at is None and job.lease_until is not None
+    assert session.get(Finding, finding.id).triage_disposition is None
+    assert (
+        session.execute(
+            text("SELECT count(*) FROM job WHERE kind = 'investigate.finding'")
+        ).scalar()
+        == 0
+    )

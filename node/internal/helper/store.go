@@ -158,6 +158,25 @@ func (s *Store) Entry(grantID string) *JournalEntry {
 	return s.data.Journal[grantID]
 }
 
+// Later returns the entries that still stand on the host and changed it after this one.
+func (s *Store) Later(grantID string) []*JournalEntry {
+	since := s.data.Journal[grantID]
+	if since == nil {
+		return nil
+	}
+	var later []*JournalEntry
+	for id, entry := range s.data.Journal {
+		if id == grantID || !entry.UpdatedAt.After(since.UpdatedAt) {
+			continue
+		}
+		switch entry.State {
+		case JournalApplying, JournalApplied, JournalStuck:
+			later = append(later, entry)
+		}
+	}
+	return later
+}
+
 func (s *Store) Record(grantID string, entry *JournalEntry, now time.Time) error {
 	entry.UpdatedAt = now
 	s.data.Journal[grantID] = entry

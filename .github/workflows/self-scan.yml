@@ -33,7 +33,7 @@ jobs:
       - name: Gate and release verification tests
         run: python -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - run: shellcheck deploy/node/install-node.sh deploy/scripts/release-verify.sh
+      - run: shellcheck deploy/node/install-node.sh deploy/node/install-node-macos.sh deploy/scripts/release-verify.sh
 
   dependencies:
     runs-on: ubuntu-latest

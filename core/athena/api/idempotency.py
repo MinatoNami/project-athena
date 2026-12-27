@@ -28,6 +28,7 @@ AGENT_PATHS = frozenset(
         "/api/v1/nodes/enrol",
         "/api/v1/nodes/tasks",
         "/api/v1/nodes/results",
+        "/api/v1/telemetry/node/batches",
         "/api/v1/nodes/grant-results",
         "/api/v1/nodes/grant-revocations",
     }

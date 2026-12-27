@@ -12,6 +12,7 @@ class AssetKind(StrEnum):
     CONTAINER = "container"
     SERVICE = "service"
     NETWORK_HOST = "network_host"
+    CLOUD_RESOURCE = "cloud_resource"
 
 
 class IdentityError(ValueError):
@@ -75,6 +76,18 @@ def network_host_identity(*, mac: str | None = None, fingerprint: str | None = N
     raise IdentityError("A network host needs a MAC address or a fingerprint")
 
 
+_CLOUD_URI = re.compile(r"^[A-Za-z0-9/][\x21-\x7e]{2,2047}$")
+
+
+def cloud_resource_identity(uri: str) -> str:
+    candidate = (uri or "").strip()
+    if not _CLOUD_URI.fullmatch(candidate):
+        raise IdentityError(f"Not a usable cloud resource ARN or URI: {candidate[:80]!r}")
+    if candidate.lower().startswith("/subscriptions/"):
+        return candidate.lower()
+    return candidate
+
+
 def identity_for(kind: AssetKind | str, **kwargs) -> str:
     match AssetKind(kind):
         case AssetKind.REPOSITORY:
@@ -89,4 +102,6 @@ def identity_for(kind: AssetKind | str, **kwargs) -> str:
             return service_identity(kwargs["host_key"], kwargs["protocol"], kwargs["port"])
         case AssetKind.NETWORK_HOST:
             return network_host_identity(**kwargs)
+        case AssetKind.CLOUD_RESOURCE:
+            return cloud_resource_identity(kwargs["uri"])
     raise IdentityError(f"Unsupported asset kind {kind!r}")

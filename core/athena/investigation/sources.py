@@ -39,8 +39,8 @@ class NoIndicatorSource:
         return {
             "source": NO_SOURCE,
             "reason": (
-                "No indicator source is configured: the threat-intelligence indicator "
-                "store (plan item 5.3) does not exist yet."
+                "No indicator source is configured, so the threat-intelligence "
+                "indicator store was not consulted."
             ),
             "meaning": ABSENCE_IS_NOT_CLEAN,
         }
@@ -55,8 +55,8 @@ class NoEventSource:
         return {
             "source": NO_SOURCE,
             "reason": (
-                "No event source is configured: the runtime event store (plan item 5.1) "
-                "does not exist yet."
+                "No event source is configured, so the runtime event store was not "
+                "consulted."
             ),
             "meaning": ABSENCE_IS_NOT_CLEAN,
         }
@@ -67,11 +67,19 @@ _events: list[EventSource] = []
 
 
 def indicator_source() -> IndicatorSource:
-    return _indicators[-1] if _indicators else NoIndicatorSource()
+    if _indicators:
+        return _indicators[-1]
+    from athena.investigation.store_sources import IntelIndicatorSource
+
+    return IntelIndicatorSource()
 
 
 def event_source() -> EventSource:
-    return _events[-1] if _events else NoEventSource()
+    if _events:
+        return _events[-1]
+    from athena.investigation.store_sources import TelemetryEventSource
+
+    return TelemetryEventSource()
 
 
 def use_indicator_source(source: IndicatorSource | None) -> None:

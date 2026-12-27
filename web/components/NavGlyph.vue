@@ -18,6 +18,11 @@ defineProps<{ name: string }>()
       <rect x="4.2" y="13.4" width="6.4" height="6.4" rx="1.4" />
       <rect x="13.4" y="13.4" width="6.4" height="6.4" rx="1.4" />
     </template>
+    <template v-else-if="name === 'nodes'">
+      <rect x="4.2" y="4.5" width="15.6" height="6" rx="1.4" />
+      <rect x="4.2" y="13.5" width="15.6" height="6" rx="1.4" />
+      <path d="M7.5 7.5h.01M7.5 16.5h.01" />
+    </template>
     <template v-else-if="name === 'metrics'">
       <path d="M4.5 19.5V10" /><path d="M10.2 19.5V4.5" />
       <path d="M15.8 19.5v-6" /><path d="M21 19.5V8" />
@@ -28,6 +33,14 @@ defineProps<{ name: string }>()
     <template v-else-if="name === 'code'">
       <rect x="5" y="10.5" width="14" height="9.5" rx="1.8" />
       <path d="M8.2 10.5V7.8a3.8 3.8 0 017.6 0v2.7" />
+    </template>
+    <template v-else-if="name === 'ai'">
+      <rect x="6" y="6" width="12" height="12" rx="2" /><path d="M10 10h4v4h-4z" />
+      <path d="M9.5 3.5V6M14.5 3.5V6M9.5 18v2.5M14.5 18v2.5M3.5 9.5H6M3.5 14.5H6M18 9.5h2.5M18 14.5h2.5" />
+    </template>
+    <template v-else-if="name === 'kinds'">
+      <path d="M12 3.8l7 2.8v5.1c0 4.3-3 7.3-7 8.5-4-1.2-7-4.2-7-8.5V6.6z" />
+      <path d="M12 8.6v4.2" /><circle cx="12" cy="15.6" r=".6" />
     </template>
     <template v-else-if="name === 'intel'">
       <path d="M4 18.5a8.5 8.5 0 0116 0" /><path d="M7.5 18.5a4.5 4.5 0 019 0" />

@@ -27,6 +27,7 @@ from athena.db.models import (
     InvestigationRecord,
     Vulnerability,
 )
+from athena.findings.incidents import evaluate_compromise as evaluate_incident
 from athena.investigation.evidence import (
     COMPROMISE_JOB,
     COMPROMISE_REQUESTER,
@@ -881,6 +882,7 @@ def evaluate_compromise(session: Session, finding_id: Any) -> dict[str, Any]:
     )
     if result == EVIDENCE_FOUND and previous != EVIDENCE_FOUND:
         _notify_evidence(session, finding, vulnerability, found)
+        evaluate_incident(session, finding, result)
     publish(session, topic="findings", subject_id=str(finding.id))
     log.info("compromise.evaluated", finding=str(finding.id), outcome=result, gaps=len(gaps))
     return {"status": "evaluated", "outcome": result, "gaps": len(gaps)}

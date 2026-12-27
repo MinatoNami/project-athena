@@ -1,0 +1,93 @@
+{
+  "resultsPerPage": 3,
+  "startIndex": 0,
+  "totalResults": 3,
+  "format": "NVD_CVE",
+  "version": "2.0",
+  "timestamp": "2026-12-20T17:50:02.474",
+  "vulnerabilities": [
+    {
+      "cve": {
+        "id": "CVE-2021-44228",
+        "sourceIdentifier": "security@apache.org",
+        "published": "2021-12-10T10:15:09.143",
+        "lastModified": "2026-08-11T19:33:44.513",
+        "vulnStatus": "Analyzed",
+        "cveTags": [],
+        "descriptions": [
+          {"lang": "en", "value": "Apache Log4j2 JNDI features do not protect against attacker controlled LDAP and other JNDI related endpoints."},
+          {"lang": "es", "value": "Las funciones JNDI de Apache Log4j2 no protegen contra LDAP controlado por atacantes."}
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {"source": "134c704f-9b21-4f2e-91b3-4a467353bcc0", "type": "Secondary", "cvssData": {"version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:C/C:H/I:H/A:H", "baseScore": 9.0, "baseSeverity": "CRITICAL"}, "exploitabilityScore": 2.2, "impactScore": 6.0},
+            {"source": "nvd@nist.gov", "type": "Primary", "cvssData": {"version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", "baseScore": 10.0, "baseSeverity": "CRITICAL", "attackVector": "NETWORK", "attackComplexity": "LOW", "privilegesRequired": "NONE", "userInteraction": "NONE", "scope": "CHANGED", "confidentialityImpact": "HIGH", "integrityImpact": "HIGH", "availabilityImpact": "HIGH"}, "exploitabilityScore": 3.9, "impactScore": 6.0}
+          ],
+          "cvssMetricV2": [
+            {"source": "nvd@nist.gov", "type": "Primary", "cvssData": {"version": "2.0", "vectorString": "AV:N/AC:M/Au:N/C:C/I:C/A:C", "baseScore": 9.3}, "baseSeverity": "HIGH", "exploitabilityScore": 8.6, "impactScore": 10.0}
+          ],
+          "ssvcV203": [
+            {"source": "134c704f-9b21-4f2e-91b3-4a467353bcc0", "ssvcData": {"timestamp": "2025-02-04T14:25:34.416117Z", "id": "CVE-2021-44228", "options": [{"exploitation": "active"}, {"automatable": "yes"}, {"technicalImpact": "total"}], "role": "CISA Coordinator", "version": "2.0.3"}}
+          ]
+        },
+        "cisaExploitAdd": "2021-12-10",
+        "cisaActionDue": "2021-12-24",
+        "cisaVulnerabilityName": "Apache Log4j2 Remote Code Execution Vulnerability",
+        "weaknesses": [
+          {"source": "security@apache.org", "type": "Secondary", "description": [{"lang": "en", "value": "CWE-20"}, {"lang": "en", "value": "CWE-502"}]},
+          {"source": "nvd@nist.gov", "type": "Secondary", "description": [{"lang": "en", "value": "CWE-917"}, {"lang": "en", "value": "NVD-CWE-Other"}]}
+        ],
+        "configurations": [
+          {"operator": "AND", "nodes": [
+            {"operator": "OR", "negate": false, "cpeMatch": [{"vulnerable": true, "criteria": "cpe:2.3:o:siemens:6bk1602-0aa12-0tp0_firmware:*:*:*:*:*:*:*:*", "versionEndExcluding": "2.7.0", "matchCriteriaId": "BD64FC36-CC7B-4FD7-9845-7EA1DDB0E627"}]},
+            {"operator": "OR", "negate": false, "cpeMatch": [{"vulnerable": false, "criteria": "cpe:2.3:h:siemens:6bk1602-0aa12-0tp0:-:*:*:*:*:*:*:*", "matchCriteriaId": "CF99FE8F-40D0-48A8-9A40-43119B259535"}]}
+          ]},
+          {"nodes": [
+            {"operator": "OR", "negate": false, "cpeMatch": [
+              {"vulnerable": true, "criteria": "cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*", "versionStartIncluding": "2.0.1", "versionEndExcluding": "2.3.1", "matchCriteriaId": "03FA5E81-F9C0-403E-8A4B-E4284E4E7B72"},
+              {"vulnerable": true, "criteria": "cpe:2.3:a:apache:log4j:*:*:*:*:*:*:*:*", "versionStartIncluding": "2.13.0", "versionEndExcluding": "2.15.0", "matchCriteriaId": "17854E42-7063-4A55-BF2A-4C7074CC2D60"},
+              {"vulnerable": true, "criteria": "cpe:2.3:a:apache:log4j:2.0:beta9:*:*:*:*:*:*", "matchCriteriaId": "53F32FB2-6970-4975-8BD0-EAE12E9AD03A"},
+              {"vulnerable": true, "criteria": "cpe:2.3:a:cisco:cloudcenter:*:*:*:*:*:*:*:*", "versionStartExcluding": "4.0", "versionEndIncluding": "4.10.0.15", "matchCriteriaId": "AA00AA00-0000-0000-0000-000000000000"},
+              {"vulnerable": true, "criteria": "cpe:2.3:a:cisco:unified_sip_proxy:010.002\\(0\\):*:*:*:*:*:*:*", "matchCriteriaId": "BB00BB00-0000-0000-0000-000000000000"}
+            ]}
+          ]}
+        ],
+        "references": [
+          {"url": "https://logging.apache.org/log4j/2.x/security.html", "source": "security@apache.org", "tags": ["Release Notes", "Vendor Advisory"]},
+          {"url": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog", "source": "nvd@nist.gov", "tags": ["US Government Resource"]}
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-68138",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-11-30T21:15:04.120",
+        "lastModified": "2026-12-01T00:15:22.903",
+        "vulnStatus": "Awaiting Analysis",
+        "cveTags": [],
+        "descriptions": [{"lang": "en", "value": "A path traversal issue in an example product."}],
+        "metrics": {
+          "cvssMetricV40": [
+            {"source": "cna@example.org", "type": "Secondary", "cvssData": {"version": "4.0", "vectorString": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N", "baseScore": 8.7, "baseSeverity": "HIGH"}}
+          ]
+        },
+        "weaknesses": [{"source": "cna@example.org", "type": "Primary", "description": [{"lang": "en", "value": "CWE-22"}]}],
+        "references": [{"url": "https://example.org/advisory/1", "source": "cna@example.org"}]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-68139",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-11-30T21:15:04.120",
+        "lastModified": "2026-12-01T00:40:10.000",
+        "vulnStatus": "Rejected",
+        "cveTags": [],
+        "descriptions": [{"lang": "en", "value": "Rejected reason: This candidate was withdrawn by its CNA."}],
+        "metrics": {},
+        "references": []
+      }
+    }
+  ]
+}

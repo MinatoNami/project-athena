@@ -1,0 +1,36 @@
+title: Boot recovery or backup catalogue disabled
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a02
+status: test
+description: Ransomware precursors switch off Windows recovery and delete the backup catalogue so the host cannot be rolled back.
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa26-293a
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.impact
+  - attack.t1490
+logsource:
+  category: process_creation
+detection:
+  bcdedit_recovery:
+    CommandLine|contains|all:
+      - bcdedit
+      - recoveryenabled
+      - 'no'
+  bcdedit_failures:
+    CommandLine|contains|all:
+      - bcdedit
+      - bootstatuspolicy
+      - ignoreallfailures
+  wbadmin:
+    CommandLine|contains|all:
+      - wbadmin
+      - delete
+    CommandLine|contains:
+      - catalog
+      - systemstatebackup
+      - backup
+  condition: bcdedit_recovery or bcdedit_failures or wbadmin
+falsepositives:
+  - Rebuilding a host from an image with recovery deliberately off
+level: high

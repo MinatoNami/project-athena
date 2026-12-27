@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import secrets
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ from typing import Any
 
 import pytest
 from athena_executor.actions.base import Action, ActionRequest
+from athena_executor.credentials import context_factory
 from athena_executor.grants import GrantVerifier
 from athena_executor.registry import ActionRegistry, default_registry
 from athena_executor.service import Executor
@@ -16,8 +18,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from athena.approvals.controls import configure_autonomy
+from athena.approvals.plans import dry_run
 from athena.audit import verify_chain
+from athena.db.models import RuntimePolicy
 from athena.db.roles import EXECUTOR, SIGNER
+from athena.runtime.deployments import deployment_parameters, node_states, record_deployments
+from athena.runtime.policy import ProtectFile
+from athena.runtime.store import create_from_spec, validate_stored
 from athena_signer.keys import GrantKey
 from athena_signer.service import SignerService
 from athena_signer.webauthn import EDDSA, ES256
@@ -590,3 +598,100 @@ def test_a_claim_waits_for_a_halt_that_is_being_set(
             )
         assert claiming.result(timeout=10).result == "halted"
     assert target.calls == []
+
+
+class HelperAfterACrash:
+    """Applies, but the executor dies before it reads the answer."""
+
+    def __init__(self, applies: bool) -> None:
+        self.applies = applies
+
+    def exchange(self, grant, op):
+        if op == "apply":
+            raise SimulatedCrash(op)
+        if op == "verify":
+            return {"status": "verified" if self.applies else "not_applied"}
+        return {"status": "nothing_applied"}
+
+    def probe(self, grant):
+        return self.exchange(grant, "verify")
+
+
+@pytest.fixture
+def sensor_node(engine):
+    node_id = uuid.uuid4()
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO node (id, display_name, public_key, capabilities) "
+                "VALUES (:id, 'recovery-host', :key, '[]'::jsonb)"
+            ),
+            {"id": node_id, "key": secrets.token_bytes(32)},
+        )
+    yield node_id
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM action_autonomy WHERE action_class LIKE 'sensor.%'"))
+        connection.execute(text("DELETE FROM node WHERE id = :id"), {"id": node_id})
+
+
+def test_a_policy_change_that_survives_an_executor_crash_is_recorded_on_its_node(
+    engine, role_engines, grant_key, signer, people, approver, sensor_node
+):
+    with Session(engine) as s:
+        policy, _ = create_from_spec(
+            s, ProtectFile(path="/etc/shadow", name=f"crash-{uuid.uuid4().hex[:8]}"), actor="test"
+        )
+        validate_stored(s, policy, actor="test")
+        policy_id = policy.id
+        for action in ("sensor.policy_apply", "sensor.policy_remove"):
+            configure_autonomy(
+                s,
+                action_class=action,
+                level=1,
+                max_concurrent=None,
+                requires_window=False,
+                actor="test",
+            )
+        s.commit()
+
+    def crash_and_recover(operation: str, applies: bool) -> tuple[str, dict | None]:
+        with Session(engine) as s:
+            action, parameters = deployment_parameters(
+                s, s.get(RuntimePolicy, policy_id), node_id=sensor_node, operation=operation
+            )
+        target = f"node:{sensor_node}"
+        with engine.begin() as connection:
+            change = make_change_record(
+                connection,
+                people["requester"],
+                action=action,
+                target=target,
+                parameters=parameters,
+                plan=dry_run(action, target, parameters)[0],
+            )
+        _approve(signer, people, approver, change)
+        contexts = context_factory(nodes=HelperAfterACrash(applies))
+        with pytest.raises(SimulatedCrash):
+            _executor(role_engines, grant_key, contexts=contexts).run_once()
+        [outcome] = _executor(role_engines, grant_key, contexts=contexts).recover()
+        assert _audit(engine, change) == ["GRANT_CLAIMED", "CHANGE_RECOVERED"]
+        with Session(engine) as s:
+            record_deployments(s)
+            s.commit()
+            return outcome.record_state, node_states(s, policy_id).get(str(sensor_node))
+
+    assert crash_and_recover("apply", applies=False) == ("rolled_back", None)
+    state, held = crash_and_recover("apply", applies=True)
+    assert state == "verified" and held is not None
+    with Session(engine) as s:
+        policy = s.get(RuntimePolicy, policy_id)
+        assert (held["state"], held["mode"], held["policy_version"], held["content_hash"]) == (
+            "present",
+            "observe",
+            policy.version,
+            policy.content_hash,
+        )
+    state, held = crash_and_recover("remove", applies=False)
+    assert (state, held["state"]) == ("rolled_back", "present")
+    state, held = crash_and_recover("remove", applies=True)
+    assert (state, held["state"]) == ("verified", "absent")

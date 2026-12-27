@@ -62,6 +62,10 @@ func Enrol(coreURL, token, dir string) (*State, error) {
 		return nil, err
 	}
 
+	userPaths, err := collect.LocalUserPaths()
+	if err != nil {
+		return nil, fmt.Errorf("per-user paths: %w", err)
+	}
 	info, _ := collect.SystemInfo()
 	body, err := json.Marshal(map[string]any{
 		"token":         token,
@@ -71,6 +75,7 @@ func Enrol(coreURL, token, dir string) (*State, error) {
 		"platform":      info.OS,
 		"arch":          runtime.GOARCH,
 		"agent_version": Version,
+		"user_paths":    userPaths,
 	})
 	if err != nil {
 		return nil, err
@@ -110,7 +115,7 @@ func Enrol(coreURL, token, dir string) (*State, error) {
 		return nil, err
 	}
 	slog.Info("enrolled", "node_id", out.NodeID, "asset_id", out.AssetID,
-		"capabilities", out.Capabilities)
+		"capabilities", out.Capabilities, "user_paths", userPaths)
 	return state, nil
 }
 

@@ -7,16 +7,19 @@ import (
 )
 
 const (
-	ActionFirewallBlock    = "host.firewall_block"
-	ActionServiceStop      = "host.service_stop"
-	ActionContainerIsolate = "host.container_isolate"
-	ActionPackagePin       = "host.package_pin"
-	ActionIndicatorBlock   = "indicator.block"
+	ActionFirewallBlock      = "host.firewall_block"
+	ActionServiceStop        = "host.service_stop"
+	ActionContainerIsolate   = "host.container_isolate"
+	ActionPackagePin         = "host.package_pin"
+	ActionIndicatorBlock     = "indicator.block"
+	ActionSensorPolicyApply  = "sensor.policy_apply"
+	ActionSensorPolicyRemove = "sensor.policy_remove"
 )
 
 var AllActions = []string{
 	ActionFirewallBlock, ActionServiceStop, ActionContainerIsolate, ActionPackagePin,
 	ActionIndicatorBlock,
+	ActionSensorPolicyApply, ActionSensorPolicyRemove,
 }
 
 type Verb interface {
@@ -29,6 +32,15 @@ type Operation interface {
 	Apply() error
 	Verify(snapshot json.RawMessage) (bool, error)
 	Rollback(snapshot json.RawMessage) error
+}
+
+// slotGuard is for an operation that fills a slot later grants can fill too. What the
+// slot holds does not show whose it is, because a later grant can put the same content
+// back, so CheckOwner is asked first, before a verify or a requested rollback looks at
+// the host. Compensation for a failed apply does not ask: no other grant can have run.
+type slotGuard interface {
+	CheckOwner(later []*JournalEntry) error
+	CheckRollback(entry *JournalEntry) error
 }
 
 func decodeParams(raw json.RawMessage, into any, keys ...string) error {

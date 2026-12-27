@@ -131,9 +131,13 @@ class Runner:
         digest = plan_digest(approved_plan)
         context: ApplyContext | None = None
 
-        def result(status: RunStatus, reason: str | None = None) -> RunResult:
+        def result(
+            status: RunStatus, reason: str | None = None, observation: Any = None
+        ) -> RunResult:
             opened = tuple(context.opened) if context is not None else ()
-            return RunResult(status, grant.action, tuple(steps), digest, reason, opened)
+            return RunResult(
+                status, grant.action, tuple(steps), digest, reason, opened, observation
+            )
 
         if not hmac.compare_digest(digest.encode(), grant.dry_run_hash.encode()):
             return result(RunStatus.NEEDS_HUMAN, "the stored plan does not match the grant")
@@ -150,7 +154,10 @@ class Runner:
         try:
             steps.append("verify")
             if _verified(action, request, approved_plan, None):
-                completed = result(RunStatus.VERIFIED, "the interrupted apply had completed")
+                observed = _observed(action, request, approved_plan, None)
+                completed = result(
+                    RunStatus.VERIFIED, "the interrupted apply had completed", observed
+                )
                 return _referenced(
                     _watched(completed, action), action, request, approved_plan, None
                 )

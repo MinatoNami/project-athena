@@ -18,7 +18,7 @@ from athena.api.deps import (
     operate_with_step_up,
 )
 from athena.approvals.controls import approval_refusal
-from athena.approvals.plans import WORKSPACE_ACTIONS, UnplannableAction
+from athena.approvals.plans import RUNTIME_POLICY_ACTIONS, WORKSPACE_ACTIONS, UnplannableAction
 from athena.approvals.proposals import mark_stale, proposal_for_record
 from athena.approvals.records import create_change_record, get_change_record, load_change_record
 from athena.approvals.verification import runs_for
@@ -137,6 +137,11 @@ def create(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             f"{body.action} is proposed from its patch workspace",
+        )
+    if body.action in RUNTIME_POLICY_ACTIONS:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"{body.action} is requested from its runtime policy",
         )
     advisory_revision = None
     if body.finding_id is not None:

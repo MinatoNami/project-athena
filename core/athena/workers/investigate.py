@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from athena.audit import record
 from athena.codefindings.reachability import reachable_in_code
@@ -55,7 +55,7 @@ from athena.investigation.sources import (
 from athena.investigation.tools import ToolError
 from athena.investigation.verdict import Signal, Verdict
 from athena.llm.screen import screen
-from athena.queue import publish
+from athena.queue import holds_claim, publish
 from athena.queue.registry import handler
 from athena.risk import Signals, component_role, score
 from athena.risk.scoring import MATCH_FLOOR
@@ -787,13 +787,10 @@ def triage_finding(payload: dict[str, Any]) -> dict[str, Any]:
         if is_investigation_blocked(session, finding.id):
             raise Halted("investigation was halted or paused during triage; verdict not recorded")
         job_id = payload.get("job_id")
-        if job_id is not None:
-            still_open = session.execute(
-                text("SELECT 1 FROM job WHERE id = :id AND finished_at IS NULL"),
-                {"id": job_id},
-            ).first()
-            if still_open is None:
-                return {"status": "cancelled"}
+        if job_id is not None and not holds_claim(
+            session, job_id=job_id, generation=payload["claim_generation"]
+        ):
+            return {"status": "cancelled"}
 
         finding.triage_disposition = outcome.disposition
         finding.triage_reason = outcome.reason
@@ -904,3 +901,59 @@ def _add_evidence(session, finding, *, kind: str, claim: str, value: dict, sourc
             content_hash=hashlib.sha256(blob.encode()).hexdigest(),
         )
     )
+
+
+DETECTION_OPEN_STATES = ("discovered", "investigating", "confirmed", "regressed")
+
+
+@handler("investigate.detection")
+def investigate_detection(payload: dict[str, Any]) -> dict[str, Any]:
+    from athena.control import Halted, is_investigation_blocked
+    from athena.detection.investigation import (
+        CONTEXT_KIND,
+        CONTEXT_SOURCE,
+        assemble,
+        claim_of,
+        notify,
+    )
+
+    finding_id = uuid.UUID(str(payload["finding_id"]))
+    with session_scope() as session:
+        if is_investigation_blocked(session, finding_id):
+            raise Halted("investigation is halted or paused; the detection waits for resume")
+        finding = session.execute(
+            select(Finding).where(Finding.id == finding_id).with_for_update()
+        ).scalar_one_or_none()
+        if finding is None or finding.kind != "detection":
+            return {"status": "skipped"}
+        if finding.state not in DETECTION_OPEN_STATES:
+            return {"status": "skipped", "reason": f"finding is {finding.state}"}
+        value = assemble(session, finding)
+        _add_evidence(
+            session,
+            finding,
+            kind=CONTEXT_KIND,
+            claim=claim_of(value),
+            value=value,
+            source=CONTEXT_SOURCE,
+        )
+        notify(session, finding, value)
+        record(
+            session,
+            actor="system:detection",
+            action="DETECTION_INVESTIGATED",
+            subject=f"finding:{finding.id}",
+            detail={
+                "events": len(value["events"]),
+                "events_missing": value["events_missing"],
+                "events_complete": value["events_complete"],
+                "screen_flagged_events": value["screen_flagged_events"],
+                "techniques": [t["id"] for t in value["techniques"]],
+            },
+        )
+        publish(session, topic="findings", subject_id=str(finding.id))
+    return {
+        "status": "investigated",
+        "events": len(value["events"]),
+        "events_complete": value["events_complete"],
+    }

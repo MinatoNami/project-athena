@@ -48,7 +48,8 @@ With --release, the images listed in the release's athena-images.txt are checked
 before anything reaches the host: the manifest and every image must carry a
 Sigstore signature, and every image SLSA provenance, from the repository and
 workflow pinned in deploy/release-identity.env. Any failure stops the deploy.
-This needs cosign and an authenticated gh locally. --skip-verify REASON deploys
+This needs cosign and an authenticated gh locally; run as root, it accepts them only
+from directories that only root can change. --skip-verify REASON deploys
 the release unverified (for air-gapped installs); the reason is printed, sent to
 syslog, and recorded on the host in RELEASE_VERIFICATION.
 
@@ -154,8 +155,8 @@ verify_release() {
   local workdir; workdir="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '$workdir'" EXIT
-  command -v gh >/dev/null || die "gh is needed to fetch release $RELEASE_TAG's image manifest. Install it and run gh auth login."
-  gh release download "$RELEASE_TAG" --repo "$ATHENA_RELEASE_REPOSITORY" --dir "$workdir" \
+  release_find_tool gh "fetch release $RELEASE_TAG's image manifest" || die "gh is needed to fetch release $RELEASE_TAG's image manifest. Install it and run gh auth login."
+  "$RELEASE_TOOL" release download "$RELEASE_TAG" --repo "$ATHENA_RELEASE_REPOSITORY" --dir "$workdir" \
       --pattern athena-images.txt --pattern athena-images.txt.sigstore.json \
     || die "Could not download athena-images.txt for $RELEASE_TAG from $ATHENA_RELEASE_REPOSITORY."
 

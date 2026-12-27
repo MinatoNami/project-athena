@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
 import subprocess
 import threading
@@ -34,6 +36,11 @@ STOP_POLL = 0.2
 
 
 NO_NETWORK = "none"
+REDACTED = "[redacted]"
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+CLOUD_PROFILE = re.compile(
+    r"^cloud:(?P<provider>aws|azure|gcp):(?P<name>[a-z0-9][a-z0-9_-]{0,31})$"
+)
 PROXY_ENV = (
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
     "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
@@ -119,9 +126,18 @@ class SandboxSpec:
     workdir: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     tmpfs_size: str = "256m"
+    secret_env: dict[str, str] = field(default_factory=dict, repr=False)
+    credential_profile: str | None = None
 
     def __post_init__(self) -> None:
         check_network_declaration(self)
+        if self.credential_profile is not None:
+            if not CLOUD_PROFILE.fullmatch(self.credential_profile):
+                raise SandboxError(
+                    f"credential profile {self.credential_profile!r} is not cloud:<provider>:<name>"
+                )
+            if self.egress is None:
+                raise UndeclaredEgress("a sandbox with a cloud credential profile declares egress")
 
 
 def check_network_declaration(spec: SandboxSpec) -> None:
@@ -139,6 +155,15 @@ def check_network_declaration(spec: SandboxSpec) -> None:
             f"sandbox environment may not set proxy variables ({', '.join(reserved)}); "
             "the runner sets them from the declared allowlist"
         )
+    secret_names = set(spec.secret_env)
+    clashing = sorted(secret_names & (set(spec.env) | set(PROXY_ENV)))
+    if clashing:
+        raise UndeclaredEgress(
+            f"sandbox secrets may not reuse environment or proxy names ({', '.join(clashing)})"
+        )
+    malformed = sorted(name for name in secret_names if not _ENV_NAME.fullmatch(name))
+    if malformed:
+        raise SandboxError(f"sandbox secret names must be plain identifiers: {malformed}")
 
 
 def operator_policy(settings: Settings | None = None) -> OperatorPolicy:
@@ -194,11 +219,17 @@ def docker_arguments(
         args += mount.as_args()
     for key, value in {**spec.env, **(extra_env or {})}.items():
         args += ["-e", f"{key}={value}"]
+    for key in spec.secret_env:
+        args += ["-e", key]
     if spec.workdir:
         args += ["-w", spec.workdir]
     args.append(spec.image)
     args += spec.command
     return args
+
+
+NO_NATIVE_MANIFEST = "no matching manifest"
+EMULATED_PLATFORM = "linux/amd64"
 
 
 def ensure_image(image: str, *, timeout: int = 600) -> None:
@@ -209,10 +240,10 @@ def ensure_image(image: str, *, timeout: int = 600) -> None:
     if inspect.returncode == 0:
         return
     log.info("sandbox.pull", image=image)
-    pull = subprocess.run(  # noqa: S603
-        ["docker", "pull", "--quiet", image],  # noqa: S607
-        capture_output=True, timeout=timeout, check=False,
-    )
+    pull = _pull(image, None, timeout)
+    if pull.returncode != 0 and NO_NATIVE_MANIFEST in pull.stderr.decode("utf-8", "replace"):
+        log.info("sandbox.pull_emulated", image=image, platform=EMULATED_PLATFORM)
+        pull = _pull(image, EMULATED_PLATFORM, timeout)
     if pull.returncode != 0:
         raise SandboxError(
             f"Could not pull scanner image {image}: "
@@ -220,8 +251,23 @@ def ensure_image(image: str, *, timeout: int = 600) -> None:
         )
 
 
+def _pull(image: str, platform: str | None, timeout: int) -> subprocess.CompletedProcess:
+    command = ["docker", "pull", "--quiet"]
+    if platform is not None:
+        command += ["--platform", platform]
+    return subprocess.run(  # noqa: S603
+        [*command, image],
+        capture_output=True, timeout=timeout, check=False,
+    )
+
+
 def run_sandboxed(spec: SandboxSpec, *, ledger: EgressLedger | None = None) -> SandboxResult:
     check_network_declaration(spec)
+    if spec.credential_profile is not None:
+        raise SandboxError(
+            f"credential profile {spec.credential_profile} is held only by the sandbox runner, "
+            "which builds the cloud scan itself"
+        )
     settings = get_settings()
     if settings.sandbox_runner_url:
         from athena.scanners.runner_client import RunnerClient
@@ -237,6 +283,10 @@ def run_locally(
     settings: Settings | None = None,
 ) -> SandboxResult:
     check_network_declaration(spec)
+    if spec.credential_profile is not None and not spec.secret_env:
+        raise SandboxError(
+            f"credential profile {spec.credential_profile} was not resolved by the sandbox runner"
+        )
     name = f"athena-sandbox-{uuid.uuid4().hex}"
     if spec.egress is None:
         ensure_image(spec.image)
@@ -363,7 +413,11 @@ def _run_container(
 
     try:
         proc = subprocess.run(  # noqa: S603, S607
-            args, capture_output=True, timeout=spec.timeout, check=False
+            args,
+            capture_output=True,
+            timeout=spec.timeout,
+            check=False,
+            env={**os.environ, **spec.secret_env} if spec.secret_env else None,
         )
     except subprocess.TimeoutExpired:
         log.warning("sandbox.timeout", container=name, image=spec.image, timeout=spec.timeout)
@@ -383,6 +437,7 @@ def _run_container(
     truncated = len(proc.stdout) > MAX_OUTPUT_BYTES
     stdout = proc.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace")
     stderr = proc.stderr[-8192:].decode("utf-8", "replace")
+    stdout, stderr = redact_secrets(stdout, spec), redact_secrets(stderr, spec)
 
     if truncated:
         log.warning("sandbox.output_truncated", image=spec.image, limit=MAX_OUTPUT_BYTES)
@@ -390,6 +445,13 @@ def _run_container(
     return SandboxResult(
         exit_code=proc.returncode, stdout=stdout, stderr=stderr, truncated=truncated
     )
+
+
+def redact_secrets(text: str, spec: SandboxSpec) -> str:
+    for value in sorted(spec.secret_env.values(), key=len, reverse=True):
+        if value:
+            text = text.replace(value, REDACTED)
+    return text
 
 
 def sandbox_available() -> bool:

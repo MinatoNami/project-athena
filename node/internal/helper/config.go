@@ -23,6 +23,7 @@ type Config struct {
 	ProtectedHosts      []string `json:"protected_hosts"`
 	ProtectedUnits      []string `json:"protected_units"`
 	ProtectedContainers []string `json:"protected_containers"`
+	TetragonPolicyDir   string   `json:"tetragon_policy_dir"`
 }
 
 func DefaultConfig() Config {
@@ -33,6 +34,7 @@ func DefaultConfig() Config {
 		NodeState:          "/var/lib/athena-node/node.json",
 		GrantPublicKeyFile: "/etc/athena-helper/grant.pub",
 		DockerSocket:       "/var/run/docker.sock",
+		TetragonPolicyDir:  DefaultTetragonPolicyDir,
 		Actions:            append([]string(nil), AllActions...),
 	}
 }
@@ -120,7 +122,9 @@ func BuildVerbs(cfg Config, run Runner, protected func() ([]string, error), dock
 		ActionContainerIsolate: &Containers{
 			Docker: docker, Extra: cfg.ProtectedContainers,
 		},
-		ActionPackagePin: &Packages{Run: run},
+		ActionPackagePin:         &Packages{Run: run},
+		ActionSensorPolicyApply:  &TetragonPolicies{Run: run, Dir: cfg.TetragonPolicyDir},
+		ActionSensorPolicyRemove: &TetragonPolicies{Run: run, Dir: cfg.TetragonPolicyDir, Remove: true},
 	}
 	enabled := map[string]Verb{}
 	for _, action := range cfg.Actions {

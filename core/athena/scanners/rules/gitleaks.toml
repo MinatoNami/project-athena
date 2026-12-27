@@ -1,0 +1,380 @@
+title = "Athena secret rules: gitleaks defaults plus Betterleaks v1.10.1 AI-provider rules"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "anthropic-admin-api-key"
+description = "Detected an Anthropic Admin API Key, risking unauthorized access to administrative functions and sensitive AI model configurations."
+regex = '''\b(sk-ant-admin01-[a-zA-Z0-9_\-]{93}AA)(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+keywords = ["sk-ant-admin01"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "anthropic-api-key"
+description = "Identified an Anthropic API Key, which may compromise AI assistant integrations and expose sensitive data to unauthorized access."
+regex = '''\b(sk-ant-api03-[a-zA-Z0-9_\-]{93}AA)(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+keywords = ["sk-ant-api03"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "cartesia-api-key.1"
+description = "Cartesia API key, which grants server-side access to Cartesia voice APIs."
+regex = '''\b(sk_car_[A-Za-z0-9_]{20})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["sk_car_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "cerebras-api-key"
+description = "Identified a Cerebras AI API Key, which may expose AI inference services to unauthorized access."
+regex = '''(?i)\b(csk-[a-z0-9]{48})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["csk-"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "cohere-api-token"
+description = "Identified a Cohere Token, posing a risk of unauthorized access to AI services and data manipulation."
+regex = '''(?i:(?:cohere|CO_API_KEY)(?:[ \t\w.-]{0,20})[\s'"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([a-zA-Z0-9]{40})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 4.0
+keywords = ["cohere", "co_api_key"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "gcp-gemini-api"
+description = "Detected a Google Gemini API key, which may expose Gemini model access and usage to unauthorized parties."
+regex = '''\b(AQ\.Ab8RN6[A-Za-z0-9_-]{44})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 4.0
+keywords = ["aq.ab8rn6"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "groq-api-key"
+description = "Identified a Groq API Key, which may expose high-speed AI inference services to unauthorized access."
+regex = '''(?i)\b(gsk_[A-Z0-9]{52})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["gsk_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "deepgram-api-key"
+description = "Detected a Deepgram API Key, which may expose speech recognition services and audio data to unauthorized access."
+regex = '''(?i)(?:deepgram)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([a-f0-9]{40})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.3
+keywords = ["deepgram"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "deepseek-api-key"
+description = "Detected a DeepSeek API Key, which may expose AI model access and associated usage to unauthorized parties."
+regex = '''(?i)(?:deepseek)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(sk-[a-f0-9]{32})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["deepseek"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "cursor-api-key"
+description = "Detected a Cursor Integrations API Key, which may expose AI-assisted development services to unauthorized access."
+regex = '''(?i)(?:cursor)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(key_[0-9a-f]{64})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["cursor"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "elevenlabs-api-key"
+description = "Detected an ElevenLabs API Key, which may expose AI voice synthesis services to unauthorized access."
+regex = '''(?i)(?:elevenlabs)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(sk_[0-9a-f]{48})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["elevenlabs"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "greptile-api-key"
+description = "Detected a Greptile API Key, which may expose AI-powered code search and analysis services to unauthorized access."
+regex = '''(?i)(?:greptile)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([a-zA-Z0-9+/]{48})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["greptile"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "devin-personal-api-key"
+description = "Detected a Cognition Devin personal API key, which may expose Devin sessions and user data."
+regex = '''\b(apk_user_[A-Za-z0-9+/]{120,180}={0,2})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["apk_user_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "devin-service-api-key"
+description = "Detected a Cognition Devin service API key, which may expose Devin sessions and organization access."
+regex = '''\b(apk_[A-Za-z0-9+/]{80,100}={0,2})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["apk_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "devin-service-user-token"
+description = "Detected a Cognition Devin service user token, which may expose Devin service user access."
+regex = '''\b(cog_[a-z2-7]{52})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["cog_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "huggingface-access-token"
+description = "Discovered a Hugging Face Access token, which could lead to unauthorized access to AI models and sensitive data."
+regex = '''\b(hf_(?i:[a-z]{34}))(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 2.0
+keywords = ["hf_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "huggingface-organization-api-token"
+description = "Uncovered a Hugging Face Organization API token, potentially compromising AI organization accounts and associated data."
+regex = '''\b(api_org_(?i:[a-z]{34}))(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 2.0
+keywords = ["api_org_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "kimi-api-key"
+description = "Detected a Kimi API key, which may expose Moonshot AI model access and usage to unauthorized parties."
+regex = '''(?i)(?:kimi|moonshot)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(sk-[A-Za-z0-9_-]{48})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["kimi", "moonshot"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "langchain-langsmith-personal-access-token"
+description = "LangSmith personal access token."
+regex = '''\b(lsv2_pt_[0-9a-fA-F]{32}_[0-9a-fA-F]{10})'''
+secretGroup = 1
+entropy = 4.0
+keywords = ["lsv2_pt_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "langchain-langsmith-service-key"
+description = "LangSmith service API key."
+regex = '''\b(lsv2_sk_[0-9a-fA-F]{32}_[0-9a-fA-F]{10})'''
+secretGroup = 1
+entropy = 4.0
+keywords = ["lsv2_sk_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "langfuse-secret-key.1"
+description = "Langfuse secret key, which authenticates project API access when paired with its public key."
+regex = '''\b(sk-lf-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["sk-lf-"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "lighton-paradigm-api-key"
+description = "Detected a LightOn Paradigm API key, which may expose enterprise LLM services to unauthorized access."
+regex = '''(?i)(?:lighton|paradigm)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([A-Za-z0-9_\-]{40,80})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["lighton", "paradigm"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "llama-cloud-api-key.1"
+description = "LlamaCloud API key, which may allow access to managed parsing, ingestion, and retrieval projects."
+regex = '''\b(llx-[A-Za-z0-9]{44,52})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["llx-"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "mem0-api-key.1"
+description = "Mem0 API key, which may allow access to stored application memories."
+regex = '''(?i:(?:mem0)(?:[ \t\w.-]{0,20})[\s'"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(m0-[A-Za-z0-9]{24,44})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["mem0"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "minimax-api-key"
+description = "Detected a MiniMax API key, which may expose AI model, speech, image, video, or file services to unauthorized access."
+regex = '''(?i)\b(sk-api-[A-Za-z0-9_-]{119})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["sk-api-", "minimax"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "mistral-api-key"
+description = "Detected a Mistral AI API Key, which may expose AI language model services to unauthorized access."
+regex = '''(?i)(?:mistral)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([A-Z0-9]{32})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["mistral"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "nvidia-api-key"
+description = "Detected an NVIDIA NIM API Key, which may expose AI inference and GPU cloud services to unauthorized access."
+regex = '''(?i)\b(nvapi-[A-Z0-9_-]{60,70})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["nvapi-"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "ollama-api-key"
+description = "Detected an Ollama API Key, which may expose local and hosted AI model serving to unauthorized access."
+regex = '''(?i)(?:ollama)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([a-f0-9]{32}\.[a-zA-Z0-9_-]{24})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["ollama"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "openai-api-key"
+description = "Found an OpenAI API Key, posing a risk of unauthorized access to AI services and data manipulation."
+regex = '''\b(sk-(?:proj|svcacct|admin)-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58}|[A-Za-z0-9_-]{20})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58}|[A-Za-z0-9_-]{20})\b|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["t3blbkfj"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "openrouter-api-key"
+description = "Detected an OpenRouter API Key, which may expose access to multiple AI models through the OpenRouter gateway."
+regex = '''(?i)\b(sk-or-v1-[0-9a-f]{64})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["sk-or-v1-"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "perplexity-api-key"
+description = "Detected a Perplexity API key, which could lead to unauthorized access to Perplexity AI services and data exposure."
+regex = '''\b(pplx-[a-zA-Z0-9]{48})(?:[\x60'"\s;]|\\[nr]|$|\b)'''
+secretGroup = 1
+entropy = 4.0
+keywords = ["pplx-"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "privateai-api-token"
+description = "Identified a PrivateAI Token, posing a risk of unauthorized access to AI services and data manipulation."
+regex = '''(?i:(?:private[_-]?ai)(?:[ \t\w.-]{0,20})[\s'"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([a-z0-9]{32})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["privateai", "private_ai", "private-ai"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "replicate-api-token"
+description = "Detected a Replicate API Token, which may expose AI model hosting and inference services to unauthorized access."
+regex = '''(?i)\b(r8_[A-Za-z0-9]{37})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["r8_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "retell-api-key.1"
+description = "Retell AI API key, which may allow access to agents, calls, and account configuration."
+regex = '''(?i:(?:retell)(?:[ \t\w.-]{0,20})[\s'"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(key_[a-f0-9]{28})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["retell"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "togetherai-api-key"
+description = "Detected a Together.ai API Key, which may expose access to open-source AI models and inference services."
+regex = '''(?i)\b(tgp_v1_[A-Za-z0-9_-]{43})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["tgp_v1_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "xai-api-key"
+description = "Detected an xAI (Grok) API Key, which may expose Grok AI model access to unauthorized parties."
+regex = '''(?i)\b(xai-[A-Za-z0-9_-]{70,120})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["xai-"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "vercel-ai-gateway-key"
+description = "Detected a Vercel AI Gateway API Key (vck_), which may expose AI model routing and gateway access to unauthorized parties."
+regex = '''(?i)\b(vck_[A-Za-z0-9_-]{56})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["vck_"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "voyageai-api-key"
+description = "Detected a Voyage AI API key, which may expose embedding and retrieval model access to unauthorized parties."
+regex = '''(?i:(?:voyage)(?:[ \t\w.-]{0,20})[\s'"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}((?:pa|al)-[A-Za-z0-9_-]{43})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 4.0
+keywords = ["voyage"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "zai-api-key"
+description = "Detected a Z.ai API key, which may expose GLM model access and usage to unauthorized parties."
+regex = '''(?i)(?:zai|z_ai|z\.ai|glm|zlm)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([a-f0-9]{32}\.[a-z0-9]{16})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["zai", "z_ai", "z.ai", "glm", "zlm"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "upstage-api-key"
+description = "Detected an Upstage AI API key, which may expose Solar language models and document AI services to unauthorized access."
+regex = '''(?i)(?:upstage)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([A-Za-z0-9]{40,50})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["upstage"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "weights-and-biases-api-key"
+description = "Detected a Weights & Biases API Key, which may expose ML experiment tracking and model registry access to unauthorized parties."
+regex = '''(?i)(?:wandb|weightsandbiases)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}([a-f0-9]{40})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["wandb", "weightsandbiases"]
+tags = ["ai-provider", "betterleaks"]
+
+[[rules]]
+id = "weights-and-biases-api-key-v1"
+description = "Detected a Weights & Biases v1 API Key (wandb_v1_), which may expose ML experiment tracking and artifact storage to unauthorized access."
+regex = '''(?i)\b(wandb_v1_[A-Za-z0-9_]{77})(?:\\?['"\x60]|[\s;]|\\[nr]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["wandb_v1_"]
+tags = ["ai-provider", "betterleaks"]

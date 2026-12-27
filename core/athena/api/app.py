@@ -9,34 +9,45 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from athena import __version__
+from athena.api.bodylimit import BodyLimit
 from athena.api.deps import REQUEST_SESSION_ATTR
 from athena.api.events import broker
 from athena.api.idempotency import idempotent
 from athena.api.ratelimit import install as install_rate_limits
 from athena.api.routers import (
+    ai_assets,
     approvals,
     assets,
     audit,
     auth,
     changes,
+    closeout,
+    cloud,
     code,
     control,
+    detection,
     events,
     executor,
     exports,
     findings,
     health,
+    host_state,
+    indicators,
     jobs,
+    kind_findings,
     metrics,
     nodes,
     notifications,
     notify_channels,
+    ops_metrics,
     playbooks,
     proposals,
     remediation,
     reports,
+    runtime_policies,
     selfwatch,
     suppressions,
+    telemetry,
     users,
 )
 
@@ -87,16 +98,26 @@ def create_app() -> FastAPI:
         return response
 
     app.middleware("http")(idempotent)
+    # Added last so it runs first: no other middleware reads a body before it is limited.
+    app.add_middleware(BodyLimit, limits=telemetry.BODY_LIMITS)
 
     app.include_router(health.router)
+    app.include_router(ops_metrics.router)
     for r in (
-        auth.router, assets.router, findings.router, nodes.router,
+        auth.router, assets.router, findings.router, nodes.router, host_state.router,
         jobs.router, audit.router, events.router, suppressions.router,
         notifications.router, metrics.router, exports.router, code.router,
-        users.router, control.router, notify_channels.router, remediation.router,
+        users.router, control.router, notify_channels.router,
+        runtime_policies.router,
+        closeout.router,
+        indicators.router,
+        cloud.router,
+        telemetry.router,
+        detection.router,
+        remediation.router,
         approvals.router, proposals.router, executor.router, changes.router,
         selfwatch.router, playbooks.router,
-        reports.router,
+        reports.router, ai_assets.router, kind_findings.router,
     ):
         app.include_router(r, prefix="/api/v1")
 

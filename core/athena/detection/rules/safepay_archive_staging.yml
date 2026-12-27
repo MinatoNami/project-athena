@@ -1,0 +1,38 @@
+title: Password-protected archive staged for exfiltration
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a04
+status: test
+description: Data is staged into encrypted WinRAR or 7-Zip archives before it is exfiltrated, so the content cannot be inspected in transit.
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa26-293a
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.collection
+  - attack.t1560
+logsource:
+  category: process_creation
+detection:
+  rar:
+    Image|endswith:
+      - /rar
+      - \rar.exe
+      - \winrar.exe
+    CommandLine|contains:
+      - ' a '
+    CommandLine|contains|all:
+      - ' -hp'
+  sevenzip:
+    Image|endswith:
+      - /7z
+      - /7za
+      - \7z.exe
+      - \7za.exe
+    CommandLine|contains:
+      - ' a '
+    CommandLine|contains|all:
+      - ' -p'
+      - ' -mhe'
+  condition: rar or sevenzip
+falsepositives:
+  - Encrypted archives made by backup jobs
+level: medium

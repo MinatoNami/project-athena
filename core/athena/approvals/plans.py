@@ -17,6 +17,7 @@ from athena.approvals.host_plans import (
     indicator_plan,
     pin_plan,
 )
+from athena.approvals.sensor_plans import SENSOR_ACTIONS, sensor_plan
 from athena.config import get_settings
 from athena.remediation.workspace import ACTION as OPEN_PULL_REQUEST
 from athena.remediation.workspace import dry_run_plan as pull_request_plan
@@ -178,8 +179,10 @@ PLANNERS: dict[str, Planner] = {
     BLOCK_INDICATOR: _block_indicator,
     PIN_PACKAGE: _pin_package,
     **{action: partial(helper_plan, action) for action in sorted(HELPER_ACTIONS)},
+    **{action: partial(sensor_plan, action) for action in sorted(SENSOR_ACTIONS)},
 }
 WORKSPACE_ACTIONS: frozenset[str] = frozenset({OPEN_PULL_REQUEST, PIN_PACKAGE})
+RUNTIME_POLICY_ACTIONS: frozenset[str] = SENSOR_ACTIONS
 IRREVERSIBLE_ACTIONS: frozenset[str] = frozenset({REVOKE, ROTATE})
 
 

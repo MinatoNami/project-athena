@@ -161,17 +161,21 @@ def make_change_record(
     finding_id: uuid.UUID | None = None,
     advisory_revision: int | None = None,
     plan: dict | None = None,
+    action: str = "noop",
+    parameters: dict | None = None,
 ) -> uuid.UUID:
     plan = plan or noop_plan(target)
     return connection.execute(
         text(
             "INSERT INTO change_record (action, target, parameters, finding_id, "
-            "advisory_revision, dry_run_output, dry_run_digest, requester_id) VALUES ('noop', "
-            ":target, '{}'::jsonb, :finding, :revision, CAST(:plan AS jsonb), :digest, "
-            ":requester) RETURNING id"
+            "advisory_revision, dry_run_output, dry_run_digest, requester_id) VALUES (:action, "
+            ":target, CAST(:parameters AS jsonb), :finding, :revision, CAST(:plan AS jsonb), "
+            ":digest, :requester) RETURNING id"
         ),
         {
+            "action": action,
             "target": target,
+            "parameters": json.dumps(parameters or {}),
             "finding": finding_id,
             "revision": advisory_revision,
             "plan": json.dumps(plan),

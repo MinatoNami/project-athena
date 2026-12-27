@@ -1,6 +1,6 @@
 # 0001 — Amend the PRD scope
 
-**Status:** Proposed · **Date:** 28 November 2026
+**Status:** Accepted, 21 December 2026 · **Proposed:** 28 November 2026
 **Related:** [Security Agent Implementation Plan](../SECURITY_AGENT_PLAN.md), decision 6.1 · [PRD](../../Athena%20—%20Product%20Requirements%20Document.md) §50 Non-Goals · [Milestones](../MILESTONES.md)
 
 ---
@@ -26,7 +26,7 @@ The research behind the plan shows why the line matters now. The npm campaigns a
 
 The plan's decision 6.1 must be settled before Phase 5 starts.
 
-## Decision (recommended)
+## Decision
 
 Amend §50 explicitly, rather than letting Phase 5 work erode it:
 
@@ -34,7 +34,7 @@ Amend §50 explicitly, rather than letting Phase 5 work erode it:
 2. **Runtime control happens only through executor grants.** Any enforcement, such as a Tetragon policy or a shield, is a registered executor action. It runs under a grant that a separate signer issues after a human approves it, and it is recorded in the audit chain. Nothing inline, and nothing automatic.
 3. **Cloud posture moves forward from PRD Phase 3.** It uses read-only credentials, a sandbox with an egress allowlist, and misconfiguration findings.
 
-Record the amendment by updating §50 and `docs/MILESTONES.md` when this decision is accepted. Phase 5 starts only after acceptance and after Phase 1's acceptance tests pass on the fixture estate.
+Accepted on 21 December 2026. §50 of the PRD and `docs/MILESTONES.md` (milestone M9, and the list of what is not in the plan) were updated to match. Phase 5 starts only after acceptance and after Phase 1's acceptance tests pass on the fixture estate.
 
 ## Consequences
 

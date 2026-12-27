@@ -74,38 +74,108 @@ release_identity_args() {
     RELEASE_IDENTITY_ARGS+=(--certificate-oidc-issuer "$ATHENA_RELEASE_OIDC_ISSUER")
 }
 
-release_require_tool() {
-    command -v "$1" >/dev/null 2>&1 || {
-        release_fail "'$1' is not installed; it is needed to $2. Install it, or pass --skip-verify REASON on an air-gapped host"
+# Prints why someone other than root could change a file or directory; prints nothing if only root can.
+# command -p: these checks must not themselves run a tool found on the caller's PATH.
+release_not_root_only() {
+    local path="$1" mode owner acl
+    read -r mode _ owner _ <<< "$(command -p ls -ldn "$path" 2>/dev/null)"
+    if [[ -z "$mode" ]]; then
+        echo "cannot be read"
+    elif [[ "$owner" != 0 ]]; then
+        echo "is owned by uid $owner, not root"
+    elif [[ "$mode" != l* && ( "${mode:5:1}" == w || "${mode:8:1}" == w ) ]]; then
+        echo "is writable by group or others ($mode)"
+    elif [[ "$(command -p uname -s)" == Darwin ]]; then
+        acl="$(command -p ls -lde "$path")"
+        if [[ "$acl" =~ \ allow\ [a-z_,]*(write|append|delete|add_|chown) ]]; then
+            echo "has an access control entry that allows changes"
+        fi
+    fi
+}
+
+# Checks an executable, every directory above it, and the same for each symbolic link on the way to
+# the real file. Prints the first problem.
+release_untrusted_executable() {
+    local rest="${1#/}" at="" part next link problem links=0
+    [[ "$1" == /* ]] || { echo "$1 is not an absolute path"; return; }
+    problem="$(release_not_root_only /)"
+    [[ -z "$problem" ]] || { echo "/ $problem"; return; }
+    while [[ -n "$rest" ]]; do
+        part="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        case "$part" in
+            ""|.) continue ;;
+            ..) at="${at%/*}"; continue ;;
+        esac
+        next="$at/$part"
+        problem="$(release_not_root_only "$next")"
+        [[ -z "$problem" ]] || { echo "$next $problem"; return; }
+        if [[ -L "$next" ]]; then
+            (( ++links <= 40 )) || { echo "$1 has too many symbolic links"; return; }
+            link="$(command -p readlink "$next")"
+            [[ "$link" != /* ]] || at=""
+            rest="$link${rest:+/$rest}"
+        else
+            at="$next"
+        fi
+    done
+    [[ -f "$at" && -x "$at" ]] || echo "$at is not an executable file"
+}
+
+# Sets RELEASE_TOOL to the absolute path to run. As root, a tool that another account could replace
+# is refused: it would run as root, and could approve anything.
+release_find_tool() {
+    local name="$1" problem
+    RELEASE_TOOL="$(type -P "$name")" || {
+        release_fail "'$name' is not installed; it is needed to $2. Install it, or pass --skip-verify REASON on an air-gapped host"
+        return 1
+    }
+    (( EUID == 0 )) || return 0
+    problem="$(release_untrusted_executable "$RELEASE_TOOL")"
+    [[ -z "$problem" ]] || {
+        release_fail "not running $RELEASE_TOOL as root: $problem, so another account could replace it. Install $name in a directory that only root can change; deploy/node/README.md shows how"
         return 1
     }
 }
 
+# As root, cosign must not take its trust roots from the calling user's home or environment either.
+release_run_cosign() (
+    release_find_tool cosign "check Sigstore signatures" || exit 1
+    if (( EUID == 0 )); then
+        while read -r name; do
+            case "$name" in SIGSTORE_*|TUF_*|COSIGN_*) unset "$name" ;; esac
+        done <<< "$(compgen -e)"
+        export HOME=~root
+    fi
+    "$RELEASE_TOOL" "$@"
+)
+
 release_verify_blob() {
     local file="$1" bundle="$2" tag="${3:-}"
-    release_require_tool cosign "check Sigstore signatures" || return 1
+    release_find_tool cosign "check Sigstore signatures" || return 1
     [[ -f "$file" ]] || { release_fail "$file not found"; return 1; }
     [[ -f "$bundle" ]] || {
         release_fail "signature bundle $bundle not found; download it from the same release as $file"
         return 1
     }
     release_identity_args "$tag" || return 1
-    if ! cosign verify-blob --bundle "$bundle" "${RELEASE_IDENTITY_ARGS[@]}" "$file" >/dev/null; then
+    if ! release_run_cosign verify-blob --bundle "$bundle" "${RELEASE_IDENTITY_ARGS[@]}" "$file" >/dev/null; then
         release_fail "$file is not signed by $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW (cosign verify-blob rejected it)"
         return 1
     fi
 }
 
 release_verify_image() {
-    local ref="$1" tag="$2"
-    release_require_tool cosign "check Sigstore signatures" || return 1
-    release_require_tool gh "check SLSA build provenance" || return 1
+    local ref="$1" tag="$2" gh
+    release_find_tool cosign "check Sigstore signatures" || return 1
+    release_find_tool gh "check SLSA build provenance" || return 1
+    gh="$RELEASE_TOOL"
     release_identity_args "$tag" || return 1
-    if ! cosign verify "${RELEASE_IDENTITY_ARGS[@]}" "$ref" >/dev/null; then
+    if ! release_run_cosign verify "${RELEASE_IDENTITY_ARGS[@]}" "$ref" >/dev/null; then
         release_fail "$ref is not signed by $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW at $tag (cosign verify rejected it)"
         return 1
     fi
-    if ! gh attestation verify "oci://$ref" \
+    if ! "$gh" attestation verify "oci://$ref" \
             --repo "$ATHENA_RELEASE_REPOSITORY" \
             --signer-workflow "$ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW" \
             --source-ref "refs/tags/$tag" \

@@ -17,18 +17,38 @@ const { data: intel } = await useAsyncData('shell-intel', () =>
 
 const connected = useEventStatus()
 
+const { data: fleet, refresh: refreshFleet } = await useAsyncData('shell-fleet', async () => {
+  const res = await api<{ summary?: unknown }>('nodes?status=offline').catch(() => null)
+  return parseSummary(res?.summary)
+})
+useEvents(['nodes'], refreshFleet)
+const fleetDegradation = computed(() => degradation(fleet.value ?? null))
+
+const runtime = useRuntimeConfig()
+useState<string>('node-core-url', () =>
+  import.meta.server ? nodeCoreUrl(String(runtime.nodeCoreUrl ?? '')) : '',
+)
+
 const items = computed(() => [
   { to: '/', label: 'Today', glyph: 'today' },
   { to: '/findings', label: 'Findings', glyph: 'findings', count: nav.value?.findings?.group_count },
   { to: '/assets', label: 'Assets', glyph: 'assets', count: nav.value?.coverage?.assets_total },
+  {
+    to: '/nodes', label: 'Nodes', glyph: 'nodes',
+    alert: silentNodeCount(fleet.value ?? null) || null,
+    alertLabel: 'not reporting',
+  },
   { to: '/approvals', label: 'Approvals', glyph: 'approvals' },
   { to: '/changes', label: 'Changes', glyph: 'changes' },
   { to: '/playbooks', label: 'Playbooks', glyph: 'approvals' },
   { to: '/code', label: 'Secrets & config', glyph: 'code' },
+  { to: '/ai', label: 'AI assets', glyph: 'ai' },
+  { to: '/kind-findings', label: 'Other findings', glyph: 'kinds' },
   { to: '/intel', label: 'Intelligence', glyph: 'intel' },
   { to: '/metrics', label: 'Metrics', glyph: 'metrics' },
   { to: '/reports', label: 'Reports', glyph: 'activity' },
   { to: '/activity', label: 'Activity', glyph: 'activity' },
+  { to: '/coverage', label: 'Coverage', glyph: 'assets' },
   ...(showsAdminNav(me.value)
     ? [
         { to: '/users', label: 'Users', glyph: 'users' },
@@ -119,7 +139,10 @@ async function logout() {
                     :aria-current="isActive(item.to) ? 'page' : undefined">
             <NavGlyph :name="item.glyph" />
             <span class="navlabel">{{ item.label }}</span>
-            <span v-if="item.count != null" class="navcount">{{ item.count.toLocaleString() }}</span>
+            <span v-if="item.alert" class="navalert" :title="`${item.alert} ${item.alertLabel}`">
+              {{ item.alert.toLocaleString() }}<span class="sr-only"> {{ item.alertLabel }}</span>
+            </span>
+            <span v-else-if="item.count != null" class="navcount">{{ item.count.toLocaleString() }}</span>
           </NuxtLink>
         </li>
       </ul>
@@ -155,6 +178,10 @@ async function logout() {
 
     <main id="main" class="main" tabindex="-1">
       <HaltBanner v-if="me" :can-administer="showsAdminNav(me)" :mfa-enabled="!!me.mfa_enabled" />
+      <DegradationBanner
+        v-if="me && fleetDegradation"
+        :text="fleetDegradation.text" :to="fleetDegradation.to" action="See nodes"
+      />
       <slot />
     </main>
     <CommandPalette v-model:open="paletteOpen" />
@@ -190,6 +217,9 @@ async function logout() {
 .navlabel { flex-grow: 1; }
 .navcount { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
             font-size: .72rem; color: var(--ink-muted); }
+.navalert { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .7rem;
+             font-weight: 640; color: var(--surface); background: var(--warn-ink);
+             border-radius: 9px; padding: 0 .38rem; line-height: 1.35; }
 .railfoot {
   margin-top: auto; border-top: 1px solid var(--rule); padding-top: .8rem;
   display: flex; flex-direction: column; gap: .45rem;

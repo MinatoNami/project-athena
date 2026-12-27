@@ -224,6 +224,12 @@ func (h *Helper) verify(resp Response, grant *Grant, op Operation) Response {
 		resp.Status = StatusRollbackFailed
 		return resp
 	}
+	if guard, ok := op.(slotGuard); ok {
+		if err := guard.CheckOwner(h.Store.Later(grant.GrantID)); err != nil {
+			resp.Status, resp.Reason = StatusDrifted, err.Error()
+			return resp
+		}
+	}
 	resp.Steps = append(resp.Steps, "verify")
 	verified, err := op.Verify(entry.Snapshot)
 	if err != nil || !verified {
@@ -261,6 +267,15 @@ func (h *Helper) rollback(resp Response, grant *Grant, op Operation, now time.Ti
 	case JournalCancelled:
 		resp.Status = StatusNothingApplied
 		return resp
+	}
+	if guard, ok := op.(slotGuard); ok {
+		// The journal entry stays as it was: this grant's change was not undone.
+		if err := guard.CheckOwner(h.Store.Later(grant.GrantID)); err != nil {
+			return refusal(resp, fmt.Errorf("%w; nothing was rolled back", err))
+		}
+		if err := guard.CheckRollback(entry); err != nil {
+			return refusal(resp, err)
+		}
 	}
 	return h.compensate(resp, grant, op, entry, "rollback requested by the executor")
 }

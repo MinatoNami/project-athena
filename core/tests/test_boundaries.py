@@ -457,6 +457,20 @@ def test_each_signer_caller_holds_only_its_own_secret() -> None:
         assert environment["ATHENA_SIGNER_SECRET_FILE"] == f"/run/secrets/{secret}"
 
 
+def test_the_worker_and_the_sandbox_runner_resolve_the_same_scanner_images() -> None:
+    from athena.config import Settings
+
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+    expected = {
+        f"ATHENA_{name.upper()}" for name in Settings.model_fields if name.endswith("_image")
+    }
+    for service in ("worker", "sandbox-runner"):
+        environment = compose["services"][service]["environment"]
+        images = {key: value for key, value in environment.items() if key.endswith("_IMAGE")}
+        assert images == {key: f"${{{key}:-}}" for key in expected}, service
+
+
 def test_only_the_bootstrap_step_holds_the_superuser_password() -> None:
     yaml = pytest.importorskip("yaml")
     compose = yaml.safe_load((REPO / "deploy" / "compose.yaml").read_text(encoding="utf-8"))

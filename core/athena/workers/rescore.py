@@ -67,6 +67,45 @@ def rescore_all(*, dry_run: bool = False) -> dict[str, Any]:
     return summary
 
 
+def baseline_unscored(*, limit: int = BATCH) -> dict[str, Any]:
+    from athena.investigation.verdict import Verdict
+    from athena.workers.investigate import signals_for
+
+    neutral = Verdict(signals={}, verdict="uncertain", verdict_confidence=1.0, rationale="")
+    bands: Counter[str] = Counter()
+    with session_scope() as session:
+        findings = (
+            session.execute(
+                select(Finding)
+                .where(
+                    Finding.kind == VULNERABILITY,
+                    Finding.risk_band.is_(None),
+                    Finding.investigation_id.is_(None),
+                )
+                .order_by(Finding.first_seen)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+            .scalars()
+            .all()
+        )
+        for finding in findings:
+            risk = score(signals_for(session, finding, neutral))
+            finding.risk_score = risk.value
+            finding.risk_band = str(risk.band)
+            finding.last_evaluated_at = datetime.now(UTC)
+            bands[str(risk.band)] += 1
+    summary = {"scored": sum(bands.values()), "bands": dict(bands)}
+    if summary["scored"]:
+        log.info("rescore.baseline", **summary)
+    return summary
+
+
+@handler("rescore.baseline")
+def rescore_baseline(payload: dict[str, Any]) -> dict[str, Any]:
+    return baseline_unscored(limit=int(payload.get("limit") or BATCH))
+
+
 @handler("rescore.findings")
 def rescore_findings(payload: dict[str, Any]) -> dict[str, Any]:
     return rescore_all(dry_run=bool(payload.get("dry_run")))
