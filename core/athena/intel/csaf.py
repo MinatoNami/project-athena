@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from athena.intel import cvss
 from athena.intel.authority import authority_for
-from athena.intel.ingest import upsert_advisory
+from athena.intel.ingest import in_lock_order, upsert_advisory
 from athena.intel.model import NormalisedAdvisory, NormalisedRange
 
 SOURCE = "csaf"
@@ -847,11 +847,11 @@ def ingest(session: Session, document: dict[str, Any]) -> tuple[str, dict[str, s
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise CsafError(f"malformed CSAF document: {type(exc).__name__}: {exc}"[:300]) from exc
     previous = recorded_vulnerabilities(session, parsed.source_record)
+    dropped = previous - {advisory.id for advisory in parsed.advisories}
+    retractions = [_retraction(vulnerability_id, parsed) for vulnerability_id in dropped]
     outcomes: dict[str, str] = {}
-    for advisory in parsed.advisories:
+    for advisory in in_lock_order([*parsed.advisories, *retractions]):
         outcomes[advisory.id] = upsert_advisory(session, advisory)
-    for vulnerability_id in sorted(previous - set(outcomes)):
-        outcomes[vulnerability_id] = upsert_advisory(session, _retraction(vulnerability_id, parsed))
     return parsed.source_record, outcomes
 
 

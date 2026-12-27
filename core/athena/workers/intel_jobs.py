@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
+from sqlalchemy.orm import Session
 
 from athena.audit import record
 from athena.config import get_settings
@@ -17,6 +18,7 @@ from athena.intel import csaf, csaf_integrity, csaf_ledger, eol, feeds, nvd
 from athena.intel.ingest import (
     apply_epss,
     apply_kev,
+    in_lock_order,
     record_source_result,
     upsert_advisory,
 )
@@ -31,6 +33,20 @@ from athena.queue.registry import handler
 log = structlog.get_logger(__name__)
 
 BATCH = 500
+CORRELATE_LIMIT = 5000
+
+
+def _queue_correlation(session: Session, changed: list[str]) -> None:
+    # Sorted, because two feeds queueing the same advisories in different orders deadlock on the
+    # queue's unique index.
+    for advisory_id in sorted(set(changed[:CORRELATE_LIMIT])):
+        enqueue(
+            session,
+            kind="correlate.advisory",
+            key=advisory_id,
+            payload={"vulnerability_id": advisory_id},
+            priority=4,
+        )
 
 
 @handler("intel.poll.osv")
@@ -47,7 +63,7 @@ def poll_osv(payload: dict[str, Any]) -> dict[str, Any]:
         if not pending:
             return
         with session_scope() as session:
-            for advisory in pending:
+            for advisory in in_lock_order(pending):
                 outcome = upsert_advisory(session, advisory)
                 counts[outcome] += 1
                 if outcome in ("new", "revised"):
@@ -80,14 +96,7 @@ def poll_osv(payload: dict[str, Any]) -> dict[str, Any]:
             succeeded=True,
             advisories=counts["new"],
         )
-        for advisory_id in changed[:5000]:
-            enqueue(
-                session,
-                kind="correlate.advisory",
-                key=advisory_id,
-                payload={"vulnerability_id": advisory_id},
-                priority=4,
-            )
+        _queue_correlation(session, changed)
 
     log.info(
         "intel.ingested", source="osv", ecosystem=ecosystem,
@@ -226,14 +235,7 @@ def poll_csaf(payload: dict[str, Any]) -> dict[str, Any]:
             source.last_error = (
                 f"{len(skipped)} document(s) could not be read: {skipped[0]}"
             )[:2000]
-        for advisory_id in dict.fromkeys(changed[:5000]):
-            enqueue(
-                session,
-                kind="correlate.advisory",
-                key=advisory_id,
-                payload={"vulnerability_id": advisory_id},
-                priority=4,
-            )
+        _queue_correlation(session, changed)
 
     log.info(
         "intel.ingested", source="csaf", provider=provider, documents=documents,
@@ -281,7 +283,7 @@ def poll_nvd(payload: dict[str, Any]) -> dict[str, Any]:
                     parsed, skipped_here = nvd.parse_page(page)
                     skipped += skipped_here
                     with session_scope() as session:
-                        for advisory in parsed:
+                        for advisory in in_lock_order(parsed):
                             outcome = upsert_advisory(session, advisory)
                             counts[outcome] += 1
                             if outcome in ("new", "revised"):
@@ -299,14 +301,7 @@ def poll_nvd(payload: dict[str, Any]) -> dict[str, Any]:
         )
         if error is not None and stamp:
             session.get(IntelSource, NVD_SOURCE).cursor = stamp
-        for advisory_id in dict.fromkeys(changed[:5000]):
-            enqueue(
-                session,
-                kind="correlate.advisory",
-                key=advisory_id,
-                payload={"vulnerability_id": advisory_id},
-                priority=4,
-            )
+        _queue_correlation(session, changed)
 
     log.info("intel.ingested", source=NVD_SOURCE, windows=windows, skipped=skipped,
              cursor=stamp, error=error, **counts)
