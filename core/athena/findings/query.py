@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Integer, Select, case, func, literal, or_, select, tuple_
+from sqlalchemy import Integer, Select, and_, case, func, literal, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from athena.db.models import VULNERABILITY, Asset, Component, Finding, Suppression, Vulnerability
@@ -16,7 +16,8 @@ from athena.suppression import active_predicate
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
 
-SORTS = ("risk", "spread", "recent")
+SORTS = ("risk", "level", "spread", "recent")
+LEVELS = {4: "critical", 3: "high", 2: "medium", 1: "low", 0: "unrated"}
 
 _BAND_RANK = case(
     (Finding.risk_band == "critical", 4),
@@ -37,6 +38,17 @@ _SEVERITY_RANK = case(
     (func.lower(Vulnerability.severity) == "medium", 2),
     (func.lower(Vulnerability.severity) == "low", 1),
     else_=0,
+)
+
+# How serious to call a problem. The band counts only once something was investigated: until then it
+# is a baseline that knows nothing about the device, and would call a published 8.8 minor.
+# Assessed as informational is still low, because it was looked at, not left unrated.
+_LEVEL = case(
+    (
+        and_(Finding.investigation_id.is_not(None), Finding.risk_band.is_not(None)),
+        func.greatest(_BAND_RANK, 1),
+    ),
+    else_=_SEVERITY_RANK,
 )
 
 
@@ -190,6 +202,7 @@ def _needs_attention_having() -> Any:
 _AGG = (
     Finding.group_key.label("group_key"),
     func.max(_BAND_RANK).label("worst_rank"),
+    func.max(_LEVEL).label("level_rank"),
     func.max(Finding.risk_score).label("worst_score"),
     func.count().label("instance_count"),
     func.count(Finding.investigation_id).label("investigated_count"),
@@ -240,6 +253,15 @@ def _sort_columns(sub: Any, sort: str) -> list[Any]:
     if sort == "recent":
         return [
             func.coalesce(func.extract("epoch", sub.c.published_at), 0) * -1,
+            sub.c.group_key,
+        ]
+    if sort == "level":
+        return [
+            -sub.c.malicious,
+            -sub.c.kev,
+            -sub.c.level_rank,
+            -sub.c.cvss,
+            -sub.c.epss,
             sub.c.group_key,
         ]
     return [
@@ -487,6 +509,7 @@ def _hydrate(
                 "published_at": row.published_at,
                 "worst_band": band_of.get(row.worst_rank),
                 "worst_score": row.worst_score,
+                "level": LEVELS[row.level_rank],
                 "instance_count": row.instance_count,
                 "investigated_count": row.investigated_count,
                 "instances": by_group.get(row.group_key, []),

@@ -2,14 +2,16 @@
 const props = defineProps<{ data: any }>()
 
 const vuln = computed(() => props.data.vulnerability)
+// Until something was investigated, the band is only a baseline.
+const rated = computed(() => props.data.not_yet_investigated ? null : props.data.risk_band)
 const level = computed(() => levelOf(
-  props.data.risk_band ?? publishedSeverity(vuln.value.cvss_score, vuln.value.severity),
+  rated.value ?? publishedSeverity(vuln.value.cvss_score, vuln.value.severity),
 ))
 const harm = computed(() => harmOf(vuln.value.cwe))
 const urgency = computed(() => {
   if (vuln.value.malicious) return 'This is malware, not a mistake in a real program. Act now.'
   if (vuln.value.kev) return 'Attackers are already using this. Fix it first.'
-  const by = props.data.risk_band ? 'Athena rated it for this device.' : 'That is the public rating. Athena has not checked how much it matters on this device.'
+  const by = rated.value ? 'Athena rated it for this device.' : 'That is the public rating. Athena has not checked how much it matters on this device.'
   return by
 })
 const action = computed(() => {

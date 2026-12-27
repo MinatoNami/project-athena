@@ -42,7 +42,7 @@ const view = computed<FindingsView>(() => ({
     ...(includeSuppressed.value ? ['suppressed' as const] : []),
   ],
 }))
-const params = computed(() => findingsApiParams(view.value))
+const params = computed(() => findingsApiParams(view.value, !details.value))
 
 const same = (a: FindingsView, b: FindingsView) => findingsApiParams(a) === findingsApiParams(b)
 watch(params, () => {
@@ -86,7 +86,7 @@ const listed = computed(() => {
 })
 const narrowed = computed(() => !!(query.value.trim() || facets.value.length || program.value))
 function plainLevel(g: any): Level {
-  return levelOf(g.worst_band ?? publishedSeverity(g.cvss_score, g.severity))
+  return levelOf(g.level)
 }
 function plainFix(g: any): string {
   if (g.malicious) return 'Remove it'

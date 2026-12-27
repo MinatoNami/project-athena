@@ -46,3 +46,9 @@ test('an entry is current on its own pages only', () => {
   assert.ok(!isCurrent({ to: '/ai' }, '/aircraft'))
   assert.ok(!isCurrent({ to: '/' }, '/findings'))
 })
+
+test('the plain view orders by the rating it shows, and only when sorting by seriousness', () => {
+  const view = parseFindingsQuery({})
+  assert.equal(findingsApiParams(view, true), 'limit=50&sort=level')
+  assert.equal(findingsApiParams({ ...view, sort: 'recent' }, true), 'limit=50&sort=recent')
+})

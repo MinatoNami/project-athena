@@ -64,7 +64,7 @@ def _install(session, asset, ecosystem, name, version="1.0.0"):
 
 
 def _problem(session, asset, component, cve, *, fix="2.0.0", cvss=7.5, kev=False,
-             malicious=False, band=None):
+             malicious=False, band=None, reviewed=True):
     if session.get(Vulnerability, cve) is None:
         session.add(Vulnerability(
             id=cve, summary=f"summary for {cve}", cvss_score=cvss, kev=kev,
@@ -75,6 +75,7 @@ def _problem(session, asset, component, cve, *, fix="2.0.0", cvss=7.5, kev=False
         group_key=cve, vulnerability_id=cve, asset_id=asset.id, component_id=component.id,
         state="discovered" if fix else "no_fix_available", match_method="purl_exact",
         match_confidence=0.95, fixed_version=fix, risk_band=band, advisory_revision=1,
+        investigation_id=uuid.uuid4() if band and reviewed else None,
     ))
     session.flush()
 
@@ -276,3 +277,19 @@ def test_a_fixed_problem_leaves_the_list_and_the_count(session):
     assert software(session)["problems"] == 0
     assert query_findings(session, FindingQuery()).groups == []
     assert len(query_findings(session, FindingQuery(state="resolved")).groups) == 1
+
+
+def test_a_baseline_band_does_not_replace_the_published_severity(session):
+    mac = _device(session)
+    pkg = _install(session, mac, "pypi", "sw-base")
+    _problem(session, mac, pkg, "CVE-BASE-1", cvss=8.8, band="low", reviewed=False)
+    _problem(session, mac, pkg, "CVE-BASE-2", cvss=4.6, band="medium", reviewed=False)
+
+    assert software(session)["levels"]["high"] == 1
+    page = query_findings(session, FindingQuery(sort="level"))
+    assert [(g["group_key"], g["level"]) for g in page.groups] == [
+        ("CVE-BASE-1", "high"), ("CVE-BASE-2", "medium"),
+    ]
+    first = query_findings(session, FindingQuery(sort="level", limit=1))
+    rest = query_findings(session, FindingQuery(sort="level", limit=1, cursor=first.next_cursor))
+    assert [g["group_key"] for g in rest.groups] == ["CVE-BASE-2"]

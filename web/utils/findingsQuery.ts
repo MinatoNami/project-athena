@@ -63,8 +63,10 @@ export function findingsRouteQuery(view: FindingsView): Record<string, string> {
   return out
 }
 
-export function findingsApiParams(view: FindingsView): string {
-  const parts = ['limit=50', `sort=${view.sort}`, ...view.include.map(k => `include_${k}=true`)]
+/** `plain` orders by the rating the plain view shows, not by risk score. */
+export function findingsApiParams(view: FindingsView, plain = false): string {
+  const sort = plain && view.sort === 'risk' ? 'level' : view.sort
+  const parts = ['limit=50', `sort=${sort}`, ...view.include.map(k => `include_${k}=true`)]
   if (view.q.trim()) parts.push(`q=${encodeURIComponent(view.q.trim())}`)
   if (view.program) parts.push(`program=${encodeURIComponent(view.program)}`)
   for (const id of view.facets) if (FACET_PARAM[id]) parts.push(FACET_PARAM[id])

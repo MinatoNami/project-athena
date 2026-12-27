@@ -20,8 +20,8 @@ from athena.db.models import (
     Vulnerability,
 )
 from athena.findings.query import (
-    _BAND_RANK,
-    _SEVERITY_RANK,
+    _LEVEL,
+    LEVELS,
     FindingQuery,
     _base,
     _is_new,
@@ -32,14 +32,8 @@ from athena.intel.osv import DISTRO_OF, ECOSYSTEM_MAP
 from athena.versions.compare import UncomparableVersions, UnknownEcosystem, compare
 
 STATUSES = ("needs_update", "no_fix", "set_aside", "clear", "not_checked")
-LEVELS = {4: "critical", 3: "high", 2: "medium", 1: "low", 0: "unrated"}
 DEFAULT_PROGRAMS = 50
 HISTORY_DAYS = 14
-
-# A finding assessed as informational still counts as low: it was looked at, not left unrated.
-_LEVEL = case(
-    (Finding.risk_band.is_not(None), func.greatest(_BAND_RANK, 1)), else_=_SEVERITY_RANK
-)
 
 
 def _covered(session: Session) -> tuple[set[str], set[tuple[str, str]]]:

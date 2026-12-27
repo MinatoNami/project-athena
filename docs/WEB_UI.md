@@ -149,6 +149,8 @@ Global chrome: `⌘K` command palette, persistent patrol indicator, and an appro
 
 **Patterns borrowed from other products:** one overall status first (Kaspersky, Microsoft Defender), fixes grouped by the update that clears them with the gain shown up front (Snyk, Defender), one button per recommendation, and items set aside kept out of the way but one click from view. There is deliberately no single security score: with most software unchecked it would look better than the facts.
 
+**The simple view shows the published rating until something was investigated.** Every finding gets a baseline score within minutes, but it knows nothing about the device and would call a published 8.8 minor. Technical details still show it. The simple list sorts by the rating it shows (`sort=level`).
+
 **Home says when nothing is running.** The lists of known problems are tried hourly, so if none was tried for three hours, a step says automatic checks are not running.
 
 **A program nothing was checked against is never shown as fine.** "No known problems" needs a feed for that program's ecosystem that has succeeded at least once, on every device it runs on. Everything else is grey and counted as "not checked". The sentence only turns green when nothing is left unchecked.
