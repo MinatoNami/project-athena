@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -9,7 +10,7 @@ from sqlalchemy import func, select
 
 from athena.audit import record
 from athena.db.base import session_scope
-from athena.db.models import Asset, AssetEdge, Node, NodeTask
+from athena.db.models import Asset, AssetEdge, Node, NodeTask, ScanRun
 from athena.inventory.classify import derive
 from athena.inventory.identity import AssetKind, IdentityError, identity_for
 from athena.inventory.purl import build_purl
@@ -22,6 +23,7 @@ from athena.inventory.service import (
     start_scan,
 )
 from athena.nodes import host_state
+from athena.nodes.fleet import INGEST_KIND, NODES_TOPIC, has_active_node
 from athena.nodes.protocol import EVIDENCE_CAPABILITY
 from athena.queue import enqueue, publish
 from athena.queue.registry import handler
@@ -35,7 +37,7 @@ PACKAGE_ECOSYSTEM = {
 }
 
 
-@handler("ingest.node_observation")
+@handler(INGEST_KIND)
 def ingest(payload: dict[str, Any]) -> dict[str, Any]:
     task_id = payload["task_id"]
 
@@ -61,18 +63,28 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
                 "node.ingest_capability_mismatch",
                 assigned=capability, reported=reported, task=str(task.id),
             )
+            publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
             return {"status": "skipped", "reason": "result capability differs from the task"}
         data = task.result.get("data")
 
         session.execute(
             select(func.pg_advisory_xact_lock(func.hashtextextended(f"{asset.id}:{capability}", 0)))
         )
-        if capability != "list_auth_events" and _newer_observation_applied(
-            session, task=task, asset=asset
-        ):
+        newer_run = (
+            _newer_applied_run(session, task=task, asset=asset)
+            if capability != "list_auth_events"
+            else None
+        )
+        if newer_run is not None:
+            # That run covers this result too, so the collector is not reported as failed.
+            task.scan_run_id = newer_run
+            publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
             log.info("node.ingest_stale", capability=capability, task=str(task.id))
             return {"status": "skipped", "reason": "a newer observation was already applied"}
 
+        # The asset before the audit chain, which applying a result may write to: enrolment and
+        # revocation take them in that order.
+        session.refresh(asset, with_for_update={"key_share": True})
         run = start_scan(
             session,
             asset=asset,
@@ -90,6 +102,8 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             finish_scan(
                 session, run, status="failed", error=f"{type(exc).__name__}: {exc}"[:500]
             )
+            task.scan_run_id = run.id
+            publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
             log.warning("node.ingest_failed", capability=capability, error=str(exc))
             return {"status": "failed", "capability": capability}
 
@@ -99,6 +113,11 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             error=None if complete else "incomplete observation; previous state kept",
         )
         task.scan_run_id = run.id
+        if asset.tombstoned_at is not None and has_active_node(session, asset.id):
+            # Revoking one of a host's nodes used to hide the host while another still reported.
+            # A late result from the last, revoked node does not bring it back.
+            asset.tombstoned_at = None
+            stats = {**stats, "asset_restored": True}
 
         record(
             session,
@@ -108,6 +127,7 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
             detail={"capability": capability, **stats},
         )
         publish(session, topic="assets", subject_id=str(asset.id))
+        publish(session, topic=NODES_TOPIC, subject_id=str(node.id))
         if capability == "list_packages":
             enqueue(
                 session,
@@ -119,6 +139,13 @@ def ingest(payload: dict[str, Any]) -> dict[str, Any]:
 
     log.info("node.ingested", capability=capability, asset=str(node.asset_id), **stats)
     return {"status": "succeeded", "capability": capability, **stats}
+
+
+def announce_abandoned(session, payload: dict[str, Any]) -> None:
+    """The job ran out of attempts, so the collector now counts as failed."""
+    task = session.get(NodeTask, payload["task_id"])
+    if task is not None:
+        publish(session, topic=NODES_TOPIC, subject_id=str(task.node_id))
 
 
 def _evidence_result(session, task: NodeTask) -> dict[str, Any]:
@@ -142,19 +169,22 @@ def sweep_evidence_requests(payload: dict[str, Any]) -> dict[str, Any]:
         return {"status": "succeeded", **sweep(session)}
 
 
-def _newer_observation_applied(session, *, task: NodeTask, asset: Asset) -> bool:
-    newer = session.execute(
-        select(NodeTask.id)
+def _newer_applied_run(session, *, task: NodeTask, asset: Asset) -> uuid.UUID | None:
+    """The run of a later-issued task that reached the inventory. Failed runs are linked to
+    their task as well, but they changed nothing."""
+    return session.execute(
+        select(NodeTask.scan_run_id)
         .join(Node, Node.id == NodeTask.node_id)
+        .join(ScanRun, ScanRun.id == NodeTask.scan_run_id)
         .where(
             Node.asset_id == asset.id,
             NodeTask.capability == task.capability,
-            NodeTask.scan_run_id.is_not(None),
+            ScanRun.status != "failed",
             NodeTask.issued_at > task.issued_at,
         )
+        .order_by(NodeTask.issued_at.desc())
         .limit(1)
-    ).first()
-    return newer is not None
+    ).scalar_one_or_none()
 
 
 def _apply(

@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     single_use_credential_ttl_hours: int = 72
     auth_rate_limit_attempts: int = Field(default=20, ge=1)
     auth_rate_limit_window_seconds: int = Field(default=300, ge=1)
+    node_enrol_rate_limit_attempts: int = Field(default=30, ge=1)
+    node_enrol_rate_limit_window_seconds: int = Field(default=300, ge=1)
     trusted_proxies: str = ""
 
     worker_concurrency: int = 4
@@ -102,6 +104,11 @@ class Settings(BaseSettings):
     sandbox_runner_max_concurrency: int = Field(default=8, ge=1, le=64)
 
     node_integrity_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_INTEGRITY_PATHS))
+    node_late_after_seconds: int = Field(default=120, ge=30, le=86_400)
+    node_offline_after_seconds: int = Field(default=900, ge=60, le=7 * 86_400)
+    node_collector_stale_after_hours: int = Field(default=12, ge=1, le=24 * 30)
+    node_alert_after_seconds: int = Field(default=86_400, ge=60, le=30 * 86_400)
+    ops_metrics_enabled: bool = True
 
     @field_validator("node_integrity_paths")
     @classmethod

@@ -58,10 +58,62 @@ const { data: view, refresh: refreshView, status } = await useAsyncData(
   () => api<any>(`nodes/${nodeId}/${hostTabPath(tab.value)}?${query.value}`),
   { watch: [tab, query] },
 )
+const { data: fleet, refresh: refreshFleet } = await useAsyncData(`node-${nodeId}-fleet`, async () => {
+  const res = await api<{ nodes: any[] }>('nodes').catch(() => null)
+  return res?.nodes?.find(n => n.id === nodeId) ?? null
+})
+const { data: tasks, refresh: refreshTasks } = await useAsyncData(`node-${nodeId}-tasks`, async () => {
+  const res = await api<{ tasks: any[] }>(`nodes/${nodeId}/tasks?limit=20`).catch(() => null)
+  return res?.tasks ?? null
+})
 useEvents(['assets'], () => {
   refreshSummary()
   refreshView()
 })
+useEvents(['nodes'], () => {
+  refreshSummary()
+  refreshFleet()
+  refreshTasks()
+})
+
+const nodeStatus = computed<string>(() => fleet.value?.status ?? summary.value?.node?.status ?? '')
+const collectors = computed(() => collectorRows(fleet.value?.collection))
+const isAdmin = computed(() => canAdministerNodes(me.value))
+const nowMs = ref(Date.now())
+onMounted(() => {
+  const t = setInterval(() => { nowMs.value = Date.now() }, 30_000)
+  onBeforeUnmount(() => clearInterval(t))
+})
+
+const narrowing = ref(false)
+const narrowAction = useStepUpAction()
+const narrowNote = ref<string | null>(null)
+async function narrow() {
+  narrowNote.value = null
+  const ok = await narrowAction.perform('Narrowing the read scope', async () => {
+    await api(`nodes/${nodeId}/user-paths`, { method: 'DELETE' })
+  })
+  if (ok) afterNarrow()
+}
+async function confirmNarrow() {
+  if (await narrowAction.confirm()) afterNarrow()
+}
+function afterNarrow() {
+  narrowing.value = false
+  narrowNote.value = 'Read scope narrowed. The agent stops reading per-user files on its next task. Recorded in Activity.'
+  refreshSummary()
+  refreshFleet()
+}
+function cancelNarrow() {
+  narrowing.value = false
+  narrowAction.cancel()
+}
+
+function onNodeChanged() {
+  refreshSummary()
+  refreshFleet()
+  refreshTasks()
+}
 
 const items = computed<any[]>(() => view.value?.items ?? [])
 const total = computed(() => view.value?.total ?? 0)
@@ -176,24 +228,92 @@ function when(at: string | null | undefined) {
           <UntrustedText :text="[summary.node.platform, summary.node.arch].filter(Boolean).join(' / ') || 'platform unknown'" />
           · agent <UntrustedText :text="summary.node.agent_version || 'unknown'" />
           · last seen {{ when(summary.node.last_seen_at) }}
-          <template v-if="summary.node.revoked"> · <strong class="bad">revoked</strong></template>
-          <template v-else-if="summary.node.offline"> · <strong class="warn">offline</strong></template>
+          · <strong :class="statusTone(nodeStatus) || 'quiet'">{{ statusLabel(nodeStatus) }}</strong>
+          <template v-if="fleet?.agent_version_behind"> · <span class="tag warn">agent behind</span></template>
         </p>
       </div>
       <div class="actions">
+        <NodeActions :node-id="nodeId" :display-name="summary.node.display_name"
+                     :revoked="nodeStatus === 'revoked'" @changed="onNodeChanged" />
         <NuxtLink v-if="summary.node.asset_id" :to="`/assets/${summary.node.asset_id}`" class="btn">
           Asset
         </NuxtLink>
       </div>
     </div>
 
-    <p v-if="summary.node.user_paths?.length" class="scope">
-      Opted in to read {{ summary.node.user_paths.length }} per-user
-      {{ summary.node.user_paths.length === 1 ? 'file' : 'files' }}, recorded at enrolment:
-      <template v-for="(path, i) in summary.node.user_paths" :key="path">
-        <code><UntrustedText :text="path" /></code><template v-if="i < summary.node.user_paths.length - 1">, </template>
+    <section class="scope" aria-label="Read scope">
+      <template v-if="summary.node.user_paths?.length">
+        Opted in to read {{ summary.node.user_paths.length }} per-user
+        {{ summary.node.user_paths.length === 1 ? 'file' : 'files' }}, recorded at enrolment:
+        <template v-for="(path, i) in summary.node.user_paths" :key="path">
+          <code><UntrustedText :text="path" /></code><template v-if="i < summary.node.user_paths.length - 1">, </template>
+        </template>
+        <button v-if="isAdmin && !narrowing && nodeStatus !== 'revoked'" class="btn small" @click="narrowing = true">Stop reading these</button>
       </template>
-    </p>
+      <template v-else>
+        <span>
+          Read scope: system paths only. No per-user files are opted in; widening it means enrolling
+          the host again with a new token and <code>--user-path</code>.
+        </span>
+      </template>
+      <div v-if="narrowing" class="narrow">
+        <p class="muted small">
+          Core stops asking for these files and forgets the list. Reading them again means enrolling
+          the host again with a new token and <code>--user-path</code>.
+        </p>
+        <div v-if="!narrowAction.confirming.value" class="narrowacts">
+          <button class="btn small primary" :disabled="narrowAction.busy.value" @click="narrow">Narrow read scope</button>
+          <button class="btn small" @click="cancelNarrow">Cancel</button>
+        </div>
+        <StepUpPrompt
+          v-else v-model:password="narrowAction.password.value" v-model:totp-code="narrowAction.totpCode.value"
+          :busy="narrowAction.busy.value" :mfa-enabled="!!me?.mfa_enabled" action="narrow this node's read scope"
+          @confirm="confirmNarrow" @cancel="cancelNarrow"
+        />
+      </div>
+      <p v-if="narrowAction.failed.value" class="err small" role="alert">{{ narrowAction.failed.value }}</p>
+      <p v-if="narrowNote" class="note small" role="status">{{ narrowNote }}</p>
+    </section>
+
+    <div class="fleetpanels">
+      <section class="card panel" aria-labelledby="collectors-title">
+        <h2 id="collectors-title">Collectors
+          <span v-if="fleet?.collection" class="muted small">{{ collectorsLabel(fleet.collection) }} fresh</span>
+        </h2>
+        <p v-if="!fleet" class="muted small">Collection health could not be loaded.</p>
+        <p v-else-if="!fleet.collection" class="muted small">Not tracked for a revoked node.</p>
+        <table v-else-if="collectors.length">
+          <thead><tr><th>collector</th><th>outcome</th><th>last completed</th><th>detail</th></tr></thead>
+          <tbody>
+            <tr v-for="c in collectors" :key="c.capability">
+              <td class="mono"><UntrustedText :text="c.capability" /></td>
+              <td><span :class="collectorStateTone(c.state) || 'quiet'">{{ collectorStateLabel(c.state) }}</span></td>
+              <td class="muted" :title="c.completed_at || ''">{{ relativeAge(c.completed_at, nowMs) }}</td>
+              <td class="mono small"><UntrustedText :text="c.error || ''" /></td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="muted small">The node has not declared any collectors.</p>
+      </section>
+
+      <section class="card panel" aria-labelledby="tasks-title">
+        <h2 id="tasks-title">Recent tasks</h2>
+        <p v-if="tasks === null" class="muted small">Task history could not be loaded.</p>
+        <table v-else-if="tasks?.length">
+          <thead><tr><th>task</th><th>state</th><th>issued</th><th>completed</th><th>error</th></tr></thead>
+          <tbody>
+            <tr v-for="t in tasks" :key="t.id">
+              <td class="mono"><UntrustedText :text="t.capability" /></td>
+              <td><span :class="taskStateTone(t.state) || 'quiet'">{{ taskStateLabel(t.state) }}</span></td>
+              <td class="muted" :title="t.issued_at || ''">{{ relativeAge(t.issued_at, nowMs) }}</td>
+              <td class="muted" :title="t.completed_at || ''">{{ t.completed_at ? relativeAge(t.completed_at, nowMs) : '—' }}</td>
+              <td class="mono small"><UntrustedText :text="t.error || ''" /></td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="muted small">No task has been issued to this node yet.</p>
+      </section>
+    </div>
 
     <div class="tiles">
       <StatTile label="Processes" :value="summary.collections.processes ? summary.counts.processes : null" hint="never collected" />
@@ -415,5 +535,18 @@ td.mono { word-break: break-all; }
          margin-top: .6rem; font-size: .76rem; }
 .warn { color: var(--warn-ink); }
 .bad { color: var(--crit); }
-.scope { font-size: .76rem; color: var(--ink-2); margin: 0 0 .8rem; }
+.scope { font-size: .76rem; color: var(--ink-2); margin: 0 0 .8rem; display: flex; flex-wrap: wrap;
+         align-items: center; gap: .35rem; }
+.scope .btn.small, .narrowacts .btn.small { font-size: .72rem; padding: .15rem .45rem; }
+.narrow { flex-basis: 100%; display: flex; flex-direction: column; gap: .4rem; max-width: 34rem; }
+.narrowacts { display: flex; gap: .4rem; }
+.note { color: var(--good-ink); margin: 0; flex-basis: 100%; }
+.err { color: var(--crit); margin: 0; flex-basis: 100%; }
+.quiet { color: var(--ink-muted); }
+.good { color: var(--good-ink); }
+.fleetpanels { display: grid; grid-template-columns: repeat(auto-fit, minmax(26rem, 1fr)); gap: 1rem;
+               margin-bottom: 1rem; }
+.panel { margin: 0; padding: .7rem .85rem .75rem; min-width: 0; }
+.panel h2 { margin: 0 0 .5rem; font-size: .9rem; font-weight: 620; display: flex; gap: .5rem;
+            align-items: baseline; }
 </style>
