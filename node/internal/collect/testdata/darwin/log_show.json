@@ -1,0 +1,79 @@
+[
+  {
+    "timestamp": "2026-12-20 10:32:03.802975+0800",
+    "machTimestamp": 23675290245726,
+    "threadID": 26438293,
+    "processID": 499,
+    "processImagePath": "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices/authd.xpc/Contents/MacOS/authd",
+    "eventMessage": "UID 0 authenticated as user alice (UID 501) for right 'system.login.screensaver'",
+    "eventType": "logEvent",
+    "messageType": "Default",
+    "subsystem": "com.apple.Authorization",
+    "category": "authd",
+    "userID": 0
+  },
+  {
+    "timestamp": "2026-12-20 21:54:17.568012+0800",
+    "machTimestamp": 24657697691286,
+    "threadID": 27368646,
+    "processID": 499,
+    "processImagePath": "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices/authd.xpc/Contents/MacOS/authd",
+    "eventMessage": "UID 0 authenticated as user alice (UID 501) for right 'system.login.screensaver'",
+    "eventType": "logEvent",
+    "messageType": "Default",
+    "subsystem": "com.apple.Authorization",
+    "category": "authd",
+    "userID": 0
+  },
+  {
+    "timestamp": "2026-12-20 10:32:03.802975+0800",
+    "machTimestamp": 23675290246726,
+    "threadID": 90001,
+    "processID": 4711,
+    "processImagePath": "/usr/sbin/sshd-session",
+    "eventMessage": "Failed password for invalid user admin from 203.0.113.7 port 50122 ssh2",
+    "eventType": "logEvent",
+    "messageType": "Default",
+    "subsystem": "",
+    "category": "",
+    "userID": 0
+  },
+  {
+    "timestamp": "2026-12-20 10:32:03.802975+0800",
+    "machTimestamp": 23675290247726,
+    "threadID": 90002,
+    "processID": 4712,
+    "processImagePath": "/usr/sbin/sshd-session",
+    "eventMessage": "Accepted publickey for alice from 198.51.100.4 port 51515 ssh2: ED25519 SHA256:AAAA",
+    "eventType": "logEvent",
+    "messageType": "Default",
+    "subsystem": "",
+    "category": "",
+    "userID": 0
+  },
+  {
+    "timestamp": "2026-12-20 10:32:03.802975+0800",
+    "machTimestamp": 23675290248726,
+    "threadID": 90003,
+    "processID": 4713,
+    "processImagePath": "/usr/bin/sudo",
+    "eventMessage": "   alice : TTY=ttys001 ; PWD=/Users/alice ; USER=root ; COMMAND=/usr/bin/true",
+    "eventType": "logEvent",
+    "messageType": "Default",
+    "subsystem": "",
+    "category": "",
+    "userID": 0
+  },
+  {
+    "timestamp": "2026-12-20 10:32:03.802975+0800",
+    "eventType": "activityCreateEvent",
+    "eventMessage": "",
+    "processImagePath": "/usr/libexec/authd"
+  },
+  {
+    "timestamp": "not a time",
+    "eventType": "logEvent",
+    "eventMessage": "x",
+    "processImagePath": "/usr/bin/su"
+  }
+]

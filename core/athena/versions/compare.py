@@ -20,9 +20,9 @@ def _generic(a: str, b: str) -> int:
 
     def key(value: str):
         return [
-            (0, int(part)) if part.isdigit() else (1, part)
+            (0, int(run)) if run.isdigit() else (1, run)
             for part in re.split(r"[._\-+~]", value.strip().lstrip("vV"))
-            if part
+            for run in re.findall(r"\d+|\D+", part)
         ]
 
     ka, kb = key(a), key(b)

@@ -28,6 +28,7 @@ const PAGES: Item[] = [
   { id: 'p-findings', group: 'Go to', label: 'Findings', run: go('/findings') },
   { id: 'p-assets', group: 'Go to', label: 'Assets', run: go('/assets') },
   { id: 'p-code', group: 'Go to', label: 'Secrets & config', run: go('/code') },
+  { id: 'p-ai', group: 'Go to', label: 'AI assets', run: go('/ai') },
   { id: 'p-intel', group: 'Go to', label: 'Intelligence', hint: 'feed health', run: go('/intel') },
   { id: 'p-classify', group: 'Go to', label: 'Classify assets', run: go('/assets/classify') },
   { id: 'p-metrics', group: 'Go to', label: 'Metrics', run: go('/metrics') },

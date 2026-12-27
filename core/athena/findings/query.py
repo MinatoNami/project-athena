@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import Integer, Select, case, func, literal, or_, select, tuple_
 from sqlalchemy.orm import Session
 
-from athena.db.models import Asset, Component, Finding, Suppression, Vulnerability
+from athena.db.models import VULNERABILITY, Asset, Component, Finding, Suppression, Vulnerability
 from athena.risk import deadline, ssvc
 from athena.suppression import active_predicate
 
@@ -99,6 +99,7 @@ def _base(query: FindingQuery) -> Select:
         select(Finding, Vulnerability, Asset)
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
         .join(Asset, Asset.id == Finding.asset_id)
+        .where(Finding.kind == VULNERABILITY)
     )
     if query.state:
         stmt = stmt.where(Finding.state == query.state)
@@ -326,6 +327,7 @@ def query_findings(session: Session, query: FindingQuery) -> Page:
         .select_from(Finding)
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
         .where(
+            Finding.kind == VULNERABILITY,
             _suppressed_exists(),
             Vulnerability.withdrawn_at.is_(None),
             Finding.state != "unmatched",
@@ -337,14 +339,23 @@ def query_findings(session: Session, query: FindingQuery) -> Page:
         .select_from(Finding)
         .join(Asset, Asset.id == Finding.asset_id)
         .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
-        .where(~_is_new(), Vulnerability.withdrawn_at.is_(None), Finding.state != "unmatched")
+        .where(
+            Finding.kind == VULNERABILITY,
+            ~_is_new(),
+            Vulnerability.withdrawn_at.is_(None),
+            Finding.state != "unmatched",
+        )
     ).scalar_one()
 
     unbaselined = session.execute(
         select(func.count(func.distinct(Asset.id)))
         .select_from(Asset)
         .join(Finding, Finding.asset_id == Asset.id)
-        .where(Asset.baseline_at.is_(None), Asset.tombstoned_at.is_(None))
+        .where(
+            Finding.kind == VULNERABILITY,
+            Asset.baseline_at.is_(None),
+            Asset.tombstoned_at.is_(None),
+        )
     ).scalar_one()
 
     facets = {

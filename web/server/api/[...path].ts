@@ -14,10 +14,19 @@ export default defineEventHandler(async (event) => {
     return { detail: refusal }
   }
 
-  const path = getRouterParam(event, 'path') || ''
+  const path = safeProxyPath(getRouterParam(event, 'path') || '')
+  if (path === null) {
+    setResponseStatus(event, 404)
+    return { detail: 'Not found' }
+  }
   const target = `${config.athenaApiUrl}/api/v1/${path}${getRequestURL(event).search}`
 
   const cookie = getHeader(event, 'cookie')
+  const client = clientAddress({
+    peer: event.node.req.socket?.remoteAddress,
+    forwardedFor: getHeader(event, 'x-forwarded-for'),
+    trusted: trustedProxiesFor(config.trustedProxies),
+  })
   const idempotencyKey = getHeader(event, 'idempotency-key')
   const body =
     method === 'GET' || method === 'HEAD'
@@ -26,11 +35,12 @@ export default defineEventHandler(async (event) => {
 
   const response = await fetch(target, {
     method,
-    headers: {
-      'content-type': getHeader(event, 'content-type') || 'application/json',
-      ...(cookie ? { cookie } : {}),
-      ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
-    },
+    headers: upstreamHeaders({
+      contentType: getHeader(event, 'content-type'),
+      cookie,
+      idempotencyKey,
+      clientIp: client,
+    }),
     body,
     redirect: 'manual',
   })

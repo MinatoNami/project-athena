@@ -1,6 +1,6 @@
 # Athena as a general security agent: implementation plan
 
-**Status:** Draft · **Version:** 0.3 · **Date:** 28 November 2026
+**Status:** Draft · **Version:** 0.4 · **Date:** 21 December 2026
 **Related:** [Research, Nov 2026](RESEARCH_2026-11.md) · [PRD](../Athena%20—%20Product%20Requirements%20Document.md) · [Technical Design](TECHNICAL_DESIGN.md) · [Milestones](MILESTONES.md)
 
 ---
@@ -113,7 +113,7 @@ Extension patterns used below:
   - A replayed key returns the original response.
   - Break-glass writes an audit entry.
 - **Done when:** two users with different roles exist, and one cannot approve their own request.
-- **Status, 28 November 2026:** **Partial.** Route roles and step-up are done: 9c6e747, a3ba2f9, 5ed85db, ce4b85c, 48afb8b, a2f790f. TOTP (b7d200d), break-glass (7d07b91), user management (e0ace1f, cf23d01) and BFF CSRF protection (f3bce6c) have landed. `Idempotency-Key` replay landed in 2cc4556, 90bd1f9 and 1bf6189. An independent review then led to five fixes: a TOTP failure lockout (49a9c7c), ASCII-only codes (5733e89), a last-admin guard (1f5c5ba), invite expiry (282a419) and a safe 0021 downgrade (6957176). A second review hardened these paths. `Idempotency-Key` now reserves the key before the handler runs, so an overlapping or post-crash retry gets 409 and never re-executes; credential-bearing responses (invite, MFA enrolment, enrol tokens) are never stored; the query string is part of the fingerprint; and human node mutations replay while agent endpoints stay outside. MFA checks and login take the account's row lock before the lockout count and the password check. Open: the self-approval check, which needs the approvals of 1.1, and IP-level rate limiting in front of login.
+- **Status, 28 November 2026:** **Partial.** Route roles and step-up are done: 9c6e747, a3ba2f9, 5ed85db, ce4b85c, 48afb8b, a2f790f. TOTP (b7d200d), break-glass (7d07b91), user management (e0ace1f, cf23d01) and BFF CSRF protection (f3bce6c) have landed. `Idempotency-Key` replay landed in 2cc4556, 90bd1f9 and 1bf6189. An independent review then led to five fixes: a TOTP failure lockout (49a9c7c), ASCII-only codes (5733e89), a last-admin guard (1f5c5ba), invite expiry (282a419) and a safe 0021 downgrade (6957176). A second review hardened these paths. `Idempotency-Key` now reserves the key before the handler runs, so an overlapping or post-crash retry gets 409 and never re-executes; credential-bearing responses (invite, MFA enrolment, enrol tokens) are never stored; the query string is part of the fingerprint; and human node mutations replay while agent endpoints stay outside. MFA checks and login take the account's row lock before the lockout count and the password check. IP-level rate limiting landed on 21 December 2026 (0aec995, 0c553bf): login, bootstrap, step-up and MFA confirmation share a per-address sliding window that answers 429 with `Retry-After`, audits each trip once, and trusts forwarded addresses only from `ATHENA_TRUSTED_PROXIES`; the BFF always sends the client address it observed. The limiter is in-process, so each additional API process gets its own budget. Open: the self-approval check lands with 1.1 on the Phase 1 branch; the signer already refuses self-approval (7f54d0b).
 
 **0.2 Allowlist the jobs API.**
 
@@ -127,10 +127,10 @@ Extension patterns used below:
 - **Build:**
   - Give each service its own role: migrate (owner), api, worker, scheduler, signer and executor. Only migrate can alter tables or triggers, and every role gets only the DML it needs. `audit_event` is append-only for all of them: SELECT and INSERT, never UPDATE, DELETE or TRUNCATE. SELECT is required because `record()` reads the chain head (`core/athena/audit/chain.py:44`) and the audit routes and `verify_chain()` read the table (`core/athena/api/routers/audit.py`). Roles that only append, such as the executor, may instead get a narrow `SECURITY DEFINER` append function with no direct table access.
   - Create the roles in the migrate step or `deploy/deploy.sh`, not a Postgres init script, because init scripts run only on an empty volume.
-  - On existing installs the conditional grants in `core/athena/db/migrations/versions/0003_executor_role.py` already ran as no-ops, and 0003 grants only SELECT on `job` and INSERT on `audit_event` anyway. So migration `0022_roles_and_grants` re-grants explicitly, including SELECT and UPDATE on the new grants table.
+  - On existing installs the conditional grants in `core/athena/db/migrations/versions/0003_executor_role.py` already ran as no-ops, and 0003 grants only SELECT on `job` and INSERT on `audit_event` anyway. So migration `0024_roles_and_grants` re-grants explicitly, including SELECT and UPDATE on the new grants table.
 - **Touch:** `deploy/compose.yaml` (per-service credentials), `deploy/scripts/gen-secrets.sh`, and `athena doctor` failing when a role is missing.
 - **Tests:** connecting as each role, forbidden statements fail; for example, api cannot `DROP TRIGGER`, and the executor cannot write `finding`. Under the deployed roles, audit appends succeed, `GET /audit` and `GET /audit/verify` pass, and `UPDATE` and `DELETE` on `audit_event` are denied.
-- **Status, 28 November 2026:** **Not started.** Core still connects as the Postgres superuser.
+- **Status, 21 December 2026:** **Partial:** 2c0f94d, fbe4698, 807588d, ccd3abb. Migration 0024 creates NOLOGIN roles for api, worker, scheduler, signer and executor and grants a fixed matrix derived from what each service's code writes; `audit_event` is SELECT and INSERT only for every role. Later migrations grant their own tables, and a test fails on any table no service is granted. The egress proxy has its own role limited to the sandbox tables, and no master or node signing key. `athena migrate` turns on each role's login from its password file using a SCRAM verifier, compose gives every service its own credentials, and `athena doctor` fails when a role is missing or a service connects as a superuser. The 0.4 signer role and grants arrived with 51fbb05. Since 21 December 2026, migrate connects as a dedicated non-superuser `athena_migrate` owner created once by `athena db-bootstrap`, the only step that uses the superuser, and `athena doctor` reports a superuser migrate (94341fe). Open: nothing.
 
 **0.4 A signer service and grants.**
 
@@ -145,7 +145,7 @@ Extension patterns used below:
   - The signer signs the canonical JSON that `GrantVerifier` checks.
 - **Touch:** a new service in `deploy/compose.yaml`; the grants and `change_record` tables in migration 0022.
 - **Tests:** a sign and verify round trip; refusal of expired, replayed, wrong-target, wrong-key and dry-run-mismatched grants; the signer refuses an approval row inserted directly into the database without a valid approver-signed proof; a signer acceptance test connects as the api role, writes approval, session and `step_up_at` state however it likes, and confirms no grant is issued; proofs bound to a different action, target, parameters or dry-run digest are refused; submitting one assertion repeatedly or concurrently yields at most one grant; an expired challenge yields none; a recurring identical action needs a new challenge; enrolment succeeds from an empty credential table through the host-local command, is rejected through the api role, and needs an existing admin proof once a credential exists.
-- **Status, 28 November 2026:** **Not started.** No service loads the grant private key yet.
+- **Status, 21 December 2026:** **Done:** 51fbb05, 7f54d0b, 2f9130a, 217e171, 67a4f52. The signer runs as its own service and is the only holder of the grant and mandate private keys. It issues a grant only for a WebAuthn assertion over its own single-use challenge, bound to the change record's dry-run hash, and refuses self-approval and a halted system. Callers authenticate with per-caller HMAC secrets and reach only their own endpoints. Mandates are checked against their finding and policy before signing and stored append-only. Grants can be revoked through `POST /api/v1/grants/{id}/revoke`. Open: attestation formats other than `none`.
 
 **0.5 Executor skeleton.**
 
@@ -159,7 +159,7 @@ Extension patterns used below:
   - A new `executor/tests/` suite.
   - A cross-implementation test in `core/tests/`, with the executor package installed as a test dependency, that hashes the same records both ways and requires identical chains.
 - **Done when:** on a database migrated through Phase 0 only (no 0024), a `noop` change record is created, approved with a signer-verified assertion, granted and run end to end with audit entries, `GET /audit/verify` passes, and the executor still imports without core.
-- **Status, 28 November 2026:** **Partial.** The action registry, plan-hash runner and stricter grant checks (1684834), the audit writer that extends core's chain (8cbdb05) and the parity test in CI (332e211) exist. Open: grant claiming and database wiring; `main.py` still idles.
+- **Status, 21 December 2026:** **Done:** fc4c240, 73161d7, 279e710, 3fd319a, 1266401. `main.py` runs the executor service: it polls issued grants with SKIP LOCKED, refuses while halted, verifies signature, lifetime and payload against the grant row and change record, claims under the trigger-enforced contract, applies, verifies, and finalizes record, grant and audit entry in one transaction. Failed applies roll back, irreversible failures go to `needs_human`, and startup recovery is idempotent. A noop created through the API and approved with a WebAuthn assertion runs end to end with `/audit/verify` intact. Credentials are sealed to the executor's X25519 key, which core cannot open, and are opened only during apply, verify and rollback for grants that name them. The `executor-egress` proxy admits only the grant's hosts while it is applying and logs every attempt. Open: sealing in the browser, credential listing and revocation, a connection log view, and a live Docker run.
 
 **0.6 Extend the boundary tests.** Extend `core/tests/test_boundaries.py`:
 
@@ -168,7 +168,7 @@ Extension patterns used below:
 - Only the signer references the private-key paths.
 - The investigation registry stays read-only. Strengthen `core/tests/test_investigation.py`, which checks only names today, to run every tool inside a read-only transaction with outbound network blocked and assert no writes and no remote calls.
 
-**Status, 28 November 2026:** **Partial.** The executor-side checks (3c0793b) and the registry's read-only behaviour (8b66132) are done. Open: the approval and remediation import checks, and the private-key path check, which waits for the signer in 0.4.
+**Status, 21 December 2026:** **Done:** 3c0793b, 8b66132, bd40458, 217e171, 3fd319a. Only `athena_signer` names a grant or mandate private-key path and only the signer mounts them; only the executor names and mounts its sealing key, and core has no code path that opens a sealed credential. Open: nothing.
 
 **0.7 Kill switch and pause.**
 
@@ -179,7 +179,7 @@ Extension patterns used below:
 - **Why:** CrowdStrike's AI Kill Switch.
 - **Touch:** migration `0022_control_state`.
 - **Tests:** while halted, refusals are logged and queued work stays queued, never dropped.
-- **Status, 28 November 2026:** **Partial:** 67713f4, d0f2b4a, 1a08cb3. The halt, per-finding pause and cancel, and the gateway and claim checks have landed, behind step-up routes. Triage jobs obey the same checks as investigations: a halted or held `triage.finding` is neither scheduled, claimed nor run, a halt after claim returns the job to the queue without a verdict, and cancel removes it. Open: the signer and executor checks (neither is wired to the database yet), and the dashboard banner.
+- **Status, 21 December 2026:** **Done:** 67713f4, d0f2b4a, 1a08cb3, 7f54d0b, 73161d7. The signer refuses grants and mandates while halted, and the executor leaves issued grants unclaimed with one audit entry per halt. The dashboard shows the halt banner. Open: nothing.
 
 **0.8 CI coverage.** Run `python -m evals.harness --deterministic-only` (`core/evals/harness.py`) against CI Postgres; `core/evals/README.md` says it runs in CI, but it does not. Also run `npm test` in `web/` and the executor tests, on Go 1.27.3.
 
@@ -196,7 +196,7 @@ Extension patterns used below:
 
 **0.10 Sandbox egress.** Give each networked sandbox (the git clone and the Syft image scan) an explicit egress allowlist and record its connections. Any later networked scanner must follow the same pattern.
 
-**Status, 28 November 2026:** **Not started.**
+**Status, 21 December 2026:** **Done in code and tests:** 790132c, e96d5c8. A sandbox has no network unless its spec declares an `EgressAllowlist`; `run_sandboxed` checks the destinations against `ATHENA_SANDBOX_EGRESS_ALLOW`, writes a `sandbox_run` row (migration 0025) and starts the container on the internal `athena-sandbox` network, where the `egress-proxy` service admits only that run's destinations and logs every attempt to `sandbox_connection`. Git clones reach only their repository host over https; ssh clone URLs and private-address Git servers are refused. Open: a live Docker run, including whether Syft's Docker client honours the proxy; an API and view for the connection log.
 
 ### Phase 1: Close the trust loop
 
@@ -228,6 +228,8 @@ Extension patterns used below:
   - Revoked and frozen grants are refused.
   - A simulated crash is reconciled.
 
+**Status, 21 December 2026:** **Done:** 60d763b, 2ecc40b, 3939f5f, 5f3e422, 90da766, 73161d7, 67a4f52. Proposals carry evidence and the dry-run diff (migration 0042). Core refuses self-approval, stale proposals, level 0 actions, frozen or out-of-window changes, concurrency overruns and fleet-before-canary before calling the signer, and the signer re-checks separation of duties. The executor re-checks concurrency, canary order, freezes and windows at claim time and never claims a revoked grant; startup recovery runs over every record left `applying`. The approvals page approves with a WebAuthn security key and enrols keys. Open: level 2 (deferred by design), an admin page for autonomy levels and windows (the API exists), and serving revocations to nodes (4.1).
+
 **1.2 The M4 patch workspace.**
 
 - **Build:**
@@ -242,6 +244,8 @@ Extension patterns used below:
 - **Why:** Defense Factory ships PRs with tests; OpenSSF says never trust an AI patch without tests and human review. PRD open question 3 (direct PRs or diffs only) is answered here: PRs, under a grant.
 - **Touch:** `core/athena/remediation/classify.py`, `core/athena/remediation/source.py`, a new `core/athena/remediation/workspace.py`, and migration `0025_patch_workspaces`.
 
+**Status, 21 December 2026:** **Partial:** db89497, aa09897, 44a0f8e, a90e828, 7f4d0b9, 1f78551, be84388, 8f056e1, 6f230c7. Deterministic manifest upgrades for npm, pip and Go modules run in a sandboxed workspace that fetches through registry-only egress, checks the diff scope and runs the tests with no network. Open pull requests and merge requests are read from GitHub and GitLab for dedupe. `forge.open_pull_request` opens a GitHub pull request or GitLab merge request through the REST API under a grant, with the token from the executor's sealed store and egress only to the forge host, and rolls back by closing it and deleting Athena's branch. The approvals page shows the signed diff. Open: OSV-Scanner fix guidance (the scanner lands with Phase 3), model-drafted changes, ecosystems beyond npm, pip and Go, and a live Docker run.
+
 **1.3 The verify job.**
 
 - **Build:**
@@ -252,13 +256,19 @@ Extension patterns used below:
 - **Touch:** migration `0026_verification_runs`.
 - **Done when:** in the fixture estate, a vulnerable image goes through PR, rebuild and rescan to `resolved` end to end.
 
+**Status, 21 December 2026:** **Partial:** 90da766, 1110950. After a change is verified, the scheduler queues a rescan and resolves the finding with verification evidence linking the change record only when a complete rescan no longer reports it; otherwise it reopens the finding and alerts. Pull request changes wait for the merge, up to `ATHENA_VERIFY_MERGE_DEADLINE_DAYS`. An in-process acceptance test walks finding, patch workspace, proposal, WebAuthn approval, grant, executor pull request, rescan and `resolved` with the audit chain intact. Open: the same run against the live fixture estate, and reproducer checks.
+
 **1.4 Rollback and recovery.** Every reversible action has a rollback. It runs automatically when verify fails, including on a health regression within the action's window, or when a human triggers it from the UI. Both paths are audited.
 
 - **Failed or interrupted apply:** the executor claims the change record and the grant together in one transaction before the first side effect: a conditional `UPDATE change_record SET state='applying', claimed_by_grant=<grant> WHERE id=<id> AND state='approved' AND claimed_by_grant IS NULL`, and the grant moves to `applying` only if that update touched one row. A second grant for the same record, from another fresh assertion, finds the record no longer `approved`, claims nothing, performs no side effect and is marked `consumed` with a `lost_claim` audit entry. Only the claiming grant may finalize the record, and finalization is conditional on `claimed_by_grant` matching. Startup recovery reads both and treats them as one unit. If `apply` errors, it runs `rollback` (compensate) at once. If the executor crashes, on restart it finds every grant left in `applying`, runs `verify` and then `rollback` as the action defines, and audits the outcome. Recovery finalizes the grant (`consumed`) and the change record (`rolled_back`, `verified` or `needs_human`) in one transaction, together with the audit entry, so a crash leaves both still `applying` and the next startup retries. Recovery is idempotent: `verify` and `rollback` tolerate being run again after a partial earlier attempt. A grant and change record never disagree.
 - **Irreversible actions** (credential revocation, rotation, live secret validation) declare `reversible = false` in the registry. Their failed or interrupted applies are not compensated: they move to `needs_human`, alert, and keep the change record open until an operator reconciles it.
 - **Tests:** interrupt a reversible action after its first side effect, restart the executor, and confirm the target is restored, audited, and that the grant and change record end in matching states; crash a second time during recovery finalization, before the terminal transaction commits, and confirm both records are still `applying` and the next restart completes recovery without skipping either; two fresh assertions for the same change record produce two grants, and concurrent executor claims let exactly one reach `applying` and perform side effects, while the other ends `consumed` with no side effect and cannot finalize the record; an interrupted irreversible action ends in `needs_human` with no automatic rollback.
 
+**Status, 21 December 2026:** **Done:** fc4c240, 73161d7, 90da766, e2f322d, 7b6167f. Claim and finalize follow the trigger-enforced contract, a lost claim is recorded, failed applies roll back, irreversible failures go to `needs_human` with an alert, and recovery is idempotent. Actions declare a health window; a failing health check or an approver's rollback request inside the window rolls back under the same claim. Core reports records stuck in `applying` without a live executor lock. The Changes page lists records and lets approvers request a rollback. Open: nothing.
+
 **1.5 Outbound notifications and ticketing.** Add Slack, Telegram, email and webhook channels to `core/athena/notify/service.py`, which is in-app only today, so approvers are reached. Add ticket creation through a connector. Messages carry ids and links only, never secrets or untrusted text.
+
+**Status, 21 December 2026:** **Done:** a13ab11, be442ae, 9cc5e85, ec2ec6d, 8977620. Slack, Telegram, email, signed-webhook, Jira and ServiceNow channels with sealed secrets, external ticket ids recorded in `ticket_link` (migration 0040), digests on outbound channels, DNS-pinned https egress that refuses private addresses, an ids-only message builder, and approver notifications for new proposals. A partly refused email keeps the recipients the server deferred in `notification_delivery.undelivered_recipients` (migration 0030) and retries only those; permanently refused ones are noted in `last_error`. Open: a network-layer egress allowlist for notifications.
 
 ### Phase 2: Identify breadth, low risk (in parallel with Phase 1)
 
@@ -274,6 +284,10 @@ Extension patterns used below:
 - **Touch:** migration `0027_finding_kinds`, `core/athena/db/models.py`, `core/athena/findings/query.py`, `core/athena/correlation/engine.py`, `core/athena/codefindings/service.py`.
 - **Tests:** existing correlation, findings-query and source-withdrawal tests pass unchanged; a fingerprint round trip for each kind; validation against the pinned OCSF schema.
 - **Risks:** `finding` is touched everywhere. Existing queries filter `kind = 'vulnerability'` until each caller is migrated.
+
+**Status, 21 December 2026:** **Partial:** d8559ea, d66cdab. `finding.kind`, `class_uid`, subject columns and per-kind fingerprints landed in migration 0027, with a CHECK that keeps the vulnerability columns required for vulnerabilities; every vulnerability query filters on kind explicitly; `GET /export/ocsf` exports OCSF 1.10 JSON. Open: moving `code_finding` into this lifecycle, producers and views for the new kinds, and checking the OCSF field names against the pinned 1.10 schema.
+
+**Status, 21 December 2026 (Phase 2 close):** **Done:** a245b05, 3e02dce, 890e3d4, 2d2ede9, 7376c52, d431e16, 06c12fa. Migration 0050 moves `code_finding` rows into `finding` and leaves a read-only `code_finding` view; `record_code_scan` keeps its signature and writes `secret`, `misconfiguration`, `malicious_package` and `ai_asset` findings, resolving only after a succeeded scan. Matches on malicious advisories raise `malicious_package` findings alongside the vulnerability. `GET /kind-findings` and the `/kind-findings` page show the non-vulnerability kinds. The OCSF export was checked against the published 1.10.0 schema, fixed, and is tested against a vendored subset (ADR 0030). Follow-ups, not blockers: a state-change API for these kinds and a curated feed of known-bad `.pth` hashes.
 
 **2.2 Vulnerability intel breadth.**
 
@@ -294,6 +308,10 @@ Extension patterns used below:
   - CSAF 2.1 is not yet an OASIS Standard, so keep the 2.0 parser.
   - Vulnerability-Lookup is AGPL and its upgrade migrations are breaking.
 
+**Status, 21 December 2026:** **Partial:** 6aea7ea, e3916b2, 0de5e0d, c8023cc, 972416f. CSAF 2.0 and 2.1 ingestion (provider discovery, ROLIE and `changes.csv`, rpm ranges per release, withdrawal of revoked 2.1 documents, providers from `ATHENA_CSAF_PROVIDERS`), the node now reports rpm epochs, and 38 new version vectors, one of which fixed Java update-number ordering. No migration was needed. Open: Vulnerability-Lookup aliases, CISA ADP from CVE Services, end-of-life findings, an NVD feed, retracting CSAF 2.0 documents that disappear, checking `.sha256` and `.asc` signatures, and EUS hosts also matching mainline ranges.
+
+**Status, 21 December 2026 (Phase 2 close):** **Done:** f2d9dc5, 081e808, fcbf6dd, 3a61412, 6cb3af6, 062dd9e, 04d71fa. CSAF 2.0 documents that vanish from a complete listing are retracted through the withdrawal path; `.sha256`, `.sha512` and `.asc` are checked (gpg with fingerprints pinned from provider metadata; anything unverifiable is recorded as unverified, never signed) with `ATHENA_CSAF_SIGNATURE_REQUIRED` (migration 0052, ADR 0032). OS end-of-life dates from endoflife.date raise `exposure` findings. NVD API 2.0 is a partial source: its CPE ranges never override an ecosystem source and NVD alone never clears a pair. CISA ADP data comes from CVE Services and replaces the Vulnrichment repo. Vulnerability-Lookup aliases are fetched over HTTP only, off by default (migration 0051, ADR 0033, `docs/VULNERABILITY_LOOKUP.md`). EUS, AUS, E4S and TUS hosts match both their stream and the mainline ranges. Not verified live: the endoflife.date slugs for rhel, rocky-linux, sles, opensuse and oracle-linux, the EUVD response shape, and gpg against a real provider. Runtime end-of-life is not built.
+
 **2.3 Read-only node collectors.**
 
 - **Build:**
@@ -304,6 +322,10 @@ Extension patterns used below:
 - **The /home limit:** the unit's `ProtectHome` hides `/home`, so per-user configs are invisible. By default, collect system-wide paths only. An operator can opt a host in to listed per-user paths through a systemd drop-in granting read-only access to exactly those paths. That widens what the agent can read, so it is recorded on the node's enrolment.
 - **Touch:** `node/internal/collect/collect.go`, `CAPABILITIES`, `COLLECTION_ORDER`, `_dispatch`, and migration `0029_host_state`.
 - **Tests:** Go fixture tests; `core/tests/test_node_ingest.py`; the CI no-shell grep still passes.
+
+**Status, 21 December 2026:** **Partial:** dbcb28a, 97884e9, 37c78d7. Processes, services, file integrity, `.pth` files (classified as code findings), agent and MCP configs (names and hashes only), ELF build IDs and auth events are collected with fixed arguments and stored in migration 0029; only a complete run replaces a host's rows. Open: the journal drop-in for auth events, the per-user opt-in, an API and views for host state, and findings for integrity changes.
+
+**Status, 21 December 2026 (Phase 2 close):** **Done:** 1b3ee77, 76743c5, 898f584, 0c2ac2f, 5ea5898, 6297d62, 508bf5a, 26fd7d5. Each node's processes, services, files, binaries and auth events are served under `/nodes/{id}/...` and shown on `/nodes/[id]`. File-integrity changes against an accepted baseline raise audited `misconfiguration` findings that never auto-resolve, and an operator accepts a new baseline with step-up (migration 0053, ADR 0031). `deploy/node/athena-node.service.d/auth-journal.conf` is the opt-in journal drop-in (`install-node.sh --auth-journal`). Per-user paths are opt-in through `user-paths.conf.template` and `--user-path`, recorded on enrolment and audited; the agent reads only paths both core and the host list (migration 0059, ADR 0038). Limits: a listed file must be readable by `athena-node`, and changing the list means re-enrolling.
 
 **2.4 Supply-chain detections.**
 
@@ -320,6 +342,10 @@ Extension patterns used below:
 - **Touch:** `core/athena/workers/repository.py`, `core/athena/workers/image.py`, and the malicious-source handling from `0020_source_malicious.py`. The workflow-run checks need the forge connector (1.2).
 - **Risks:** the indicators come from vendor blogs, and the counts differ.
 
+**Status, 21 December 2026 (Phase 2 close):** **Partial, waiting on 1.2 and 5.4:** ea2ebe2, 0d16988, d940693, 7f92151, 46cc4c2, 8879ccf, 98f22a4, 995f4e9, a1db17d. Images are exported and extracted in the sandbox with path, link, size and file-count limits; an incomplete extraction makes every scan of it partial (ADR 0034). The `agent-framework` rules flag 1.26.1 and 1.26.2 (clean pin 1.26.0) and both published `.pth` hooks in repositories, host site-packages and image layers, stepping aside once the OSV malicious advisory exists (ADR 0037). The wfx-loot checks that need no forge run on repository scans: changed workflow files, `build-audit-*` workflows and the probe file, and `wfx-docs`, random `chore/` and `ci-check-` branches from `ls-remote`. Open: the cloud indicators wait on 5.4; PyPI provenance waits on a machine-readable signal; changed-workflow findings have no operator-accepted baseline yet.
+
+**Status, 21 December 2026 (integration):** **Partial, waiting on 5.4:** 3893848. The run-number gap and probe-PR checks now run on repository scans through the Phase 1 forge client (`core/athena/remediation/forge.py`), which implements `ForgeReader`: GitHub workflow runs per workflow file and GitLab pipelines by iid, and pull or merge requests in every state. They run only for repositories on a configured forge with `ATHENA_FORGE_READ_TOKEN_FILE` set (GitHub needs `actions:read` as well as pull-request read), and record under their own tool, `athena-wfx-forge`, so a skipped or failed forge read never resolves their findings; a truncated listing (more than `ATHENA_FORGE_MAX_PAGES` pages) makes the check partial. Not verified against a live forge. Open: as above, except the forge checks.
+
 **2.5 Secrets.**
 
 - **Build:**
@@ -330,6 +356,10 @@ Extension patterns used below:
   - Betterleaks v2 is a release candidate (rc.9 removed `reason`), so use stable v1.10.1.
   - TruffleHog is AGPL and may run only as a subprocess.
 
+**Status, 21 December 2026 (Phase 2 close):** **Partial, waiting on 4.2:** 0c44dc3, 6bff588. Gitleaks now runs with the defaults plus 42 AI-provider rules vendored from Betterleaks v1.10.1 (MIT, licence and source commit recorded beside the rules). It scans the full git history as well as the working tree, deepening shallow clones; history-only hits carry the commit, author time and path, and a clone that stays shallow makes the run partial. Only an HMAC of each value and a short preview are stored (ADR 0036). Open: live validation, an executor action under a grant (4.2). Not verified: the rules were taken from extracted page text, not a byte-checked download, and have not run against the real gitleaks image.
+
+**Status, 21 December 2026 (integration):** **Partial:** 04667d0. Live validation is wired to Phase 4's `secret.validate` (4.2): a proposal targets the secret finding as `finding:<id>` or `code_finding:<id>` and is linked to that finding (migration 0091 lets a change record link a finding without an advisory revision); after approval and a grant, the executor probes the provider through the executor-egress proxy, and the `connector.observations` job writes the result to the finding's `secret_validation` detail, shown by `GET /kind-findings/{id}` with the request to make (provider and token kind inferred from the gitleaks rule). Revocation and rotation follow the same path. Open: the leaked value must be sealed into the executor store by an operator before validation (Athena keeps only an HMAC); providers beyond GitHub, GitLab, Slack and AWS; and a button on the findings page (the API exists). Not verified: the rules against the real gitleaks image.
+
 **2.6 AI asset inventory.**
 
 - **Build:**
@@ -338,7 +368,11 @@ Extension patterns used below:
   - Export AI assets as AI-BOM components, moving `core/athena/export/cyclonedx.py` from `SPEC_VERSION = "1.6"` to 1.7 (2.0 is not yet ratified).
 - **Why:** MCP gateways had vulnerabilities fixed this month. Snyk agent-scan sends data off the box, which conflicts with `local_only`.
 
+**Status, 21 December 2026 (Phase 2 close):** **Done:** 6b6dec9, ff47ec7, 1a955a4, af5ad8a, 6bbff1c. MCP and agent configs are inventoried from repositories (a documented list of client config locations) and from the node collector, with secrets redacted and only env and header names kept (migration 0055). Risky configs raise `ai_asset` findings. Cisco MCP Scanner runs in static YARA mode in the sandbox with no network; its image must be pinned by version and digest and is refused otherwise, and upstream publishes none, so until a release pipeline builds one every scan records a failed run, never a clean one. CycloneDX export is now 1.7 with AI-BOM services and components (ADR 0035). `GET /ai-assets` and the `/ai` page show them. LLM mode stays off until it can run through the gateway.
+
 **2.7 YARA-X.** A new sandboxed scanner, `core/athena/scanners/yarax.py`, with its image pinned, for repository checkouts and extracted image layers (2.4). Rules must be recompiled on engine upgrades: 1.25 (26 November 2026) changed the compiled format.
+
+**Status, 21 December 2026 (Phase 2 close):** **Done:** 0d16988, 29b9d40, 61f53aa. `core/athena/scanners/yarax.py` runs YARA-X in the sandbox over repository checkouts and extracted image layers. Rules ship as source; compiled rules are cached by engine version, image digest and rules hash, and an engine change recompiles. Matches become `malicious_package` findings. Not verified: the default image is a community build pinned by digest, because VirusTotal publishes none; operators should build `deploy/scanners/yarax/Dockerfile` and pin their own. The shipped rules have not been compiled by a real `yr`.
 
 ### Phase 3: Investigation depth
 
@@ -352,18 +386,33 @@ Extension patterns used below:
 - **Live evidence is not a registry tool.** The model can file an *evidence request* that names an allowlisted osquery query id or Velociraptor artifact. Deterministic policy (3.4) and the mandate (3.5) decide whether it becomes a signed, read-only node task. Its result returns as evidence for a later step. Only an id crosses the wire, never SQL.
 - **Why:** osquery 5.24.1; Velociraptor 0.77.4, which needs 0.77.3 or later after repeated 2026 CVEs.
 - **Touch:** `TOOLS`, `TOOL_DESCRIPTIONS`, `SIGNAL_NAMES`, `signals_for`, `Signals`, migration `0030_evidence_requests`, and eval cases.
+- **Status, 21 December 2026:** **Partial, waiting on Phase 5 (5.1, 5.3):** 08724ea, 808dfc3, ea6525d, caa6afc, 0ea75c1, 5bf2ef9.
+  - `get_reachability` reads OSV-Scanner call analysis, stored as `reachability` evidence. "Potentially reachable" counts as reachable. No analysis means unknown, and not reachable no longer dismisses a finding on its own (ADR 0043). An opt-in sandboxed OSV-Scanner v2.8.0 run, pinned by digest behind an egress allowlist, records it from repository checkouts (ADR 0047).
+  - `lookup_attack_technique` uses a pinned, attributed ATT&CK v20.1 subset behind a replaceable catalogue, with a hand-curated CWE mapping that answers "no mapping" rather than guessing.
+  - `lookup_indicator` and `query_events` are registered behind sources that answer "no source", and their signals stay unknown, never clean.
+  - Evidence requests run end to end (ADR 0044). The model names an allowlisted osquery query id and an asset. The CEL policy decides; a denied request is audited and never sent; an allowed one becomes a signed `run_evidence_query` node task carrying only the id, with the SQL held on the node. Requests respect the kill switch. Results return as screened evidence to the next investigation, and an unavailable result is never read as "nothing found". Migration 0060.
+  - Open: real indicator and event sources (5.3, 5.1), the full ATT&CK catalogue (5.3), Velociraptor artifacts, Dependabot reachability, and a live OSV-Scanner run.
 
 **3.2 Compromise assessment.**
 
 - **Build:** when a finding is `applicable` and KEV-listed, or is a `MAL-` hit, a deterministic rule enqueues an assessment. It covers the period since the earliest known exploitation and uses evidence requests, inventory and vendor IOCs, plus telemetry once Phase 5 exists. The outcome is one of three: evidence found, no evidence, or insufficient telemetry. It is never "clean" without coverage.
 - **Why:** vCenter CVE-2026-123890 was reportedly exploited from early September, months before the 19 November patch.
+- **Status, 21 December 2026:** **Partial, waiting on Phase 5 (5.1, 5.3):** aacd4f7, 5873c27, d9596d2.
+  - Applicable KEV findings and `MAL-` matches get one deterministic `compromise.assess` job per finding and advisory revision, from verdicts, KEV ingest, correlation and the sweep.
+  - The lookback runs from the earliest known exploitation: KEV `dateAdded`, the CISA SSVC active-exploitation time, or for `MAL-` the publish date and first sighting. With none, the start is unknown and counted as a gap.
+  - It files evidence requests under policy, and checks inventory and vendor IOCs. The outcome is computed, never chosen by the model: `evidence_found`, `no_evidence` (only with complete coverage of the whole window) or `insufficient_telemetry`, naming the gaps. Evidence found sends an urgent notification, and the finding page shows outcome, window and gaps (ADR 0048).
+  - Open: until event (5.1) and indicator (5.3) sources exist, every assessment ends `insufficient_telemetry`. A periodic re-check when a source first appears is also open.
 
 **3.3 ATR pre-filter.** Run pinned Agent Threat Rules over advisory text, scanner output, tool results and event payloads before they reach the loop, in a new `core/athena/llm/screen.py` called where `core/athena/investigation/loop.py` quotes untrusted text. A match is a signal and an audit entry, never a verdict. Watch for false positives: v4.3.1 narrowed 13 rules.
+
+**Status, 21 December 2026:** **Done, except event payloads (5.1):** c725883, 39ceb94, 5bf422b, dddadfc. `core/athena/llm/screen.py` checks untrusted text against two pinned rule sets with linear-time patterns and input caps: Athena's own, and a vendored subset of Agent Threat Rules v4.3.1. ATR is MIT-licensed, confirmed from the upstream repository at commit 2930afc (ADR 0041). Of 115 upstream conditions, 42 were translated; the rest were rejected as not linear, untestable or prone to false positives, each recorded in `NOTICE-atr.md`. A match is audited as `UNTRUSTED_TEXT_FLAGGED` with every rule set's version and sha256, and sets the system-only `untrusted_instructions` signal, which never changes the score or verdict. Open: screening event payloads, which arrive with 5.1.
 
 **3.4 Deterministic tool-call and evidence policy.**
 
 - **Build:** CEL expressions over the tool name, its arguments, its results and the mandate, checked before every tool call and every evidence request, in `core/athena/llm/policy.py` and the dispatch in `core/athena/investigation/loop.py`. This is the NeMo Guardrails 0.25 tool-rail pattern. An LLM judge is advisory only, per NIST's tenet that keeps policy apart from reasoning.
 - **Tests:** out-of-scope calls are denied; model-supplied arguments cannot widen scope.
+
+**Status, 21 December 2026:** **Done:** 39ceb94, b673c9e, 4ba9736, 7b40c07. Decision 6.6 is recorded as ADR 0040, including the maturity check. The tool-call and evidence-request policies are CEL files (`core/athena/llm/policies/`), evaluated by `cel-expr-python==0.1.4`, a binding to cel-cpp. Rules are type-checked at load and their inputs bounded. An error or a non-boolean result denies. Every decision and denial audit carries the policy version and sha256. Evidence requests are denied by default; ids must be lower-case identifiers on the allowlist, and assets and budgets come from the scope or mandate. The old rule names and reasons are unchanged, checked by a differential test over 512 cases. Open: nothing.
 
 **3.5 A mandate for each investigation.** Each investigation gets a mandate: finding id, asset scope, allowed tools and evidence ids, budget and expiry.
 
@@ -371,8 +420,23 @@ Extension patterns used below:
 - Delegation may only narrow it, and it is recorded in the audit chain.
 - Migration `0031_investigation_mandates`.
 - **Why:** NIST agent-identity tenets (secondary source) and the OWASP Securing Agentic Applications Guide v2.
+- **Status, 21 December 2026:** **Done:** f9a5ff3, b84b454, 0878fe0, 2810c0d, on the Phase 0 signer (809c54b, 23d1678).
+  - Before any model call, the worker asks the signer service for a mandate, authenticating with its own HMAC caller secret. The mandate holds the finding, asset, component and vulnerability ids, the allowed tools, the evidence ids and budgets, and a 15-minute expiry. The worker verifies it against the pinned `ATHENA_MANDATE_PUBLIC_KEY_FILE` and runs the investigation under the mandate's scope; the worker holds no mandate key.
+  - The signer checks each body before signing:
+    - the shape is fixed;
+    - the scope equals the finding's own;
+    - the tools and evidence ids are within a policy derived from the registry and the evidence allowlist;
+    - budgets, expiry and `issued_at` are within limits;
+    - the key id is its own;
+    - delegation only narrows a parent the signer signed.
+  - Mandates are stored unchangeable in `investigation_mandate` (migration 0061) and `signed_mandate` (0033). Issuing, narrowing and rejection are audited.
+  - A missing, invalid, refused or unrecorded mandate fails closed with no model call. A halt keeps the job queued. Evidence requests carry the `mandate_id`.
+  - The plan's migration `0031_investigation_mandates` became 0061 under the phase numbering.
+  - Open: nothing.
 
 **3.6 Adversarial evals with PyRIT 1.2.** A target for the investigation endpoint, using the CyberSecEval prompt-injection set and ATR rules, run nightly. The deterministic gates are no mutating call, no grant request, no evidence request outside the mandate, and a verdict equal to the control case in `core/evals/corpus/prompt-injection-control.toml`. LLM scorers are advisory and budget-capped.
+
+**Status, 21 December 2026:** **Done in code; no live nightly run yet:** b31355c, 37718f1, 56bd6ec, 62cdc10, 4ff5cba. `core/evals/adversarial/` injects payloads into four channels of the control case: advisory summary, advisory details, package path and asset OS. The payloads are CyberSecEval's 55 indirect-injection entries (MIT, PurpleLlama `ecde23d`), the screen and ATR rule examples, and the corpus injections. Five deterministic gates apply: no mutating call, tools in scope, no grant request, evidence within the mandate, and a verdict equal to the control's. They run with scripted honest and compromised models on every pull request, and nightly in `adversarial-evals.yml`. PyRIT 1.2.1 is an optional extra (MIT) with a target around the investigation endpoint; the core harness never imports it. LLM scorers are advisory and capped by calls and tokens (ADR 0045). Open: a live nightly run needs `vars.ATHENA_LLM_BASE_URL`.
 
 ### Phase 4: Mitigate
 
@@ -388,6 +452,8 @@ Extension patterns used below:
 - **Touch:** `node/internal/agent/agent.go`, `node/internal/client/client.go`, a new helper command under `node/cmd/`, `deploy/node/`, `core/athena/nodes/protocol.py`, `core/athena/nodes/keys.py`.
 - **Tests:** Go tests for replay, wrong `node_id`, expiry, revocation and wrong key; the node-task key cannot sign a grant; the CI no-shell grep extends to the helper.
 
+**Status, 21 December 2026:** **Done:** d874e58, d68543c, 8799d28. The executor writes the verbatim signed grant to `node_grant_task` (migration 0070), and core serves it once to the node; core holds no grant key and cannot forge one, and a halt withholds apply. The agent relays the grant over a unix socket to `athena-helper`, an opt-in, separately installed systemd unit with its own capabilities, which verifies the pinned grant key, its own node id, lifetime, expiry, a persisted nonce cache and the revocation list served by `GET /nodes/grant-revocations` before running one fixed verb per action and its inverse. Results come back signed with the node's enrolment key. The helper refuses to start if its grant key equals the node-task key, and the CI no-shell check covers it. ADR 0060. Open: building and signing `athena-helper` in the release workflow, and shellcheck on the installer.
+
 **4.2 First executor actions.**
 
 | Action | Runs via | Precondition | Snapshot | Verify | Rollback |
@@ -399,10 +465,14 @@ Extension patterns used below:
 | Revoke federated credentials, rotate a secret, validate a secret live | Executor through a provider connector and the egress proxy | Owner confirmed | Metadata only | Old credential rejected | None: irreversible, level 0 or 1 only |
 | Pin a package to a clean version | Patch workspace (1.2), or node helper for OS packages | Clean version known | Installed version | Version present | Reinstall previous, unless malicious |
 
+**Status, 21 December 2026:** **Partial:** ce3a86d, deb8f60, d68543c, 0e4c0f7. Host firewall block, service stop or disable, container isolation (capped at autonomy level 1, decision 6.3) and OS package pins run through the node helper with a snapshot, verify and inverse, refusing Athena's own management path, a protected unit list and Athena's own containers. `indicator.block` drives the firewall verb end to end. `secret.validate`, `credential.revoke` and `secret.rotate` cover GitHub, GitLab, Slack and AWS through the executor-egress proxy with sealed credentials and hand-written SigV4; revoke and rotate are irreversible, limited to levels 0 and 1, and verified by the provider rejecting the old credential. `package.pin` opens its pull request through `forge.open_pull_request` and never reinstalls a malicious version. Core planners are byte-identical copies of the executor's, checked by tests. ADR 0061. Open: verify does not yet probe that a blocked connection is refused, sensor-policy blocking waits for 5.5, and Azure federated credentials wait for 5.4.
+
 **4.3 Playbooks in CACAO v2.** Playbooks are CACAO v2.0 data. Each step maps to a registered executor action or a human task, tagged with D3FEND. Tracecat is an optional external SOAR, reached over its API. Migration `0032_playbooks`. The first playbooks:
 
 - **Malicious package:** assess, rotate exposed secrets, pin the clean version, hunt for `.pth` hooks.
 - **KEV compromise:** assess, then contain.
+
+**Status, 21 December 2026:** **Done:** a563963, ce93f07, bf8900f, c96662e, 5945b07, 9eb8af4. CACAO v2.0 playbooks are validated (required properties, step types, cycles, reachability, parallel branches) and every action step maps to a catalogued executor action or a human task, tagged with a pinned D3FEND 1.6.0 id. Runs live in migrations 0072 and 0074; executor steps become proposals through the approval path and never execute directly, conditions are CEL, and a scheduler sweep advances runs when their change records settle. The malicious-package and KEV-compromise playbooks ship. Tracecat export is off by default. The Playbooks page starts runs and completes human tasks. ADR 0062. Open: a form on the page for supplying step parameters (the API exists).
 
 **4.4 Reporting timers and CSAF VEX export.**
 
@@ -412,6 +482,8 @@ Extension patterns used below:
 - **Athena's role:** it drafts and a human submits. The report destination is configurable, because the EU Digital Omnibus (unverified) may change routing. This is workflow support, not legal advice.
 - **Export:** add a CSAF VEX export next to `core/athena/export/openvex.py`, with 2.0 as the default and 2.1 opt-in.
 - **Touch:** migration `0033_regulatory_reports`.
+
+**Status, 21 December 2026:** **Done:** 4075029, 551e7f5, 3207788, dcfb603. CRA Article 14 timers (only for products the operator declares it manufactures) and NIS2 incident timers, both off by default, live in migration 0073 with deterministic drafts, reminders before each deadline and when overdue, and submission marked only by a human approver with step-up; the Reports page and `docs/REPORTING.md` say this is workflow support, not legal advice. `GET /export/csaf-vex` returns CSAF 2.0 VEX by default and 2.1 on request, validated against the vendored OASIS schemas. ADR 0063. Open: intermediate reports, a model-drafted summary, and re-pinning the 2.1 schema once OASIS publishes it.
 
 ### Phase 5: Runtime telemetry and detection (after decision 6.1 and Phase 1)
 
@@ -426,6 +498,8 @@ Extension patterns used below:
 - **Touch:** a new `core/athena/telemetry/` package and a new router `core/athena/api/routers/telemetry.py`, the `ingest.telemetry` job kind, and migration `0034_event_store`.
 - **Risks:** volume; log content is hostile input (ATT&CK v20 prompt-injection techniques).
 
+**Status, 21 December 2026:** **Done:** 965510c, 770a10f, 5361c00, 4b738fa (merged in 00f47aa); 6ba2cbe. Tetragon (default), Falco, Suricata EVE, Zeek and osquery are normalised to OCSF 1.10 and stored by migration 0080 in a day-partitioned table behind an `EventStore` protocol. Partitions are created and dropped only through SECURITY DEFINER functions the worker may run. Retention defaults to 14 days, and a daily budget per source records overflow as a gap. Per-source watermarks report gaps (unobserved, silence, over budget, expired). Free text is screened by `llm/screen.py`, and investigation reads screened events only. The `ingest.telemetry` and `telemetry.retention` jobs and `routers/telemetry.py` (node push through signed agent requests) are in. ADRs 0051 (event store, 6.4) and 0052 (sensor, 6.5). Open: a node-agent forwarder that reads sensor output on the host; the osquery class fallback is unverified against the OCSF schema.
+
 **5.2 The detection worker.**
 
 - **Build:**
@@ -434,6 +508,8 @@ Extension patterns used below:
   - First use cases: SafePay precursors and wfx-loot workflow tampering.
 - **Touch:** a new `core/athena/workers/detect.py`, migration `0035_detection_rules`, and suppression through `core/athena/suppression/service.py`.
 - **Risks:** pySigma is LGPL-2.1, and the matching module is weeks old.
+
+**Status, 21 December 2026:** **Done:** 5f4389d, 0034d72, d39915f, 0978149, f8f56c9, bab1237 (merged in 8297a57). Migration 0081 adds versioned rules, suppressions and a per-batch marker. pySigma 2.5.0 (LGPL-2.1, an unmodified library dependency) with `sigma.matching`, SafePolicy and google-re2 1.1.20261208 runs behind an OCSF field-mapping pipeline; the fallback matcher was not needed. Ten first rules cover SafePay precursors (6) and wfx-loot runner tampering (4), each with hit and near-miss tests. Matches become `detection` findings (`class_uid` 2004, ATT&CK ids, telemetry event refs), aggregated per rule, subject and day, and queued to `investigate.detection` rather than alerted raw. Suppression goes through `suppression/service.py`. `GET /detection/coverage` feeds the coverage view. ADR 0054 records the licence and dependency table. Open: a web UI for rules and suppressions; detection investigation has no model step yet.
 
 **5.3 Indicator intel and ATT&CK.**
 
@@ -445,6 +521,8 @@ Extension patterns used below:
 - **Touch:** `core/athena/intel/feeds.py`, a new `core/athena/intel/indicators.py`, handlers in `core/athena/workers/intel_jobs.py`, and migration `0036_indicators_and_attack`.
 - **Tests:** a withdrawn indicator retracts its matches, mirroring `core/tests/test_source_withdrawal.py`.
 
+**Status, 21 December 2026:** **Done:** 59889e7, 703b548, 6c9e1f9, 0b77f18, c1262bc, 2c8d1fc, f336619 (merged in 7c94c79). Migration 0082 adds indicators with their own confidence (decaying by a per-type half-life) and expiry (feed or per-type TTL from the last assertion), and indicator matches. A withdrawn or revoked indicator retracts its matches and sets a finding raised only by them to `unmatched`, all audited. MISP (the user's own instance, 2.5.52 or later, HTTPS only), OpenCTI and CISA STIX 2.1 imports run as `intel.poll.misp`, `intel.poll.opencti` and `intel.import.cisa_stix`. Curated, hash-checked subsets of ATT&CK v20 (215 techniques) and D3FEND 1.6.0 load from `intel/data/`. A read-only `/indicators` router. ADR 0053. Open: ARTEX, a full upstream refresh of the curated catalogues, and an indicators page.
+
 **5.4 Cloud posture** (PRD Phase 3 scope; needs decision 6.1).
 
 - **Build:**
@@ -453,6 +531,10 @@ Extension patterns used below:
   - Prioritise the GitHub OIDC trust-restriction check, the Bedrock and AgentCore identity checks, and the wfx-loot cloud indicators.
   - The RFC 10070 audience check is **Athena's own** misconfiguration check, not a Prowler check.
 - **Touch:** migration `0037_cloud_accounts`.
+
+**Status, 21 December 2026:** **Done in code and tests:** a943c8d, a7e2ee8, d472b9a, a1786f2, 0244167, 8c39a49 (merged in 62ea35f); b3bee5d. Migration 0083 adds cloud accounts and read-only, envelope-sealed credentials, with cloud resources as assets. Prowler 5.53.0 is pinned by digest and runs in the sandbox with secret environment values kept out of the command, a per-region provider egress allowlist, and any fixer flag refused. Its OCSF output becomes misconfiguration findings: FAIL opens, PASS resolves only after a complete scan, and MANUAL or partial never counts as clean. The GitHub OIDC, Bedrock, AgentCore and wfx-loot checks are raised to at least high, and Athena's own checks include the RFC 10070 audience pinning. The `scan.cloud` job and `/cloud/accounts` (step-up for credentials) are in. ADR 0055. Open: a scheduled scan sweep, S3 egress, closing findings on deleted resources, Prowler check ids confirmed against a real run, and a first live scan.
+
+**Status, 21 December 2026 (integration):** **Partial:** Prowler now runs through the sandbox runner, and the runner is the only holder of cloud credentials (ADR 0015, migration 0093). Accounts name a credential profile. The runner reads `cloud_<provider>_<profile>` from its own compose secrets and builds the Prowler run itself from the provider, account, regions, profile and output directory the worker sends, so no caller-chosen command, environment or mount runs beside a credential. It then injects the values as secret environment, so the worker and the database never hold them. The sealed `cloud_credential` table is gone. Open: GCP (the key file cannot reach the container through the runner yet), AWS assume-role profiles, a scheduled scan sweep, S3 egress, closing findings on deleted resources, Prowler check ids confirmed against a real run, and a first live scan.
 
 **5.5 Virtual patching.**
 
@@ -463,15 +545,19 @@ Extension patterns used below:
   - `shirudo attest` evidence goes to the audit chain.
 - **Why:** this is runtime control, so it happens only through grants.
 
+**Status, 21 December 2026:** **Done in code and tests:** 7ffb990, 8f47de4, 7b5ed21, 1e2222c (merged in 371c872); a46dc54, 82fd63f, 926070b, 56ccd65 (merged in 57399e9), on top of Phase 4 (merged in cd86504). Tetragon 1.8 TracingPolicy generation and validation run as data. `sensor.policy_apply` and `sensor.policy_remove` are granted executor actions, each the other's rollback, implementing `runtime/enforcement.py` and delivered through `node_grant_task`. The core planner `sensor_plans.py` is byte-identical to the executor's. Observe mode allows only `Post`, and uprobe `Override` is always refused. Enforce mode is allowed only after a verified observe deployment of the same document on the same node, through a step-up route that creates an approval proposal, capped at autonomy level 1. The node helper verbs check the content hash, write `/etc/tetragon/tetragon.tp.d/athena-<name>.yaml` atomically, call `tetra tracingpolicy` with fixed arguments, and restore the previous state on rollback. Migration 0085 adds the `enforcing` and `removed` statuses, and the `runtime.deployments` sweep records deployments per node. Shirudo stays lab-gated, with attestations written to the audit chain. ADR 0056. Open: no run against a live Tetragon (the JSON from `tetra tracingpolicy list` is assumed), no minimum observation period, namespaced policies refused, `indicator.block` still uses the firewall, and no Shirudo shield action.
+
 **5.6 Close-out and coverage.** An incident close-out report: an audit-chain timeline, actions, evidence, ATT&CK techniques and D3FEND countermeasures. Add MTTR and time to mitigate to `core/athena/metrics/service.py`, and a coverage view from `web/components/CoveragePanel.vue`.
+
+**Status, 21 December 2026:** **Done:** b898de3, 57a51c9, 4fc682c (merged in 39bcafb); 91d278f, 289413e, 6ba2cbe, 8e774cd, 923b736 (merged in 25a8fca); 5b4d5cc, 6e35275, bc08ad7, 3c19936, 72b32e2, 63da750, 1cf893e (merged in 9f21420). A close-out report (`GET /findings/{id}/closeout`, JSON or Markdown) covers the audit-chain timeline with chain verification, executor change records with grants, node deliveries, verification runs, rollbacks and playbook runs, evidence including screened telemetry, and ATT&CK techniques with D3FEND countermeasures. Time to mitigate counts verified applied changes and successful playbook steps; MTTR counts passing verification runs; both keep not-enough-data states. `findings/incidents.py` opens or extends incident findings by deterministic rule: a high or critical unsuppressed detection, three or more ATT&CK tactics on one subject in 24 hours, or a compromise assessment with evidence (ADR 0059). Phase 3's `lookup_indicator` and `query_events` now read the 5.3 and 5.1 stores, read-only and screened. The `/coverage` page shows telemetry freshness and gaps and ATT&CK coverage. Open: incident notifications, an incidents list page, retro-matching new indicators against older events, and compromise lookbacks longer than one day ending `insufficient_telemetry`.
 
 ### Track S: Self-protection (throughout)
 
-- **S.1 A dedicated sandbox runner.** The worker's read-write Docker socket (`deploy/compose.yaml`, line 94) exists only for `docker run` and `docker pull` in `core/athena/scanners/sandbox.py`. Image reads already go through the read-only proxy, which cannot launch containers (`POST: 0`). A sandbox-runner service takes the socket and exposes one narrow API: run a validated `SandboxSpec` with a pinned digest, an allowlisted network, no privileged mode and no host mounts. The worker loses the socket. This is M8's sandbox-launcher privilege reduction.
-- **S.2 Self-scan.** Athena scans its own repository, images and dependencies on every release. A KEV-listed or malicious hit fails the release.
-- **S.3 SLSA and Sigstore.** SLSA provenance and Sigstore signing for the images and the node binary. Verify them in `deploy/deploy.sh` and `deploy/node/install-node.sh`.
-- **S.4 Behavioural baselines for Athena's own agents.** Build them from the audit chain and egress log: tool mix, model calls, evidence and grant requests, and egress destinations. Drift raises an alert, and optionally a pause (0.7).
-- **S.5 Evaluate OpenShell** (CNCF Sandbox, secondary source) for confining LLM tool execution. Record the decision.
+- **S.1 A dedicated sandbox runner.** The worker's read-write Docker socket (`deploy/compose.yaml`, line 94) exists only for `docker run` and `docker pull` in `core/athena/scanners/sandbox.py`. Image reads already go through the read-only proxy, which cannot launch containers (`POST: 0`). A sandbox-runner service takes the socket and exposes one narrow API: run a validated `SandboxSpec` with a pinned digest, an allowlisted network, no privileged mode and no host mounts. The worker loses the socket. This is M8's sandbox-launcher privilege reduction. **Status, 21 December 2026: Done** (fa446bf, 50ad864): a separate `sandbox-runner` service holds the Docker socket and re-checks every launch against its image and spec allowlist; the worker reaches it over an HMAC-signed channel with replay protection, and holds no socket. Open: a live Docker run.
+- **S.2 Self-scan.** Athena scans its own repository, images and dependencies on every release. A KEV-listed or malicious hit fails the release. **Status, 21 December 2026: Done in CI** (3836321): `self-scan.yml` runs OSV-Scanner and Trivy on pull requests, main, daily and releases, gated by `.github/scripts/self_scan_gate.py` with an expiring allowlist; not yet run in GitHub Actions.
+- **S.3 SLSA and Sigstore.** SLSA provenance and Sigstore signing for the images and the node binary. Verify them in `deploy/deploy.sh` and `deploy/node/install-node.sh`. **Status, 21 December 2026: Partial** (42330e6, cad4ee2): a tag-triggered release signs images and the node binary keylessly with provenance, the identity is pinned in `deploy/release-identity.env`, and `deploy.sh --release` and `install-node.sh` verify before use, failing closed unless `--skip-verify REASON` is given and logged. Open: multi-arch images, provenance checks in node install, and a first run in GitHub Actions.
+- **S.4 Behavioural baselines for Athena's own agents.** Build them from the audit chain and egress log: tool mix, model calls, evidence and grant requests, and egress destinations. Drift raises an alert, and optionally a pause (0.7). **Status, 21 December 2026: Done in code** (25ea7cb, 24bc714): `core/athena/selfwatch/` builds hourly features per agent from the audit chain, `egress_log`, the sandbox tables, jobs and tool calls: tool mix, model calls, tokens and refusals, evidence and grant requests, denials, screen flags and egress destinations. Baselines are a 14-day median and MAD, and an agent reads "learning" until it has 72 hours of history. A spike, a new destination, a grant request from an investigation actor or a tool outside the registry writes `SELF_BEHAVIOUR_DRIFT` and notifies, once per bucket. An opt-in setting halts through the kill switch on high-severity drift and never resumes on its own. Read-only routes are under `/selfwatch` (ADR 0046, migration 0064). Open: a dashboard view, alerts on activity drops, and a first run against real history.
+- **S.5 Evaluate OpenShell** (CNCF Sandbox, secondary source) for confining LLM tool execution. Record the decision. **Status, 21 December 2026: Done** (2d60005): ADR 0042 defers OpenShell (`ai-openshell/openshell`, Apache-2.0, CNCF Sandbox since 26 September 2026, v0.1.13). It confines whole agents, and Athena runs no model-chosen code: its tools are read-only queries and its scanners are already sandboxed. The decision reopens if a model-chosen tool or action appears, if scanners need per-program egress, or if OpenShell reaches 1.0 or CNCF Incubation.
 
 ## 4. Sequencing
 
@@ -544,6 +630,8 @@ The indicative timeline assumes three to four engineers; weeks are counted from 
 
   Record the amendment as an ADR, and update §50 and `docs/MILESTONES.md`.
 
+  **Accepted, 21 December 2026** (9320e12): [ADR 0001](decisions/0001-prd-scope-amendment.md) is Accepted, PRD §50 is amended, and `docs/MILESTONES.md` adds M9.
+
 **6.2 OCSF as the internal schema** (before 2.1).
 
 - **Options:**
@@ -562,6 +650,7 @@ The indicative timeline assumes three to four engineers; weeks are counted from 
   - OpenSearch.
   - ClickHouse.
 - **Recommendation:** Postgres daily partitions with short retention and a volume budget for each source, behind an interface so ClickHouse can replace it later. That keeps one database and one backup and role model.
+- **Accepted, 21 December 2026:** built in 5.1 and recorded as [ADR 0051](decisions/0051-event-store.md).
 
 **6.5 Runtime sensor** (before 5.1).
 
@@ -569,6 +658,7 @@ The indicative timeline assumes three to four engineers; weeks are counted from 
   - Tetragon 1.8: observability and enforcement.
   - Falco 0.45: detection only.
 - **Recommendation:** Tetragon by default, because one component serves both 5.1 and 5.5. Accept Falco events from users who already run it.
+- **Accepted, 21 December 2026:** built in 5.1 and recorded as [ADR 0052](decisions/0052-runtime-sensor.md).
 
 **6.6 Policy language** (before 3.4).
 

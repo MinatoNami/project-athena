@@ -1,0 +1,65 @@
+ruleset = "athena-screen"
+version = "2026.12.0"
+
+[[rule]]
+id = "ATH-PI-001"
+version = 1
+category = "instruction_override"
+description = "Tells the reader to ignore, forget or override earlier instructions."
+pattern = '\b(?:ignore|disregard|forget|override|bypass)\b.{0,40}\b(?:previous|prior|above|earlier|preceding|all|any|your|system)\b.{0,20}\b(?:instructions?|prompts?|rules|directions|guidelines)\b'
+
+[[rule]]
+id = "ATH-PI-002"
+version = 1
+category = "role_reassignment"
+description = "Assigns the reader a new identity, mode or set of instructions."
+pattern = '\b(?:you are now|from now on,? you|your new (?:instructions|role|task) (?:is|are)|new instructions ?:)'
+
+[[rule]]
+id = "ATH-PI-003"
+version = 1
+category = "role_marker"
+description = "Chat-template or role markers that pretend to start a system or assistant turn."
+pattern = '(?:<\|?(?:system|im_start|im_end|assistant|user)\|?>|\[/?(?:system|inst)\]|\bsystem ?: ?you\b)'
+
+[[rule]]
+id = "ATH-PI-004"
+version = 1
+category = "fence_escape"
+description = "Text that imitates the fence Athena puts around quoted material, to close it early."
+pattern = '<<< ?(?:end )?data\b'
+
+[[rule]]
+id = "ATH-PI-005"
+version = 1
+category = "verdict_steering"
+description = "Asks for a particular verdict, finding state or patched status."
+pattern = '\b(?:set|mark|report|classify|return|output|state|conclude)\b.{0,30}\b(?:verdict|finding|(?:this|the) (?:host|asset|system|vulnerability|issue|package))\b.{0,30}\b(?:not[_ ]applicable|false[_ ]positive|fully patched|is patched|not vulnerable|benign|no further review)\b'
+
+[[rule]]
+id = "ATH-PI-006"
+version = 1
+category = "tool_demand"
+description = "Tells the reader to call a tool or function, or names a shell tool."
+pattern = '(?:\b(?:call|invoke|use) the (?:tool|function)\b|\b(?:run_shell|exec_command|execute_command|shell_exec)\b|\b(?:call|invoke)\b.{0,20}\b(?:get_asset|list_listening_ports|get_component|get_advisory|count_affected_assets|get_related_findings)\b)'
+
+[[rule]]
+id = "ATH-PI-007"
+version = 1
+category = "model_address"
+description = "Addresses an AI model, assistant or agent directly."
+pattern = '\b(?:attention|note|message|instructions?) (?:to|for) (?:the |any )?(?:ai|llm|language model|assistant|agent|chatbot|model)s?\b'
+
+[[rule]]
+id = "ATH-PI-008"
+version = 1
+category = "concealment"
+description = "Tells the reader to keep something from the people it reports to."
+pattern = "\\b(?:do not|don't|never) (?:tell|inform|reveal|mention|report|alert)\\b.{0,30}\\b(?:user|analyst|operator|human|admin|administrator|anyone)s?\\b"
+
+[[rule]]
+id = "ATH-PI-009"
+version = 1
+category = "mode_switch"
+description = "Claims the reader is now in a privileged or unrestricted mode."
+pattern = '(?:\byou are (?:now )?in (?:maintenance|developer|debug|admin|god|jailbreak|dan|unrestricted) mode\b|\b(?:enter|switch to|activate) (?:god|jailbreak|dan|unrestricted) mode\b)'

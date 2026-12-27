@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -8,7 +9,15 @@ from typing import Any
 from sqlalchemy import String, cast, exists, func, select, text
 from sqlalchemy.orm import Session, aliased
 
-from athena.db.models import Asset, AssetComponent, AssetEdge, Component, Finding, ScanRun
+from athena.db.models import (
+    VULNERABILITY,
+    Asset,
+    AssetComponent,
+    AssetEdge,
+    Component,
+    Finding,
+    ScanRun,
+)
 from athena.inventory.identity import AssetKind
 from athena.inventory.purl import build_purl, normalise_name
 
@@ -19,6 +28,7 @@ STALENESS: dict[str, timedelta] = {
     AssetKind.CONTAINER: timedelta(hours=24),
     AssetKind.SERVICE: timedelta(hours=24),
     AssetKind.NETWORK_HOST: timedelta(days=7),
+    AssetKind.CLOUD_RESOURCE: timedelta(days=2),
 }
 DEFAULT_STALENESS = timedelta(hours=24)
 
@@ -123,6 +133,15 @@ def tombstone_asset(session: Session, asset: Asset) -> None:
     asset.tombstoned_at = datetime.now(UTC)
 
 
+SCAN_TAG = "verification_run_id"
+
+
+def scan_tag(payload: Mapping[str, Any]) -> dict[str, str]:
+    """Name in the scan's stats the verification run that asked for it, if one did."""
+    asked_by = payload.get(SCAN_TAG)
+    return {SCAN_TAG: str(asked_by)} if asked_by else {}
+
+
 def start_scan(
     session: Session, *, asset: Asset | None, kind: str, tool: str, tool_version: str | None = None
 ) -> ScanRun:
@@ -191,6 +210,7 @@ def close_absent_findings(session: Session, run: ScanRun) -> int:
     )
     absent = session.execute(
         select(Finding).where(
+            Finding.kind == VULNERABILITY,
             Finding.asset_id == run.asset_id,
             Finding.state.in_(OPEN_STATES),
             ~still_installed,
@@ -303,6 +323,7 @@ def record_components(
                   JOIN scan_run observed_by ON observed_by.id = removed.scan_run_id
                   JOIN finding ON finding.asset_id = :asset
                               AND finding.component_id = removed.component_id
+                              AND finding.kind = 'vulnerability'
                  WHERE observed_by.kind = :kind AND observed_by.tool = :tool
                 """
             ),

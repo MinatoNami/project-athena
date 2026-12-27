@@ -90,6 +90,7 @@ CREATE TABLE job (
     run_after timestamptz NOT NULL DEFAULT now(),
     started_at timestamptz, finished_at timestamptz,
     attempts int NOT NULL DEFAULT 0, max_attempts int NOT NULL DEFAULT 5,
+    claim_generation bigint NOT NULL DEFAULT 0,  -- fences out stale workers; only ever increases
     last_error text,
     lease_until timestamptz,               -- a dead worker releases its job
     UNIQUE (kind, key)
@@ -499,7 +500,7 @@ removal    revokes the certificate, tombstones the asset, retains history
 Scanners parse hostile input — crafted archives, adversarial container layers — so they run in ephemeral containers, never in the worker process.
 
 ```text
-image: pinned digest · network: none (registry allowlist during pull only)
+image: pinned digest · network: none, or a declared egress allowlist via the proxy
 mounts: input read-only, one writable tmpfs · user: unprivileged, no-new-privileges,
 seccomp, dropped caps · limits: cpu, memory, pids, wall-clock, output size
 result: schema-validated JSON on stdout
@@ -508,6 +509,18 @@ result: schema-validated JSON on stdout
 Adapters: **Syft** (SBOM), **Trivy** (image/fs/OS/IaC), **OSV-Scanner** (ecosystem matching), **Gitleaks** (secrets, incl. history), **Semgrep** (SAST), **Nmap** (Phase 2). Each is a thin versioned translator to the evidence model, with tool name and version on every evidence row.
 
 A scanner crash or timeout writes a partial `scan_run` with the failure recorded. **It never marks the target clean.**
+
+**Sandbox runner.** Only `sandbox-runner` (`athena sandbox-runner`, `core/athena/scanners/sandbox_runner.py`) holds the Docker socket. The worker builds a `SandboxSpec` as before and `run_sandboxed` sends it, unchanged, over a dedicated internal `runner` network that only the worker and the runner join. The runner exposes two endpoints, `POST /v1/run` and `POST /v1/pull`, and refuses anything else.
+
+- **Authentication.** Each request carries an HMAC-SHA256 signature over method, path, timestamp, a random nonce and the body digest, keyed by `sandbox_runner_secret`, which only the worker and the runner mount. The runner rejects unsigned or altered requests, timestamps more than 60 seconds off, and any nonce it has already seen in that window. Its answers are signed over the request nonce, so a forged "clean" scan result cannot be injected on the wire. Authentication failures are logged, not written to the audit chain, so an unauthenticated caller cannot grow the chain.
+- **Independent validation** (`core/athena/scanners/runner_wire.py`). The runner rebuilds every spec from a strict wire format and never trusts the worker's checks. It refuses unknown fields (`privileged`, `cap_add`, `devices`, `user` and the like); any image that is not one of the configured scanner images pinned by version and `sha256` digest; any mount other than the scan work volume or one job's own directory on it, and reserved targets such as `/etc` or `/proc`; any network other than `none`, or `athena-sandbox` with a declared allowlist; proxy variables; a `DOCKER_HOST` other than the read-only proxy; and limits out of range. It checks the allowlist against its own `ATHENA_SANDBOX_EGRESS_ALLOW` and launches with the same locked-down `docker run` arguments as before (no network or the sandbox network, `--cap-drop ALL`, `--read-only`, uid 10001, no-new-privileges, memory, pids and CPU limits).
+- **Audit.** The runner records `SANDBOX_RUN` before it starts a container and refuses to start if that write fails. It records `SANDBOX_RUN_FINISHED` with the outcome afterwards, `SANDBOX_REFUSED` for every refused spec, and `SANDBOX_PULL` for pulls. The command line is recorded as a digest, because clone URLs can carry credentials.
+- **Ledger ownership.** The runner opens and closes the `sandbox_run` egress grant itself, as the `athena_sandbox_runner` database role. The worker role lost `INSERT` and `UPDATE` on `sandbox_run` (migration 0031), so a compromised worker cannot write itself a wider grant for the egress proxy to honour.
+- **Local mode.** Without `ATHENA_SANDBOX_RUNNER_URL`, `run_sandboxed` runs docker in-process as before. That mode is for development and tests only; the compose deployment always sets the URL and gives the worker no socket.
+
+The choice of channel is recorded in [ADR 0010](decisions/0010-sandbox-runner-channel.md).
+
+**Egress.** A `SandboxSpec` cannot pick a network. A scanner that needs one declares an `EgressAllowlist` (purpose, subject, `host:port` destinations). The runner checks it against `ATHENA_SANDBOX_EGRESS_ALLOW` and Athena's own internal services, records a `sandbox_run`, and starts the container on the internal `athena-sandbox` network with a per-run proxy token. `egress-proxy` (`athena egress-proxy`, `core/athena/scanners/egress_proxy.py`) is the only route off that network: it permits a run's own destinations while the run is open, refuses names resolving to loopback, link-local or (for external hosts) private addresses, and records every attempt in `sandbox_connection`. An open connection does not outlive its grant: the proxy cuts it at the run's `expires_at` and, by re-reading the grant every two seconds, shortly after the run is closed. A peer that stops reading is dropped after the idle timeout. Each sandbox container has a unique name, and the runner force-removes it by that name when the scan times out or is interrupted. When `sandbox-runner` is told to stop, it refuses new sandboxes, force-removes the live ones and closes their ledger and audit entries before it exits. Today the git clone declares its repository host, the Syft image scan declares the Docker socket proxy, and the opt-in OSV-Scanner reachability scan declares `api.osv.dev`, `proxy.golang.org` and `sum.golang.org` ([ADR 0047](decisions/0047-osv-scanner-reachability-scan.md)); every other scanner runs with no network.
 
 ---
 
@@ -617,6 +630,26 @@ athena_scan_failures_total{tool}
 
 Alerts ship with the product: intel stale > 6h, node unseen > 24h, sustained queue depth, budget > 80%, any egress block, any audit-chain failure.
 
+**Built so far (fleet view F6).** The api process serves `/metrics` in the Prometheus text format with three fleet series; the others above are not exported yet.
+
+| Series | Type | Meaning |
+|---|---|---|
+| `athena_node_last_seen_seconds{node,node_id}` | gauge | Unix time of the node's last signed request; enrolled, unrevoked nodes that have reported. `node` is the display name, `node_id` disambiguates duplicates. |
+| `athena_nodes{status}` | gauge | Nodes by fleet status (`reporting`, `late`, `offline`, `never_reported`, `revoked`), computed at scrape time. |
+| `athena_node_collector_failures_total{capability}` | counter | Failed collector runs in `node_task` across the fleet; resets if task history is pruned. |
+
+`/metrics` is unauthenticated so a scraper can read it, and it carries node names: bind the api listener to the internal network and scrape it there, never through a public proxy. The web BFF only proxies `/api/v1/*`; as a second line, core answers 404 to a `/metrics` request carrying the BFF's `X-Athena-Client-IP` header or any cookie. `ATHENA_OPS_METRICS_ENABLED=false` turns the route off (404).
+
+The node-unseen alert is a notification, raised by the `nodes.status_sweep` worker job (every minute) after it updates statuses. Rules live in `core/athena/nodes/alerts.py`; delivery goes through the normal notify dispatcher, so the existing channels, quiet hours, budget and digest apply.
+
+| Kind | When | Urgency | Dedupe key (`notification.group_key`) |
+|---|---|---|---|
+| `node.offline` | status `offline` and unseen longer than `ATHENA_NODE_ALERT_AFTER_SECONDS` (default 86400). Never-reported and revoked nodes do not alert. | urgent | `(node_id, status_changed_at)` of the offline status |
+| `node.back_online` | the node is `reporting` again and has an offline alert without an answer | routine | the answered offline alert's silence |
+| `node.collection_failing` | the same collector's last 3 completed runs failed (`succeeded=false` or scan `failed`); any run that did not fail ends the streak | routine | `(node_id, capability, first failure of the streak)` |
+
+A key that exists in any notification state is never sent again, and node rows are locked `FOR UPDATE SKIP LOCKED` while their alerts are decided, so re-running the sweep, a restarted worker or two concurrent sweeps do not resend. No new table was needed.
+
 ---
 
 # 18. Deployment
@@ -637,7 +670,8 @@ services:
     networks: [private]                  # never published
 
   api:       { image: athena-core,     command: athena serve,      networks: [private] }
-  worker:    { image: athena-core,     command: athena worker,     networks: [private],
+  worker:    { image: athena-core,     command: athena worker,     networks: [private, runner] }
+  sandbox-runner: { image: athena-core, command: athena sandbox-runner, networks: [private, runner],
                volumes: ["/var/run/docker.sock:/var/run/docker.sock"] }   # sandbox launcher
   scheduler: { image: athena-core,     command: athena scheduler,  networks: [private] }
   executor:  { image: athena-executor, command: athena executor,   networks: [private] }
@@ -650,11 +684,11 @@ services:
     networks: [private, public]
 
 volumes: { athena-db: {} }
-networks: { private: {internal: true}, public: {} }
+networks: { private: {internal: true}, runner: {internal: true}, public: {} }
 secrets:  { db_password: {file: ./secrets/db_password} }
 ```
 
-The `docker.sock` mount on `worker` launches the scanner sandbox. It is a real privilege, documented as such; reducing it is a Phase 2 item (§23).
+The `docker.sock` mount on `sandbox-runner` launches the scanner sandbox. It is a real privilege, so it lives in a service that does nothing else: the worker has no socket and can only ask the runner, over a signed channel, to run a validated `SandboxSpec` (§12). The `docker-proxy` service keeps a read-only socket for image reads and cannot start containers.
 
 **Bootstrap:** migrations run automatically → first run prints a single-use admin token to the log → operator creates the account and enables MFA → onboarding wizard (AI mode and data policy → repository → node → network scope) → first patrol, baseline captured.
 
@@ -753,7 +787,7 @@ Import linting enforces the boundaries in CI — `executor` may not import `llm`
 
 # 23. Open Questions
 
-1. **Sandbox launcher privilege.** The Docker socket mount on `worker` is a real privilege. Alternatives: a narrow sandbox-runner service, rootless Podman, gVisor. Decide before Phase 2.
+1. **Sandbox launcher privilege.** Settled: the socket moved from `worker` to a narrow `sandbox-runner` service (§12, [ADR 0010](decisions/0010-sandbox-runner-channel.md)). The runner itself still holds a root-equivalent socket; rootless Podman or gVisor under the runner remain options to shrink it further.
 2. **Reachability analysis.** Call-graph reachability for Python/JS is research-grade. Ship without it and rely on exposure and runtime signals, or restrict it to tractable ecosystems? Materially affects the `reach` factor.
 3. **Repository write access.** Direct PR creation versus diff-only in v1. Diff-only is safer and slower to adopt.
 4. **Minimum viable local model.** Determines whether `local_only` is a real product or a checkbox. Must be measured against the corpus.
@@ -817,6 +851,10 @@ over the same checkout, in the §12 sandbox with no network. Results land in
 - Only a **succeeded** scan resolves findings it no longer sees, and a code scan never
   refreshes inventory freshness. Only the working tree is searched (the checkout is
   shallow); every run says so.
+- With `ATHENA_REACHABILITY_SCANS_ENABLED`, **OSV-Scanner** runs Go call analysis
+  over the same checkout and queues `reachability.record`. That job correlates the
+  asset, then stores `reachability` evidence for the groups OSV-Scanner analysed. A
+  failed or partial run records nothing ([ADR 0047](decisions/0047-osv-scanner-reachability-scan.md)).
 
 ### Exports
 

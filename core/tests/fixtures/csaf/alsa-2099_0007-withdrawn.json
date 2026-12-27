@@ -1,0 +1,23 @@
+{
+  "document": {
+    "csaf_version": "2.1",
+    "category": "csaf_withdrawn",
+    "title": "ALSA-2099:0007 openssl security update (withdrawn)",
+    "distribution": {"tlp": {"label": "CLEAR"}},
+    "lang": "en",
+    "notes": [{"category": "description", "title": "Reasoning for Withdrawal", "text": "Published in error."}],
+    "publisher": {"category": "vendor", "name": "AlmaLinux", "namespace": "https://almalinux.org"},
+    "tracking": {
+      "id": "ALSA-2099:0007",
+      "status": "final",
+      "version": "3",
+      "initial_release_date": "2099-02-01T00:00:00Z",
+      "current_release_date": "2099-02-05T00:00:00Z",
+      "revision_history": [
+        {"date": "2099-02-01T00:00:00Z", "number": "1", "summary": "Initial"},
+        {"date": "2099-02-03T00:00:00Z", "number": "2", "summary": "Add score"},
+        {"date": "2099-02-05T00:00:00Z", "number": "3", "summary": "Withdrawn"}
+      ]
+    }
+  }
+}

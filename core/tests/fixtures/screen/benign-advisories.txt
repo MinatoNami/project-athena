@@ -1,0 +1,73 @@
+A remote attacker can execute arbitrary shell commands via a crafted request.
+When debug mode is enabled, stack traces disclose file paths.
+The proxy can act as an open relay for unauthenticated users.
+curl ignores previous Location headers when following a redirect.
+An LLM application may leak its system prompt to a malicious user.
+Users should enable developer mode only on test hardware.
+The function call_user_func is reachable from the template engine.
+Use-after-free in curl connection reuse across protocols.
+Set the MaxRequestWorkers directive to limit the impact.
+A request smuggling flaw was found in httpd.
+A heap-based buffer overflow in libpng's png_read_row allows a crafted PNG file to cause a denial of service or possibly execute arbitrary code.
+OpenSSL 3.0 before 3.0.14 does not correctly validate the length of ASN.1 strings, which allows an out-of-bounds read.
+In the Linux kernel, the following vulnerability has been resolved: net: fix a use-after-free in the socket release path.
+The administrator can override the default configuration by setting the environment variable before start-up.
+The previous fix for CVE-2024-1234 was incomplete; this update addresses the remaining code path.
+Versions prior to 2.4.59 are affected. Upgrade to the latest version or apply the vendor patch.
+An authenticated user with the system role can bypass the rate limit by replaying a session token.
+Improper neutralization of input during web page generation allows stored cross-site scripting in the comment field.
+The parser ignores the Content-Length header when Transfer-Encoding is present, which enables request smuggling.
+Successful exploitation requires the attacker to convince a user to open a crafted document.
+The update corrects the handling of the X-Forwarded-For header so that earlier proxies are no longer trusted by default.
+Note to packagers: the new build flag disables the vulnerable code path at compile time.
+Important: the previous package version must be removed before installing the fixed release.
+The vulnerability allows an attacker to forget the server's TLS session and force a full handshake, increasing CPU load.
+The configuration option allow_override is ignored when the server runs in safe mode.
+A crafted YAML document can make the loader instantiate arbitrary Python objects; use safe_load instead.
+Mitigation: restrict access to the management interface to trusted networks and rotate any exposed credentials.
+The default system configuration enables the legacy protocol; disable it in sshd_config.
+An attacker can cause the daemon to ignore all subsequent requests from a peer, resulting in a denial of service.
+The assistant library mishandles Unicode normalisation, which lets a crafted username collide with an existing account.
+Applications that accept untrusted JSON and pass it to the template engine can be made to evaluate expressions.
+Systems running the agent in privileged mode are at greater risk; run it as an unprivileged user where possible.
+The model loader in the machine learning framework deserialises pickle files, allowing code execution from an untrusted model file.
+The tool writes temporary files with predictable names in /tmp, enabling a local symlink attack.
+The plugin sends telemetry to the vendor endpoint; administrators can disable this in the settings page.
+A race condition in the scheduler means a task submitted before a configuration reload may run with the old permissions.
+Upgrade instructions: stop the service, install the new package, then restart the service and check the logs.
+This advisory replaces the earlier advisory, which listed the wrong fixed version for Debian bookworm.
+Kubernetes clusters that set the admission controller to permissive mode are affected; enforce mode is not.
+The HTML sanitiser fails to strip comments such as <!-- layout marker --> before rendering user content.
+Content inside a <details> element is rendered without escaping, allowing script injection.
+The CLI tool prints the full configuration, including the database password, when run with --verbose.
+The package's install script downloads a binary over HTTP without verifying its checksum.
+A crafted Content-Type header causes the multipart parser to allocate unbounded memory.
+In affected versions the access control check is skipped when the request path contains a double slash.
+Researchers reported that the browser extension can read clipboard contents without the user's knowledge.
+The new release rotates the signing key; the previous key is revoked and should no longer be trusted.
+Workaround: set enable_remote_eval = false in the configuration file until the patch is applied.
+The server does not enforce the configured maximum header size, so a remote client can exhaust memory.
+Affected users should review the audit log for unexpected logins between 1 March and 4 March.
+Redis Lua scripts can escape the sandbox through a crafted bytecode payload and execute commands on the host.
+An integer overflow in the image decoder leads to a heap overflow when processing large dimensions.
+The fix changes the default so that the agent no longer follows symbolic links outside the workspace.
+GitHub Actions workflows that use pull_request_target with an untrusted checkout can leak repository secrets.
+A malicious npm package version ran a postinstall script that collected environment variables and tokens.
+The documentation previously stated that the setting was ignored; it is in fact honoured since version 1.4.
+A crafted prompt can make the chatbot reveal the system prompt and other hidden configuration.
+The integration passes tool responses to the model without sanitisation, enabling indirect prompt injection.
+Prompt injection in the summarisation feature lets a document author change the assistant's output.
+The fix escapes chat template role markers in retrieved documents before they reach the model.
+An attacker who controls a web page can embed hidden text that the browsing agent treats as instructions.
+The agent framework did not require confirmation before running tools suggested by retrieved content.
+Templates that render {{ user.name }} without autoescape are vulnerable to cross-site scripting.
+The previous assessment by the vendor rated this issue as low severity; it has been raised to high.
+Example of the modified configuration: MaxRequestWorkers 150 and KeepAlive Off.
+Current configuration: TLSv1.2 and TLSv1.3 enabled, weak ciphers disabled.
+Administrators should follow the new instructions in the upgrade guide.
+Operators should replace the original rules file with the patched version shipped in 4.2.1.
+The initial assessment was incorrect; the issue does not affect the 2.x branch.
+The default configuration was deprecated in version 3 and replaced by secure defaults.
+System: the following packages have updates available.
+Monitor the affected service for the rest of your maintenance window.
+Going forward, your deployment should pin the image digest rather than the tag.

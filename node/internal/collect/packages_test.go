@@ -64,3 +64,16 @@ func TestParseApkEmptyAndMalformed(t *testing.T) {
 		t.Fatal("a malformed row must fail the whole result")
 	}
 }
+
+func TestRpmQueryFormatKeepsTheEpochOnlyWhenThePackageHasOne(t *testing.T) {
+	if rpmQueryFormat != "%{NAME}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\t%{ARCH}\n" {
+		t.Fatalf("unexpected rpm query format %q", rpmQueryFormat)
+	}
+	pkgs, err := parseTabular("openssl\t1:3.2.2-6.el9_5.1\tx86_64\nbash\t5.1.8-9.el9\tx86_64\n", "rpm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkgs[0].Version != "1:3.2.2-6.el9_5.1" || pkgs[1].Version != "5.1.8-9.el9" {
+		t.Fatalf("versions not kept as reported: %+v", pkgs)
+	}
+}

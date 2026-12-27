@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from athena.config import get_settings
 from athena.db.models import Notification
+from athena.notify.outbound import fan_out, flush_digest, last_digest_at
 
 log = structlog.get_logger(__name__)
 
@@ -72,15 +73,17 @@ def emit(
         .returning(Notification.id)
     )
     notification_id = session.execute(stmt).scalar_one()
-    notification = session.get(Notification, notification_id)
+    notification = session.get(Notification, notification_id, populate_existing=True)
 
     if subject and subject not in (notification.subjects or []):
         existing = list(notification.subjects or [])
         if len(existing) < MAX_LISTED_SUBJECTS:
             existing.append(subject)
             notification.subjects = existing
-    if urgency == URGENT:
+    if urgency == URGENT and notification.urgency != URGENT:
         notification.urgency = URGENT
+        notification.title = title
+        notification.body = body
     return notification
 
 
@@ -110,7 +113,7 @@ def dispatch(session: Session, *, now: datetime | None = None) -> dict[str, Any]
     budget = max(0, settings.notify_max_per_window - _sent_in_window(
         session, minutes=settings.notify_window_minutes
     ))
-    sent, digested = 0, 0
+    sent, digested, outbound = 0, 0, 0
 
     for notification in pending:
         urgent = notification.urgency == URGENT
@@ -119,6 +122,7 @@ def dispatch(session: Session, *, now: datetime | None = None) -> dict[str, Any]
             notification.sent_at = moment
             notification.channel = "inapp"
             sent += 1
+            outbound += fan_out(session, notification)
             continue
         if quiet or budget <= 0:
             notification.state = "digested"
@@ -131,13 +135,24 @@ def dispatch(session: Session, *, now: datetime | None = None) -> dict[str, Any]
         notification.channel = "inapp"
         sent += 1
         budget -= 1
+        outbound += fan_out(session, notification)
+
+    digest_included, digest_queued = 0, 0
+    if not quiet:
+        previous = last_digest_at(session)
+        window = timedelta(minutes=settings.notify_window_minutes)
+        if previous is None or previous <= moment - window:
+            digest_included, digest_queued = flush_digest(session)
 
     outcome = {
         "sent": sent,
         "digested": digested,
         "quiet_hours": quiet,
         "pending_before": len(pending),
+        "outbound_queued": outbound,
+        "digest_included": digest_included,
+        "digest_queued": digest_queued,
     }
-    if sent or digested:
+    if sent or digested or digest_included:
         log.info("notify.dispatched", **outcome)
     return outcome

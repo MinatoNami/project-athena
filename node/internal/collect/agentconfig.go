@@ -1,0 +1,206 @@
+package collect
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	MaxAgentConfigFiles = 128
+	MaxAgentConfigBytes = 1 << 20
+	MaxServerNames      = 64
+	MaxServerNameBytes  = 128
+)
+
+var AgentConfigDirs = []string{
+	"/etc/claude-code",
+	"/etc/codex",
+	"/etc/gemini-cli",
+	"/etc/mcp",
+	"/etc/cursor",
+	"/etc/opt/claude-code",
+}
+
+var agentConfigSuffixes = []string{".json", ".toml"}
+
+type AgentConfig struct {
+	Path        string   `json:"path"`
+	SHA256      string   `json:"sha256,omitempty"`
+	Size        int64    `json:"size"`
+	Format      string   `json:"format"`
+	ServerNames []string `json:"server_names"`
+	NamesCapped bool     `json:"names_capped,omitempty"`
+	ParseError  string   `json:"parse_error,omitempty"`
+	Unread      string   `json:"unread,omitempty"`
+}
+
+type AgentConfigReport struct {
+	Dirs      []string       `json:"dirs"`
+	UserPaths []string       `json:"user_paths"`
+	Configs   []AgentConfig  `json:"configs"`
+	Errors    []CollectError `json:"errors"`
+	Truncated bool           `json:"truncated"`
+}
+
+func AgentConfigs(args map[string]any) (AgentConfigReport, error) {
+	requested, err := requestedUserPaths(args)
+	if err != nil {
+		return AgentConfigReport{}, err
+	}
+	report := scanAgentConfigDirs(AgentConfigDirs)
+	if len(requested) == 0 || report.Truncated {
+		return report, nil
+	}
+	local, err := LocalUserPaths()
+	if err != nil {
+		return AgentConfigReport{}, err
+	}
+	scanUserConfigs(&report, requested, local)
+	return report, nil
+}
+
+func scanAgentConfigDirs(dirs []string) AgentConfigReport {
+	report := AgentConfigReport{Dirs: dirs, UserPaths: []string{}, Configs: []AgentConfig{}, Errors: []CollectError{}}
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			report.Errors = append(report.Errors, CollectError{Path: dir, Reason: errorReason(err)})
+			continue
+		}
+		for _, e := range entries {
+			format := agentConfigFormat(e.Name())
+			if format == "" {
+				continue
+			}
+			if len(report.Configs) >= MaxAgentConfigFiles {
+				report.Truncated = true
+				return report
+			}
+			report.Configs = append(report.Configs, readAgentConfig(filepath.Join(dir, e.Name()), format))
+		}
+	}
+	return report
+}
+
+func agentConfigFormat(name string) string {
+	for _, suffix := range agentConfigSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return strings.TrimPrefix(suffix, ".")
+		}
+	}
+	return ""
+}
+
+func readAgentConfig(path, format string) AgentConfig {
+	out := AgentConfig{Path: path, Format: format, ServerNames: []string{}}
+	info, err := os.Lstat(path)
+	if err != nil {
+		out.Unread = errorReason(err)
+		return out
+	}
+	out.Size = info.Size()
+	if !info.Mode().IsRegular() {
+		out.Unread = "not a regular file"
+		return out
+	}
+	data, err := readCapped(path, info, MaxAgentConfigBytes)
+	if err != nil {
+		out.Unread = errorReason(err)
+		return out
+	}
+	out.SHA256 = sha256Hex(data)
+	var names []string
+	switch format {
+	case "json":
+		names, err = jsonServerNames(data)
+	case "toml":
+		names, err = tomlServerNames(data)
+	}
+	if err != nil {
+		out.ParseError = "not valid " + strings.ToUpper(format)
+	}
+	out.ServerNames, out.NamesCapped = capNames(names)
+	return out
+}
+
+func jsonServerNames(data []byte) ([]string, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	names, err := serverTable(doc["mcpServers"])
+	if err != nil {
+		return nil, err
+	}
+	names = append(names, objectKeys(doc["servers"])...)
+	var mcp map[string]json.RawMessage
+	if json.Unmarshal(doc["mcp"], &mcp) == nil {
+		nested, err := serverTable(mcp["servers"])
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, nested...)
+	}
+	return names, nil
+}
+
+// serverTable is objectKeys for a key that only ever holds MCP servers: a value of another type is
+// damage, not a config with no servers.
+func serverTable(raw json.RawMessage) ([]string, error) {
+	var obj map[string]json.RawMessage
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, errors.New("the MCP server table is not an object")
+		}
+	}
+	return objectKeys(raw), nil
+}
+
+func objectKeys(raw json.RawMessage) []string {
+	var obj map[string]json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &obj) != nil {
+		return nil
+	}
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func capNames(names []string) ([]string, bool) {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, n := range names {
+		n = truncateUTF8(strings.ToValidUTF8(n, "?"), MaxServerNameBytes)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	if len(out) > MaxServerNames {
+		return out[:MaxServerNames], true
+	}
+	return out, false
+}
+
+func truncateUTF8(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}

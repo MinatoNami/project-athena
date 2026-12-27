@@ -34,7 +34,18 @@ const VERBS: Record<string, string> = {
   STEP_UP_FAILED: 'failed to re-authenticate',
   JOB_ENQUEUED: 'enqueued a job',
   NODE_ENROLLED: 'enrolled a node',
-  NODE_REMOVED: 'removed a node',
+  NODE_REVOKED: 'revoked a node',
+  NODE_ENROLMENT_TOKEN_MINTED: 'minted a node enrolment token',
+  NODE_ENROLMENT_REJECTED: 'rejected a node enrolment',
+  NODE_REQUEST_REJECTED: 'rejected a node request',
+  NODE_REPLAY_REJECTED: 'rejected a replayed node request',
+  NODE_COLLECTION_REQUESTED: 'requested a node collection',
+  NODE_STATUS_CHANGED: 'changed a node status',
+  NODE_READ_SCOPE_WIDENED: "widened a node's read scope",
+  NODE_READ_SCOPE_NARROWED: "narrowed a node's read scope",
+  NODE_GRANT_DELIVERED: 'delivered a grant to a node',
+  NODE_GRANT_RESULT: 'received a grant result from a node',
+  NODE_GRANT_RESULT_REJECTED: 'rejected a grant result from a node',
   INTEL_REFRESH_REQUESTED: 'requested an intelligence refresh',
   BOOTSTRAP: 'created the first account',
 }
@@ -42,7 +53,7 @@ function verb(action: string) {
   return VERBS[action] ?? action.toLowerCase().replace(/_/g, ' ')
 }
 function isFailure(action: string) {
-  return action.endsWith('_FAILED') || action.includes('DENIED')
+  return action.endsWith('_FAILED') || action.endsWith('_REJECTED') || action.includes('DENIED')
 }
 function subjectLabel(subject: string) {
   const [kind, id] = subject.split(':')

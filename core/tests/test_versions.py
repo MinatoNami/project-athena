@@ -549,3 +549,98 @@ def test_apk_equal_under_apk_tools(a: str, b: str) -> None:
 def test_apk_rejects_versions_apk_tools_does_not_parse(bad: str) -> None:
     with pytest.raises(UncomparableVersions):
         compare("apk", bad, "1.0")
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "expected"),
+    [
+        ("1.0~~", "1.0~", -1),
+        ("1.0~^", "1.0~", 1),
+        ("1.0~", "1.0^", -1),
+        ("1.0^~", "1.0^", -1),
+        ("1.0^20230101-1.el9", "1.0.1-1.el9", -1),
+        ("1.0-1.el9", "1.0^git1-1.el9", -1),
+        ("1.0~rc1-1.el9", "1.0-1.el9", -1),
+        ("1.0-1~beta", "1.0-1", -1),
+        ("1.0-1", "1.0-1^post", -1),
+        ("1.0-1.el8_6.2", "1.0-1.el8_6.10", -1),
+        ("2.4.53-11.el9_2.4", "0:2.4.53-11.el9_2.5", -1),
+        (
+            "2.4.37-47.module+el8.6.0+12345+abcdef",
+            "2.4.37-47.module+el8.6.0+12346+abcdef",
+            -1,
+        ),
+        ("1:1.8.0.41.b04-1.el8", "1:1.8.0.402.b06-2.el8", -1),
+        ("1.8.0.402.b06-2.el8", "1:1.8.0.41.b04-1.el8", -1),
+    ],
+)
+def test_rpm_caret_tilde_and_release_vectors(a: str, b: str, expected: int) -> None:
+    assert compare("rpm", a, b) == expected
+    assert compare("rpm", b, a) == -expected
+
+
+JAVA_UPDATE_NUMBERS = [
+    ("1.8.0_41", "1.8.0_402"),
+    ("1.8.0_41-b04", "1.8.0_402-b06"),
+    ("1.8.0_402", "1.8.1"),
+    ("11.0.2", "11.0.10"),
+]
+
+
+@pytest.mark.parametrize("ecosystem", ["generic", "maven"])
+@pytest.mark.parametrize(("lower", "higher"), JAVA_UPDATE_NUMBERS)
+def test_java_update_numbers_compare_as_numbers(ecosystem: str, lower: str, higher: str) -> None:
+    assert compare(ecosystem, lower, higher) == -1, f"{lower} should sort below {higher}"
+    assert compare(ecosystem, higher, lower) == 1
+
+
+@pytest.mark.parametrize(("lower", "higher"), [("8u41", "8u402"), ("8u9", "8u10"), ("21", "21u1")])
+def test_generic_compares_digit_runs_inside_a_token_as_numbers(lower: str, higher: str) -> None:
+    assert compare("generic", lower, higher) == -1, f"{lower} should sort below {higher}"
+    assert compare("generic", higher, lower) == 1
+
+
+def test_a_java_update_range_fixed_in_a_later_update():
+    assert in_affected_range("generic", "1.8.0_41", introduced="0", fixed="1.8.0_402")
+    assert not in_affected_range("generic", "1.8.0_402", introduced="0", fixed="1.8.0_402")
+    assert in_affected_range("maven", "1.8.0_41", introduced="0", fixed="1.8.0_402")
+
+
+MAVEN_QUALIFIER_ORDER = [
+    "1-alpha2snapshot", "1-alpha2", "1-alpha-123", "1-beta-2", "1-beta123", "1-m2", "1-m11",
+    "1-rc", "1-cr2", "1-rc123", "1-SNAPSHOT", "1", "1-sp", "1-sp2", "1-sp123", "1-abc",
+    "1-def", "1-pom-1", "1-1-snapshot", "1-1", "1-2", "1-123",
+]
+MAVEN_NUMBER_ORDER = [
+    "2.0", "2.0.a", "2-1", "2.0.2", "2.0.123", "2.1.0", "2.1-a", "2.1b", "2.1-c", "2.1-1",
+    "2.1.0.1", "2.2", "2.123", "11.a2", "11.a11", "11.b2", "11.b11", "11.m2", "11.m11", "11",
+    "11.a", "11b", "11c", "11m",
+]
+
+
+@pytest.mark.parametrize("order", [MAVEN_QUALIFIER_ORDER, MAVEN_NUMBER_ORDER])
+def test_maven_matches_comparable_version_test_orderings(order: list[str]) -> None:
+    for i, lower in enumerate(order):
+        for higher in order[i + 1 :]:
+            assert compare("maven", lower, higher) == -1, f"{lower} should sort below {higher}"
+            assert compare("maven", higher, lower) == 1
+
+
+@pytest.mark.parametrize(
+    ("lower", "higher"),
+    [
+        ("0.1.0_alpha", "0.1.3_alpha"),
+        ("0.1.0_alpha", "0.1.0_alpha2"),
+        ("1.0_alpha9", "1.0_alpha10"),
+        ("1.0.4-r3", "2.2.39-r1"),
+        ("1.0_p1-r1", "1.0_p1-r2"),
+        ("1.2.3", "1.2.3_git20230101"),
+        ("1.2.3_git20230101", "1.2.3_git20230102"),
+        ("1.2.3_rc1-r5", "1.2.3-r0"),
+        ("3.0.13-r0", "3.0.13-r1"),
+        ("3.3.2-r0", "3.3.2_p1-r0"),
+    ],
+)
+def test_apk_more_vectors(lower: str, higher: str) -> None:
+    assert compare("apk", lower, higher) == -1, f"{lower} should sort below {higher}"
+    assert compare("apk", higher, lower) == 1

@@ -218,7 +218,7 @@ def test_image_products_are_oci_purls_on_the_digest(session, estate):
 def test_sbom_lists_components_and_admits_a_partial_scan(session, estate):
     image, found = estate
     bom = sbom_for(session, image)
-    assert bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.6"
+    assert bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.7"
     assert len(bom["components"]) == len(found)
     assert all(c["purl"].startswith("pkg:pypi/") for c in bom["components"])
     props = {p["name"]: p["value"] for p in bom["metadata"]["properties"]}

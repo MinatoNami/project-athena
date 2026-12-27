@@ -1,0 +1,39 @@
+title: Rclone or WinSCP copying data off the host
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a05
+status: test
+description: SafePay exfiltrates with RClone to cloud storage; WinSCP scripted uploads are used the same way.
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa26-293a
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.exfiltration
+  - attack.t1567.002
+  - attack.t1048
+logsource:
+  category: process_creation
+detection:
+  rclone_image:
+    Image|endswith:
+      - /rclone
+      - \rclone.exe
+  rclone_cmd:
+    CommandLine|contains: rclone
+  rclone_action:
+    CommandLine|contains:
+      - ' copy '
+      - ' sync '
+      - ' move '
+  winscp:
+    Image|endswith:
+      - \winscp.exe
+      - \winscp.com
+    CommandLine|contains:
+      - '/script'
+      - '/command'
+    CommandLine|contains|all:
+      - put
+  condition: ((rclone_image or rclone_cmd) and rclone_action) or winscp
+falsepositives:
+  - Sanctioned backups with rclone to a known bucket
+level: high

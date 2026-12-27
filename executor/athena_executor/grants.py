@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -25,6 +25,10 @@ class GrantRejected(Exception):
         self.reason = reason
 
 
+class GrantExpired(GrantRejected):
+    pass
+
+
 @dataclass(frozen=True)
 class VerifiedGrant:
     action: str
@@ -36,6 +40,7 @@ class VerifiedGrant:
     issued_at: datetime
     expires_at: datetime
     payload: Mapping[str, Any]
+    signature: bytes = b""
 
 
 def key_fingerprint(public_key: bytes) -> str:
@@ -79,7 +84,7 @@ class GrantVerifier:
             return False
         return True
 
-    def admit(self, grant: Mapping[str, Any], signature: bytes) -> VerifiedGrant:
+    def authenticate(self, grant: Mapping[str, Any], signature: bytes) -> VerifiedGrant:
         if self._key is None or self.key_id is None:
             raise GrantRejected("no grant public key is configured")
         body = {k: v for k, v in grant.items() if k != "signature"}
@@ -87,6 +92,12 @@ class GrantVerifier:
         verified = _parse(body)
         if not hmac.compare_digest(verified.key_id.encode(), self.key_id.encode()):
             raise GrantRejected("grant names a key this executor does not trust")
+        return replace(verified, signature=bytes(signature))
+
+    def admit(
+        self, grant: Mapping[str, Any], signature: bytes, *, remember_nonce: bool = True
+    ) -> VerifiedGrant:
+        verified = self.authenticate(grant, signature)
         now = self._now()
         if verified.expires_at <= verified.issued_at:
             raise GrantRejected("grant expires before it is issued")
@@ -95,8 +106,9 @@ class GrantVerifier:
         if verified.issued_at > now + self._clock_skew:
             raise GrantRejected("grant is issued in the future")
         if now >= verified.expires_at:
-            raise GrantRejected("grant has expired")
-        self._consume_nonce(verified.nonce, verified.expires_at, now)
+            raise GrantExpired("grant has expired")
+        if remember_nonce:
+            self._consume_nonce(verified.nonce, verified.expires_at, now)
         return verified
 
     def _now(self) -> datetime:

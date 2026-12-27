@@ -1,0 +1,26 @@
+{
+  "apiVersion": "cilium.io/v1",
+  "kind": "TracingPolicyNamespaced",
+  "metadata": {"name": "Not_A_DNS_Name"},
+  "spec": {
+    "enforcers": [{"calls": ["sys_write"]}],
+    "kprobes": [
+      {
+        "call": "sys_write",
+        "args": [{"index": 0, "type": "banana"}],
+        "selectors": [
+          {
+            "matchArgs": [
+              {"index": 0, "operator": "Roughly", "values": ["1"]},
+              {"index": 0, "operator": "Equal", "values": ["1", "2", "3", "4", "5"]},
+              {"index": 3, "operator": "Equal", "values": ["1"]}
+            ],
+            "matchNamespaces": [{"namespace": "Galaxy", "operator": "In", "values": ["1"]}],
+            "matchActions": [{"action": "GetUrl", "argUrl": "http://example.test"}],
+            "matchEverything": []
+          }
+        ]
+      }
+    ]
+  }
+}

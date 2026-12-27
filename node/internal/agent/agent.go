@@ -62,6 +62,10 @@ func Enrol(coreURL, token, dir string) (*State, error) {
 		return nil, err
 	}
 
+	userPaths, err := collect.LocalUserPaths()
+	if err != nil {
+		return nil, fmt.Errorf("per-user paths: %w", err)
+	}
 	info, _ := collect.SystemInfo()
 	body, err := json.Marshal(map[string]any{
 		"token":         token,
@@ -71,6 +75,7 @@ func Enrol(coreURL, token, dir string) (*State, error) {
 		"platform":      info.OS,
 		"arch":          runtime.GOARCH,
 		"agent_version": Version,
+		"user_paths":    userPaths,
 	})
 	if err != nil {
 		return nil, err
@@ -110,7 +115,7 @@ func Enrol(coreURL, token, dir string) (*State, error) {
 		return nil, err
 	}
 	slog.Info("enrolled", "node_id", out.NodeID, "asset_id", out.AssetID,
-		"capabilities", out.Capabilities)
+		"capabilities", out.Capabilities, "user_paths", userPaths)
 	return state, nil
 }
 
@@ -126,10 +131,14 @@ func (s *State) client() (*client.Client, error) {
 	return client.New(s.CoreURL, s.NodeID, priv, corePub, Version), nil
 }
 
-func Run(state *State, stop <-chan struct{}) error {
+func Run(state *State, dir string, stop <-chan struct{}) error {
 	c, err := state.client()
 	if err != nil {
 		return err
+	}
+	results, err := openOutcomes(dir)
+	if err != nil {
+		slog.Warn("cannot read saved grant results", "error", err)
 	}
 	slog.Info("agent started", "core", state.CoreURL, "node_id", state.NodeID, "version", Version)
 
@@ -154,13 +163,19 @@ func Run(state *State, stop <-chan struct{}) error {
 		backoff = pollInterval
 
 		for _, task := range tasks {
-			executeAndReport(c, task)
+			executeAndReport(c, task, results)
 		}
 		sleep(pollInterval, stop)
 	}
 }
 
-func executeAndReport(c *client.Client, task client.Task) {
+func executeAndReport(c *client.Client, task client.Task, results *outcomes) {
+	if task.Capability == HelperCapability {
+		if err := handleGrantTask(c, task, helperSocket(), results); err != nil {
+			slog.Error("could not report grant result", "task", task.TaskID, "error", err)
+		}
+		return
+	}
 	if err := task.Verify(c.CorePublicKey); err != nil {
 		slog.Error("refusing task", "task", task.TaskID, "error", err)
 		_ = c.SubmitResult(client.Result{

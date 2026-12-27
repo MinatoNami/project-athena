@@ -1,0 +1,38 @@
+title: Data uploaded by curl or wget from a CI runner job
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a09
+status: test
+description: wfx-loot steps post stolen secrets with curl or wget from inside the runner job. Downloads are normal in CI; uploads of local data from a job are not.
+references:
+  - https://www.aikido.dev/blog/compromised-github-accounts-push-ci-secret-stealer-to-tens-of-thousands-of-repositories
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.exfiltration
+  - attack.t1041
+  - attack.t1567
+logsource:
+  category: process_creation
+detection:
+  tool:
+    Image|endswith:
+      - /curl
+      - /wget
+  runner:
+    - ParentImage|contains: Runner.Worker
+    - ParentCommandLine|contains: Runner.Worker
+    - CurrentDirectory|contains: /actions-runner/_work/
+    - CurrentDirectory|contains: /home/runner/work/
+  upload:
+    CommandLine|contains:
+      - ' -d @'
+      - ' --data @'
+      - ' --data-binary @'
+      - ' -F '
+      - ' --upload-file '
+      - ' -T '
+      - ' --post-file'
+      - ' --post-data'
+  condition: tool and runner and upload
+falsepositives:
+  - Jobs that publish artefacts with curl to a known endpoint
+level: high

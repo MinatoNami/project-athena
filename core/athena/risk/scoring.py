@@ -94,6 +94,9 @@ class Signals:
     fix_available: bool = True
     fix_requires_entitlement: bool = False
     malicious: bool = False
+    untrusted_instructions: bool = False
+    indicator_match: str = "unknown"
+    exploitation_events: str = "unknown"
 
 
 @dataclass
@@ -192,9 +195,29 @@ def _malware(signals: Signals) -> Score:
                  factors=factors, overrides=overrides)
 
 
+UNTRUSTED_INSTRUCTIONS_NOTE = (
+    "untrusted text quoted to the model contained instruction-shaped content: the score "
+    "is unchanged, but read the verdict knowing the model saw it"
+)
+
+
+NOT_REACHABLE_NOTE = (
+    "reachability analysis says the vulnerable code is not reached: ranked lower, but "
+    "reachability never suppresses on its own, so the band is what an unknown answer "
+    "would give"
+)
+
+FOUND = "found"
+
+
 def score(signals: Signals) -> Score:
-    if signals.malicious:
-        return _malware(signals)
+    result = _malware(signals) if signals.malicious else _score(signals)
+    if signals.untrusted_instructions:
+        result.overrides.append(UNTRUSTED_INSTRUCTIONS_NOTE)
+    return result
+
+
+def _score(signals: Signals) -> Score:
 
     base = _base(signals)
     exploitation = _exploitation(signals)
@@ -202,15 +225,19 @@ def score(signals: Signals) -> Score:
     tier = TIER_WEIGHT.get(signals.tier, TIER_WEIGHT["unknown"])
     criticality = CRITICALITY_WEIGHT.get(signals.criticality, 0.75)
     reach = REACHABILITY_WEIGHT.get(signals.reachable_in_code, REACHABILITY_WEIGHT["unknown"])
+    banded_reach = max(reach, REACHABILITY_WEIGHT["unknown"])
 
     running = 0.25 if _stopped(signals) else 1.0
 
     importance = tier * criticality
     confidence = max(0.0, min(signals.match_confidence * signals.verdict_confidence, 1.0))
 
-    raw = base * (0.30 + 0.70 * exploitation) * exposure * running * importance * reach
-    band = _band_for(raw)
+    rest = base * (0.30 + 0.70 * exploitation) * exposure * running * importance
+    raw = rest * reach
+    band = _band_for(rest * banded_reach)
     overrides: list[str] = []
+    if reach < banded_reach:
+        overrides.append(NOT_REACHABLE_NOTE)
     factors = {
         "base": base,
         "exploitation": exploitation,
@@ -242,6 +269,14 @@ def score(signals: Signals) -> Score:
             overrides.append(
                 "known-exploited and internet-facing, with nothing showing it stopped: "
                 "floored at high"
+            )
+            band = floor
+
+    if FOUND in (signals.indicator_match, signals.exploitation_events):
+        floor = _at_least(band, Band.HIGH)
+        if floor != band:
+            overrides.append(
+                "telemetry shows signs of exploitation on this asset: floored at high"
             )
             band = floor
 

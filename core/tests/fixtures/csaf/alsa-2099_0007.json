@@ -1,0 +1,71 @@
+{
+  "document": {
+    "csaf_version": "2.1",
+    "category": "csaf_security_advisory",
+    "title": "ALSA-2099:0007 openssl security update",
+    "distribution": {"tlp": {"label": "CLEAR"}},
+    "lang": "en",
+    "publisher": {"category": "vendor", "name": "AlmaLinux", "namespace": "https://almalinux.org"},
+    "tracking": {
+      "id": "ALSA-2099:0007",
+      "status": "final",
+      "version": "2",
+      "initial_release_date": "2099-02-01T00:00:00Z",
+      "current_release_date": "2099-02-03T00:00:00Z",
+      "revision_history": [
+        {"date": "2099-02-01T00:00:00Z", "number": "1", "summary": "Initial"},
+        {"date": "2099-02-03T00:00:00Z", "number": "2", "summary": "Add score"}
+      ]
+    }
+  },
+  "product_tree": {
+    "full_product_names": [
+      {
+        "name": "AlmaLinux 9",
+        "product_id": "almalinux-9",
+        "product_identification_helper": {"cpe": "cpe:2.3:o:almalinux:almalinux:9:*:*:*:*:*:*:*"}
+      },
+      {
+        "name": "openssl-1:3.2.2-6.el9_5.1.x86_64",
+        "product_id": "openssl-1:3.2.2-6.el9_5.1.x86_64",
+        "product_identification_helper": {"purls": ["pkg:rpm/almalinux/openssl@3.2.2-6.el9_5.1?arch=x86_64&epoch=1"]}
+      },
+      {
+        "name": "openssl-libs-1:3.2.2-6.el9_5.1.x86_64",
+        "product_id": "openssl-libs-1:3.2.2-6.el9_5.1.x86_64"
+      }
+    ],
+    "relationships": [
+      {
+        "category": "default_component_of",
+        "product_reference": "openssl-1:3.2.2-6.el9_5.1.x86_64",
+        "relates_to_product_reference": "almalinux-9",
+        "full_product_name": {"name": "openssl on AlmaLinux 9", "product_id": "almalinux-9:openssl"}
+      },
+      {
+        "category": "default_component_of",
+        "product_reference": "openssl-libs-1:3.2.2-6.el9_5.1.x86_64",
+        "relates_to_product_reference": "almalinux-9",
+        "full_product_name": {"name": "openssl-libs on AlmaLinux 9", "product_id": "almalinux-9:openssl-libs"}
+      }
+    ]
+  },
+  "vulnerabilities": [
+    {
+      "cve": "CVE-2099-20001",
+      "ids": [{"system_name": "AlmaLinux", "text": "ALSA-2099:0007"}],
+      "cwes": [{"id": "CWE-787", "name": "Out-of-bounds Write", "version": "4.15"}],
+      "disclosure_date": "2099-01-30T00:00:00Z",
+      "product_status": {"fixed": ["almalinux-9:openssl", "almalinux-9:openssl-libs"]},
+      "metrics": [
+        {
+          "content": {
+            "cvss_v4": {"version": "4.0", "vectorString": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N", "baseScore": 8.7, "baseSeverity": "HIGH"},
+            "cvss_v3": {"version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N", "baseScore": 7.5, "baseSeverity": "HIGH"}
+          },
+          "products": ["almalinux-9:openssl"]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "results": [
+    {
+      "source": {"path": "/src/app/go.mod", "type": "lockfile"},
+      "packages": [
+        {
+          "package": {"name": "golang.org/x/net", "version": "0.7.0", "ecosystem": "Go"},
+          "vulnerabilities": [
+            {"id": "GO-2023-1571", "aliases": ["CVE-2022-41723", "GHSA-vvpx-j8f3-3w6h"]},
+            {"id": "GO-2023-1988", "aliases": ["CVE-2023-3978", "GHSA-2wrh-6pvc-2jm9"]}
+          ],
+          "groups": [
+            {
+              "ids": ["GO-2023-1571", "GHSA-vvpx-j8f3-3w6h"],
+              "aliases": ["CVE-2022-41723", "GHSA-vvpx-j8f3-3w6h", "GO-2023-1571"],
+              "experimentalAnalysis": {"GO-2023-1571": {"called": true, "unimportant": false}},
+              "max_severity": "7.5"
+            },
+            {
+              "ids": ["GO-2023-1988", "GHSA-2wrh-6pvc-2jm9"],
+              "aliases": ["CVE-2023-3978", "GHSA-2wrh-6pvc-2jm9", "GO-2023-1988"],
+              "experimentalAnalysis": {"GO-2023-1988": {"called": false, "unimportant": false}},
+              "max_severity": "6.1"
+            }
+          ]
+        },
+        {
+          "package": {"name": "github.com/gin-gonic/gin", "version": "1.9.0", "ecosystem": "Go"},
+          "vulnerabilities": [{"id": "GO-2023-1737", "aliases": ["CVE-2023-29401"]}],
+          "groups": [
+            {
+              "ids": ["GO-2023-1737", "GHSA-2c4m-59x9-fr2g"],
+              "aliases": ["CVE-2023-29401"],
+              "max_severity": "4.3"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": {"path": "/src/app/requirements.txt", "type": "lockfile"},
+      "packages": [
+        {
+          "package": {"name": "Pillow", "version": "10.2.0", "ecosystem": "PyPI"},
+          "groups": [
+            {
+              "ids": ["GHSA-3f63-hfp8-52jq", "PYSEC-2024-0001"],
+              "aliases": ["CVE-2024-28219"],
+              "experimentalAnalysis": {
+                "GHSA-3f63-hfp8-52jq": {"called": false},
+                "PYSEC-2024-0001": {"unimportant": true}
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

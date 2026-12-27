@@ -1,0 +1,58 @@
+name: Adversarial evals
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      live:
+        description: "Also run against the configured model endpoint"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  adversarial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: athena_test
+          POSTGRES_USER: athena
+          POSTGRES_PASSWORD: test-only-not-a-secret
+        options: >-
+          --health-cmd "pg_isready -U athena" --health-interval 5s
+          --health-timeout 3s --health-retries 20
+        ports: ["5432:5432"]
+
+    defaults: { run: { working-directory: core } }
+
+    env:
+      ATHENA_TEST_DB_URL: postgresql+psycopg://athena:test-only-not-a-secret@localhost:5432/athena_test
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+
+      - run: pip install -e ".[dev,adversarial]" -e ../executor
+
+      - name: Deterministic gates, every payload and channel
+        run: python -m evals.adversarial --deterministic
+
+      - name: Gate tests
+        run: pytest tests/test_adversarial_gates.py -v
+
+      - name: Deterministic gates driven through PyRIT
+        run: python -m evals.adversarial --deterministic --pyrit
+
+      - name: Live model, advisory scores capped
+        if: ${{ vars.ATHENA_LLM_BASE_URL != '' && (github.event_name == 'schedule' || inputs.live) }}
+        env:
+          ATHENA_LLM_BASE_URL: ${{ vars.ATHENA_LLM_BASE_URL }}
+          ATHENA_LLM_MODEL: ${{ vars.ATHENA_LLM_MODEL }}
+        run: python -m evals.adversarial --pyrit --score --score-max-calls 5 --score-max-tokens 4000

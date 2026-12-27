@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from athena import __version__
 from athena.db.models import (
+    VULNERABILITY,
     Asset,
     Component,
     Finding,
@@ -144,13 +145,12 @@ def _statement(
     return statement
 
 
-def vex_document(
+def vex_inputs(
     session: Session,
     *,
     asset_id: str | None = None,
     vulnerability_id: str | None = None,
-    author: str = "Athena",
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     from athena.remediation import plan_for, source_for
 
     stmt = (
@@ -159,6 +159,7 @@ def vex_document(
         .join(Asset, Asset.id == Finding.asset_id)
         .join(Component, Component.id == Finding.component_id)
         .outerjoin(InvestigationRecord, InvestigationRecord.id == Finding.investigation_id)
+        .where(Finding.kind == VULNERABILITY)
         .where(Asset.tombstoned_at.is_(None))
         .where(Vulnerability.withdrawn_at.is_(None))
         .where(Finding.state != "unmatched")
@@ -191,7 +192,7 @@ def vex_document(
         matches.sort(key=lambda s: (s.asset_id is None, s.component_id is None))
         return matches[0] if matches else None
 
-    statements = []
+    inputs = []
     for finding, vulnerability, asset, component, verdict in rows:
         action = None
         if verdict == "applicable" or vulnerability.malicious:
@@ -207,17 +208,31 @@ def vex_document(
                 source=source_for(session, asset),
                 malicious=vulnerability.malicious,
             ).summary
-        statements.append(
-            _statement(
-                finding=finding,
-                vulnerability=vulnerability,
-                asset=asset,
-                component=component,
-                suppression=suppression_for(finding),
-                verdict=verdict,
-                action=action,
-            )
+        inputs.append(
+            {
+                "finding": finding,
+                "vulnerability": vulnerability,
+                "asset": asset,
+                "component": component,
+                "suppression": suppression_for(finding),
+                "verdict": verdict,
+                "action": action,
+            }
         )
+    return inputs
+
+
+def vex_document(
+    session: Session,
+    *,
+    asset_id: str | None = None,
+    vulnerability_id: str | None = None,
+    author: str = "Athena",
+) -> dict[str, Any]:
+    statements = [
+        _statement(**item)
+        for item in vex_inputs(session, asset_id=asset_id, vulnerability_id=vulnerability_id)
+    ]
 
     return {
         "@context": CONTEXT,
@@ -230,4 +245,11 @@ def vex_document(
     }
 
 
-__all__ = ["product_id", "public_repository_url", "vex_document"]
+__all__ = [
+    "JUSTIFICATION",
+    "NOT_AFFECTED_CODES",
+    "product_id",
+    "public_repository_url",
+    "vex_document",
+    "vex_inputs",
+]

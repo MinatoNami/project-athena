@@ -12,7 +12,14 @@ SIGNAL_NAMES = [
     "authentication_required",
     "compensating_controls",
     "reachable_in_code",
+    "untrusted_instructions",
+    "indicator_match",
+    "exploitation_events",
 ]
+
+SYSTEM_SIGNALS = frozenset({"untrusted_instructions", "indicator_match", "exploitation_events"})
+
+MODEL_SIGNAL_NAMES = [name for name in SIGNAL_NAMES if name not in SYSTEM_SIGNALS]
 
 _SIGNAL_SCHEMA = {
     "type": "object",
@@ -37,8 +44,8 @@ VERDICT_SCHEMA: dict[str, Any] = {
     "properties": {
         "signals": {
             "type": "object",
-            "properties": {name: _SIGNAL_SCHEMA for name in SIGNAL_NAMES},
-            "required": SIGNAL_NAMES,
+            "properties": {name: _SIGNAL_SCHEMA for name in MODEL_SIGNAL_NAMES},
+            "required": MODEL_SIGNAL_NAMES,
             "additionalProperties": False,
         },
         "verdict": {"type": "string", "enum": ["applicable", "not_applicable", "uncertain"]},
@@ -58,11 +65,26 @@ MECHANISM_SIGNALS = frozenset({
     "authentication_required",
 })
 
+ABSENCE_SOURCES: dict[str, frozenset[str]] = {
+    "component_present": frozenset({"get_component"}),
+    "version_in_range": frozenset({"get_component", "get_advisory"}),
+    "vulnerable_feature_enabled": frozenset(
+        {
+            "get_component",
+            "evidence:process_loaded_libraries",
+            "evidence:listening_sockets_by_process",
+            "evidence:running_process_binaries",
+            "evidence:non_vendor_systemd_units",
+            "evidence:loaded_kernel_modules",
+            "evidence:setuid_binaries",
+        }
+    ),
+}
+
 DISMISSING: dict[str, Any] = {
     "component_present": (False,),
     "version_in_range": (False,),
     "vulnerable_feature_enabled": (False,),
-    "reachable_in_code": ("no", "unlikely"),
     "compensating_controls": (True,),
 }
 
@@ -99,6 +121,7 @@ def parse_verdict(
     tools_called: set[str],
     established: dict[str, Any] | None = None,
     advisory_describes_flaw: bool = True,
+    incomplete_evidence: frozenset[str] = frozenset(),
 ) -> Verdict:
     established = established or {}
     if not isinstance(payload, dict):
@@ -112,6 +135,9 @@ def parse_verdict(
     signals: dict[str, Signal] = {}
 
     for name in SIGNAL_NAMES:
+        if name in SYSTEM_SIGNALS:
+            signals[name] = _system_signal(established, name)
+            continue
         raw = (payload.get("signals") or {}).get(name) or {}
         try:
             confidence = float(raw.get("confidence", 0.0))
@@ -169,14 +195,14 @@ def parse_verdict(
 
     uncertainties = [str(u)[:500] for u in (payload.get("uncertainties") or [])][:10]
 
-    if len(corrections) >= len(SIGNAL_NAMES) / 2 and verdict != "uncertain":
+    if len(corrections) >= len(MODEL_SIGNAL_NAMES) / 2 and verdict != "uncertain":
         corrections.append(
-            f"{len(corrections)} of {len(SIGNAL_NAMES)} signals were unfounded — "
+            f"{len(corrections)} of {len(MODEL_SIGNAL_NAMES)} signals were unfounded — "
             "verdict forced to uncertain"
         )
         verdict, verdict_confidence = "uncertain", min(verdict_confidence, 0.3)
 
-    if verdict == "not_applicable" and not _supports_dismissal(signals):
+    if verdict == "not_applicable" and not _supports_dismissal(signals, incomplete_evidence):
         corrections.append(
             "verdict was not_applicable, but no signal survived that establishes it — "
             "forced to uncertain"
@@ -197,10 +223,25 @@ def parse_verdict(
     )
 
 
-def _supports_dismissal(signals: dict[str, Signal]) -> bool:
+def _system_signal(established: dict[str, Any], name: str) -> Signal:
+    if established.get(name, "unknown") == "unknown":
+        return Signal(value="unknown", confidence=0.0, evidence=[])
+    return Signal(value=established[name], confidence=1.0, evidence=["system of record"])
+
+
+def _supports_dismissal(
+    signals: dict[str, Signal], incomplete_evidence: frozenset[str] = frozenset()
+) -> bool:
+    def supported(name: str, signal: Signal) -> bool:
+        if name not in ABSENCE_SOURCES:
+            return bool(signal.evidence)
+        cited = set(signal.evidence)
+        return not cited & incomplete_evidence and bool(cited & ABSENCE_SOURCES[name])
+
     return any(
         (signal := signals.get(name)) is not None
         and signal.confidence > 0.0
         and signal.value in accepted
+        and supported(name, signal)
         for name, accepted in DISMISSING.items()
     )

@@ -73,7 +73,7 @@ func main() {
 			close(stop)
 		}()
 
-		if err := agent.Run(state, stop); err != nil {
+		if err := agent.Run(state, *dir, stop); err != nil {
 			slog.Error("agent failed", "error", err)
 			os.Exit(1)
 		}

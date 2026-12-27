@@ -26,19 +26,60 @@ SCHEDULE: list[tuple[str, int, str, dict]] = [
     ("intel-kev", HOUR, "intel.poll.kev", {}),
     ("intel-epss", DAY, "intel.poll.epss", {}),
     ("intel-vulnrichment", HOUR, "intel.enrich.vulnrichment", {}),
+    ("intel-eol", DAY, "intel.poll.eol", {}),
+    ("intel-nvd", HOUR, "intel.poll.nvd", {}),
+    ("intel-cisa-adp", HOUR, "intel.enrich.cisa_adp", {}),
+    ("intel-aliases", HOUR, "intel.enrich.aliases", {}),
     ("correlate-stale", HOUR, "correlate.stale", {}),
     ("suppression-review", HOUR, "suppression.review", {}),
     ("notify-dispatch", 5 * 60, "notify.dispatch", {}),
+    ("telemetry-retention", HOUR, "telemetry.retention", {}),
+    ("detection-rule-sync", HOUR, "detect.sync_rules", {}),
+    ("detection-sweep", 15 * 60, "detect.sweep", {}),
+    ("evidence-sweep", 60, "evidence.sweep", {}),
+    ("selfwatch", 15 * 60, "selfwatch.evaluate", {}),
+    ("reporting-deadlines", 5 * 60, "reporting.remind", {}),
+    ("connector-observations", 60, "connector.observations", {}),
+    ("runtime-deployments", 60, "runtime.deployments", {}),
+    ("baseline-scores", 2 * 60, "rescore.baseline", {}),
 ]
 
+
+
+def csaf_schedule() -> list[tuple[str, int, str, dict]]:
+    from athena.config import get_settings
+    from athena.intel.csaf import provider_key
+
+    return [
+        (f"intel-csaf-{provider_key(provider)}", HOUR, "intel.poll.csaf", {"provider": provider})
+        for provider in get_settings().csaf_provider_list
+    ]
+
+
+def indicator_schedule() -> list[tuple[str, int, str, dict]]:
+    from athena.config import get_settings
+
+    settings = get_settings()
+    out: list[tuple[str, int, str, dict]] = []
+    if settings.misp_url and settings.misp_api_key:
+        out.append(("intel-misp", HOUR, "intel.poll.misp", {}))
+    if settings.opencti_url and settings.opencti_token:
+        out.append(("intel-opencti", HOUR, "intel.poll.opencti", {}))
+    return out
+
+
 NODE_SWEEP_INTERVAL = 60
+NODE_STATUS_SWEEP_INTERVAL = 60
 NONCE_SWEEP_INTERVAL = 300
 CORRELATION_SWEEP_INTERVAL = 300
 IMAGE_SWEEP_INTERVAL = 600
 TRIAGE_SWEEP_INTERVAL = 120
 COMPROMISE_SWEEP_INTERVAL = 600
 IDEMPOTENCY_SWEEP_INTERVAL = 3600
+PLAYBOOK_SWEEP_INTERVAL = 60
+PLAYBOOK_SWEEP_BATCH = 50
 COMPROMISE_SWEEP_BATCH = 50
+CHANGE_SWEEP_INTERVAL = 60
 
 
 def _acquire_leadership(session) -> bool:
@@ -56,6 +97,18 @@ def _sweep_nodes(session, last_run: dict[str, float], now: float) -> None:
         created = enqueue_collection(session, node)
         if created:
             log.info("scheduler.node_collection", node=str(node.id), tasks=created)
+
+
+def _sweep_node_status(session, last_run: dict[str, float], now: float) -> None:
+    if now - last_run.get("node-status-sweep", 0) < NODE_STATUS_SWEEP_INTERVAL:
+        return
+    last_run["node-status-sweep"] = now
+
+    from athena.queue import enqueue
+    from athena.workers.node_status_jobs import STATUS_SWEEP_KIND
+
+    minute = int(time.time() // NODE_STATUS_SWEEP_INTERVAL)
+    enqueue(session, kind=STATUS_SWEEP_KIND, key=str(minute), priority=3, max_attempts=1)
 
 
 def _sweep_correlation(session, last_run: dict[str, float], now: float) -> None:
@@ -116,6 +169,7 @@ def _sweep_triage(session, last_run: dict[str, float], now: float) -> None:
               JOIN vulnerability v ON v.id = f.vulnerability_id
               JOIN asset a ON a.id = f.asset_id
              WHERE f.state = 'discovered'
+               AND f.kind = 'vulnerability'
                AND f.investigation_id IS NULL
                -- Retracted reports are out of the list, so they are out of the
                -- budget too: a withdrawn malware record would otherwise sort first.
@@ -206,13 +260,19 @@ def _sweep_compromise_assessments(session, last_run: dict[str, float], now: floa
     last_run["compromise-sweep"] = now
 
     from athena.correlation.engine import OPEN_STATES
-    from athena.investigation.compromise import open_compromise_assessments
+    from athena.investigation.compromise import (
+        enqueue_automated_assessments,
+        open_compromise_assessments,
+    )
 
     opened = open_compromise_assessments(
         session, states=OPEN_STATES, limit=COMPROMISE_SWEEP_BATCH
     )
     if opened:
         log.info("scheduler.compromise_assessments_opened", opened=opened)
+    queued = enqueue_automated_assessments(session, limit=COMPROMISE_SWEEP_BATCH)
+    if queued:
+        log.info("scheduler.automated_compromise_assessments_queued", queued=queued)
 
 
 def _sweep_nonces(session, last_run: dict[str, float], now: float) -> None:
@@ -239,6 +299,43 @@ def _sweep_idempotency_keys(session, last_run: dict[str, float], now: float) -> 
         log.info("scheduler.idempotency_keys_swept", removed=removed)
 
 
+def _reconcile_changes_once(session, last_run: dict[str, float]) -> None:
+    if "change-reconcile" in last_run:
+        return
+    from athena.approvals.attention import reconcile_at_startup
+
+    stuck = reconcile_at_startup(session)
+    last_run["change-reconcile"] = time.monotonic()
+    if stuck:
+        log.warning("scheduler.changes_stuck_applying", count=len(stuck))
+
+
+def _sweep_changes(session, last_run: dict[str, float], now: float) -> None:
+    if now - last_run.get("change-sweep", 0) < CHANGE_SWEEP_INTERVAL:
+        return
+    last_run["change-sweep"] = now
+
+    from athena.approvals.attention import escalate_needs_human
+    from athena.approvals.verification import sweep
+
+    escalated = escalate_needs_human(session)
+    verified = sweep(session)
+    if escalated or any(verified.values()):
+        log.info("scheduler.changes_swept", escalated=len(escalated), **verified)
+
+
+def _sweep_playbooks(session, last_run: dict[str, float], now: float) -> None:
+    if now - last_run.get("playbook-sweep", 0) < PLAYBOOK_SWEEP_INTERVAL:
+        return
+    last_run["playbook-sweep"] = now
+
+    from athena.playbooks.engine import sweep
+
+    counts = sweep(session, limit=PLAYBOOK_SWEEP_BATCH)
+    if counts["advanced"] or counts["errors"]:
+        log.info("scheduler.playbooks_advanced", **counts)
+
+
 def run() -> None:
     def handle(signum, _frame):
         log.info("shutdown.signal", signal=signum)
@@ -262,13 +359,19 @@ def run() -> None:
 
                 now = time.monotonic()
                 _sweep_nodes(session, last_run, now)
+                _sweep_node_status(session, last_run, now)
                 _sweep_nonces(session, last_run, now)
                 _sweep_idempotency_keys(session, last_run, now)
                 _sweep_correlation(session, last_run, now)
                 _sweep_images(session, last_run, now)
                 _sweep_triage(session, last_run, now)
                 _sweep_compromise_assessments(session, last_run, now)
-                for name, interval, kind, payload in SCHEDULE:
+                _reconcile_changes_once(session, last_run)
+                _sweep_changes(session, last_run, now)
+                _sweep_playbooks(session, last_run, now)
+                for name, interval, kind, payload in (
+                    *SCHEDULE, *csaf_schedule(), *indicator_schedule()
+                ):
                     if now - last_run.get(name, 0) < interval:
                         continue
                     last_run[name] = now

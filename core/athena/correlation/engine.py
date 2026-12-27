@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from athena.db.models import (
+    VULNERABILITY,
     AffectedRange,
     Asset,
     AssetComponent,
@@ -18,7 +20,13 @@ from athena.db.models import (
     Finding,
     Vulnerability,
 )
-from athena.intel.authority import Authority, is_authoritative, is_distro_ecosystem
+from athena.intel.authority import (
+    Authority,
+    is_authoritative,
+    is_distro_ecosystem,
+    is_partial,
+)
+from athena.intel.nvd import CPE_ECOSYSTEM, cpe_package
 from athena.inventory.purl import normalise_name
 from athena.versions import in_affected_range
 from athena.versions.compare import (
@@ -29,6 +37,8 @@ from athena.versions.compare import (
 
 log = structlog.get_logger(__name__)
 
+
+RPM_STREAM_SOURCES = frozenset({"redhat", "rocky", "alma"})
 
 MATCH_CONFIDENCE: dict[str, float] = {
     "distro_advisory": 0.95,
@@ -66,12 +76,58 @@ def _method_for(ecosystem: str, authority: Authority) -> str:
     return "purl_exact_range"
 
 
-def _applies_to_release(r: AffectedRange, distro_release: str | None) -> bool:
+def _applies_to_release(
+    r: AffectedRange, distro_release: str | None, ecosystem: str
+) -> bool:
     if r.distro_release is None:
         return True
     if distro_release is None:
         return False
-    return r.distro_release.split(":")[0] == distro_release
+    stream = r.distro_release.split(":")[0]
+    if stream == distro_release:
+        return True
+    return (
+        ecosystem.lower() == "rpm"
+        and stream.isdigit()
+        and distro_release.startswith(f"{stream}.")
+    )
+
+
+DIST_TAG = re.compile(r"\.(el\d+_\d+)")
+
+
+def _minor_stream(r: AffectedRange, distro_release: str | None, ecosystem: str) -> bool:
+    if ecosystem.lower() != "rpm" or distro_release is None or r.distro_release is None:
+        return False
+    return "." in distro_release and r.distro_release.split(":")[0] == distro_release
+
+
+def _dist_tag(version: str | None) -> str | None:
+    found = DIST_TAG.findall(version or "")
+    return found[-1] if found else None
+
+
+def _stream_fix(
+    ecosystem: str, version: str, ranges: list[AffectedRange], distro_release: str | None
+) -> AffectedRange | None:
+    tag = _dist_tag(version)
+    if tag is None:
+        return None
+    for r in ranges:
+        if not _minor_stream(r, distro_release, ecosystem) or not r.fixed:
+            continue
+        if _dist_tag(r.fixed) != tag:
+            continue
+        try:
+            affected = in_affected_range(
+                ecosystem, version,
+                introduced=r.introduced, fixed=r.fixed, last_affected=r.last_affected,
+            )
+        except (UncomparableVersions, UnknownEcosystem):
+            continue
+        if not affected:
+            return r
+    return None
 
 
 def evaluate(
@@ -86,7 +142,9 @@ def evaluate(
     conflicts: list[dict[str, Any]] = []
 
     if is_distro_ecosystem(ecosystem):
-        wrong_release = [r for r in ranges if not _applies_to_release(r, distro_release)]
+        wrong_release = [
+            r for r in ranges if not _applies_to_release(r, distro_release, ecosystem)
+        ]
         if wrong_release and distro_release is None:
             conflicts.append(
                 {
@@ -99,10 +157,17 @@ def evaluate(
                     ),
                 }
             )
-        ranges = [r for r in ranges if _applies_to_release(r, distro_release)]
+        ranges = [r for r in ranges if _applies_to_release(r, distro_release, ecosystem)]
 
     authoritative = [r for r in ranges if is_authoritative(ecosystem, Authority(r.authority))]
+    if any(not is_partial(Authority(r.authority)) for r in authoritative):
+        authoritative = [r for r in authoritative if not is_partial(Authority(r.authority))]
+    only_partial = bool(authoritative) and all(
+        is_partial(Authority(r.authority)) for r in authoritative
+    )
     advisory_only = [r for r in ranges if r not in authoritative]
+    authoritative.sort(key=lambda r: not _minor_stream(r, distro_release, ecosystem))
+    stream_fix = _stream_fix(ecosystem, version, authoritative, distro_release)
 
     for r in advisory_only:
         try:
@@ -152,6 +217,20 @@ def evaluate(
             conflicts.append({"source": r.source, "says": "uncomparable", "error": str(exc)})
             continue
 
+        if affected and stream_fix is not None:
+            channel = getattr(stream_fix, "channel", None) or "standard"
+            conflicts.append(
+                {
+                    "source": r.source,
+                    "says": "affected",
+                    "fixed": r.fixed,
+                    "note": (
+                        f"release {r.distro_release} range; the host carries the "
+                        f"{channel.upper()} fix {stream_fix.fixed} for {distro_release}"
+                    ),
+                }
+            )
+            continue
         if affected:
             method = _method_for(ecosystem, Authority(r.authority))
             rationale = (
@@ -171,11 +250,26 @@ def evaluate(
             conflicts,
         )
 
+    if only_partial:
+        conflicts.append(
+            {
+                "source": authoritative[0].source,
+                "says": "unknown",
+                "note": "partial source; it alone cannot clear the component",
+            }
+        )
     fixed_versions = sorted({r.fixed for r in authoritative if r.fixed})
-    rationale = (
-        f"{normalised} {version} is outside every authoritative affected range"
-        + (f" (fixed in {', '.join(fixed_versions)})" if fixed_versions else "")
-    )
+    if stream_fix is not None:
+        channel = getattr(stream_fix, "channel", None) or "standard"
+        rationale = (
+            f"{normalised} {version} carries the {channel.upper()} fix {stream_fix.fixed} "
+            f"for release {distro_release}, which supersedes the major-release range"
+        )
+    else:
+        rationale = (
+            f"{normalised} {version} is outside every authoritative affected range"
+            + (f" (fixed in {', '.join(fixed_versions)})" if fixed_versions else "")
+        )
     return False, "none", 0.0, None, rationale, conflicts
 
 
@@ -222,11 +316,22 @@ def _ranges_for(session: Session, ecosystem: str, package: str) -> dict[str, lis
     return grouped
 
 
+def _installed_by_cpe(session: Session, package: str) -> list[tuple[Component, Any]]:
+    escaped = package.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = session.execute(
+        select(Component, AssetComponent.asset_id)
+        .join(AssetComponent, AssetComponent.component_id == Component.id)
+        .where(Component.cpe.ilike(f"cpe:2.3:_:{escaped}:%", escape="\\"))
+    ).all()
+    return [(c, a) for c, a in rows if cpe_package(c.cpe) == package]
+
+
 def _record(
     session: Session, candidate: CandidateFinding, *, vulnerability: Vulnerability
 ) -> tuple[Finding, str]:
     existing = session.execute(
         select(Finding).where(
+            Finding.kind == VULNERABILITY,
             Finding.vulnerability_id == candidate.vulnerability_id,
             Finding.asset_id == candidate.asset_id,
             Finding.component_id == candidate.component_id,
@@ -360,11 +465,23 @@ def _attach_evidence(
         source_ref=f"advisory:{vulnerability.id}@rev{vulnerability.revision}",
     )
     if candidate.fix_channel and candidate.fix_channel != "standard":
+        channel = candidate.fix_channel.upper()
+        if candidate.matched_source in RPM_STREAM_SOURCES:
+            text_ = (
+                f"The fix for release {candidate.matched_release} ({candidate.fixed_version}) "
+                f"is delivered through the {channel} stream, which needs a {channel} "
+                "subscription. Without one, upgrading to the latest minor release brings "
+                "the mainline fix instead."
+            )
+        else:
+            text_ = (
+                f"The only published fix ({candidate.fixed_version}) is delivered through "
+                f"the {channel} channel, which needs an Ubuntu Pro "
+                "entitlement. Without one this package cannot be upgraded on this host."
+            )
         add(
             "fix_availability",
-            f"The only published fix ({candidate.fixed_version}) is delivered through "
-            f"the {candidate.fix_channel.upper()} channel, which needs an Ubuntu Pro "
-            "entitlement. Without one this package cannot be upgraded on this host.",
+            text_,
             {"channel": candidate.fix_channel, "fixed_version": candidate.fixed_version},
         )
     for conflict in candidate.conflicts:
@@ -392,6 +509,10 @@ def correlate_asset(session: Session, asset: Asset) -> dict[str, Any]:
     created = evaluated = matched = reopened = decided = 0
     for component in rows:
         grouped = _ranges_for(session, component.ecosystem, component.name)
+        cpe = cpe_package(component.cpe)
+        if cpe is not None:
+            for vuln_id, cpe_ranges in _ranges_for(session, CPE_ECOSYSTEM, cpe).items():
+                grouped.setdefault(vuln_id, cpe_ranges)
         for vuln_id, ranges in grouped.items():
             evaluated += 1
             vulnerability = session.get(Vulnerability, vuln_id)
@@ -458,18 +579,25 @@ def correlate_advisory(session: Session, vulnerability_id: str) -> dict[str, Any
     matched_pairs: set[tuple[Any, Any]] = set()
     undecided: set[tuple[Any, Any]] = set()
     for (ecosystem, package), package_ranges in by_package.items():
-        installed = session.execute(
-            select(Component, AssetComponent.asset_id)
-            .join(AssetComponent, AssetComponent.component_id == Component.id)
-            .where(Component.ecosystem == ecosystem, Component.name == package)
-        ).all()
+        if ecosystem == CPE_ECOSYSTEM:
+            installed = [
+                (component, asset_id)
+                for component, asset_id in _installed_by_cpe(session, package)
+                if (component.ecosystem, component.name) not in by_package
+            ]
+        else:
+            installed = session.execute(
+                select(Component, AssetComponent.asset_id)
+                .join(AssetComponent, AssetComponent.component_id == Component.id)
+                .where(Component.ecosystem == ecosystem, Component.name == package)
+            ).all()
 
         for component, asset_id in installed:
             candidates += 1
             asset = session.get(Asset, asset_id)
             affected, method, confidence, matched_range, rationale, conflicts = evaluate(
-                ecosystem=ecosystem,
-                package=package,
+                ecosystem=component.ecosystem,
+                package=component.name,
                 version=component.version,
                 ranges=package_ranges,
                 distro_release=release_of(asset) if asset else None,
@@ -522,7 +650,8 @@ def _mark_evaluated(session: Session, vulnerability: Vulnerability) -> None:
     session.execute(
         text(
             "UPDATE finding SET advisory_revision = :rev"
-            " WHERE vulnerability_id = :id AND advisory_revision < :rev"
+            " WHERE kind = 'vulnerability' AND vulnerability_id = :id"
+            " AND advisory_revision < :rev"
         ),
         {"rev": vulnerability.revision, "id": vulnerability.id},
     )
@@ -547,6 +676,7 @@ def _close_unmatched(
 
     open_findings = session.execute(
         select(Finding).where(
+            Finding.kind == VULNERABILITY,
             Finding.vulnerability_id == vulnerability.id,
             Finding.state.in_(OPEN_STATES),
         )
@@ -617,7 +747,8 @@ def stale_findings(session: Session, limit: int = 500) -> list[str]:
         text(
             "SELECT DISTINCT f.vulnerability_id FROM finding f "
             "  JOIN vulnerability v ON v.id = f.vulnerability_id "
-            " WHERE f.advisory_revision < v.revision LIMIT :limit"
+            " WHERE f.kind = 'vulnerability' AND f.advisory_revision < v.revision"
+            " LIMIT :limit"
         ),
         {"limit": limit},
     ).all()

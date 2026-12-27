@@ -1,0 +1,92 @@
+# Athena gateway: the dashboard, plus only the five paths athena-node calls.
+# See "Agents on other networks" in the top-level README before using this.
+#
+# Upstreams are the compose service names (web:3000, api:8000); compose.gateway.yaml
+# runs this on a network that reaches only those two. On the host instead, use
+# 127.0.0.1:8080 and 127.0.0.1:8000 and add the address core then sees to
+# ATHENA_TRUSTED_PROXIES.
+#
+# ATHENA_GATEWAY_SITE is the public name, e.g. athena.example.com; Caddy gets a
+# certificate for it.
+
+(athena_core) {
+	reverse_proxy api:8000 {
+		flush_interval -1
+		# Core trusts this only from ATHENA_TRUSTED_PROXIES; overwrite whatever the
+		# client sent so it cannot pick its own rate-limit bucket.
+		header_up X-Athena-Client-IP {remote_host}
+		header_up -X-Forwarded-For
+	}
+}
+
+{$ATHENA_GATEWAY_SITE} {
+	# Request bodies pass through unbuffered and unmodified (Caddy's default; do
+	# not add request_buffers, encode or body-rewriting handlers to these routes).
+	# Agent requests are signed over method, path and SHA-256 of the body.
+	request_body {
+		max_size 32MiB
+	}
+
+	# Exact paths, exact methods. Each route rewrites to its literal path, so core
+	# only ever receives the path the agent signed, never an encoded or
+	# dot-segment variant that merely matched.
+	@agent_enrol {
+		method POST
+		path /api/v1/nodes/enrol
+	}
+	@agent_tasks {
+		method GET
+		path /api/v1/nodes/tasks
+	}
+	@agent_results {
+		method POST
+		path /api/v1/nodes/results
+	}
+	@agent_grant_results {
+		method POST
+		path /api/v1/nodes/grant-results
+	}
+	@agent_grant_revocations {
+		method GET
+		path /api/v1/nodes/grant-revocations
+	}
+
+	handle @agent_enrol {
+		rewrite * /api/v1/nodes/enrol
+		import athena_core
+	}
+	handle @agent_tasks {
+		rewrite * /api/v1/nodes/tasks
+		import athena_core
+	}
+	handle @agent_results {
+		rewrite * /api/v1/nodes/results
+		import athena_core
+	}
+	handle @agent_grant_results {
+		rewrite * /api/v1/nodes/grant-results
+		import athena_core
+	}
+	handle @agent_grant_revocations {
+		rewrite * /api/v1/nodes/grant-revocations
+		import athena_core
+	}
+
+	# Every other core path stays unreachable from outside.
+	handle /api/v1/* {
+		respond 404
+	}
+	handle /api/v1 {
+		respond 404
+	}
+
+	# Everything else is the dashboard (its BFF serves /api/* to signed-in users).
+	handle {
+		reverse_proxy web:3000 {
+			# The dashboard's live updates are Server-Sent Events.
+			flush_interval -1
+			# Replace, never append to, whatever the client sent.
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+}

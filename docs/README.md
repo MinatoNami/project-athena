@@ -9,6 +9,8 @@
 | [Security Agent Implementation Plan](SECURITY_AGENT_PLAN.md) | How Athena grows to identify, mitigate and resolve threats |
 | [Security Tooling Research, Nov 2026](RESEARCH_2026-11.md) | Which tools, standards and threats from 27 Oct to 27 Nov 2026 shape that plan |
 | [Decision 0001: Amend the PRD scope](decisions/0001-prd-scope-amendment.md) | Whether detection, telemetry, runtime control and cloud posture come into scope, and on what terms (proposed) |
+| [Decision 0033: NVD as a partial source and the alias sidecar](decisions/0033-nvd-partial-source-and-alias-sidecar.md) | How NVD, CISA ADP from CVE Services and Vulnerability-Lookup aliases enter Athena without overriding better sources |
+| [Vulnerability-Lookup sidecar](VULNERABILITY_LOOKUP.md) | How an operator runs and connects the optional AGPL alias sidecar |
 
 ### Reading order
 
