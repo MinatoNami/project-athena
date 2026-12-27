@@ -9,7 +9,7 @@ const read = <T,>(key: string, path: string) =>
 
 const [
   { data: software, refresh: refreshSoftware },
-  { data: intel },
+  { data: intel, refresh: refreshIntel },
   { data: fleet, refresh: refreshNodes },
   { data: coverage },
   { data: other, refresh: refreshOther },
@@ -25,7 +25,7 @@ useEvents(['nodes'], refreshNodes)
 
 const summary = computed(() => homeSummary(software.value ?? null, intel.value?.sources ?? null))
 const slices = computed(() => (software.value ? softwareSlices(software.value) : []))
-const top = computed(() => software.value?.programs.slice(0, 6) ?? [])
+const top = computed(() => software.value?.programs.slice(0, 3) ?? [])
 const more = computed(() => (software.value?.programs_total ?? 0) - top.value.length)
 
 const devices = computed<any[]>(() => (fleet.value?.nodes ?? []).filter((n: any) => n.status !== 'revoked'))
@@ -38,20 +38,49 @@ const otherLevels = computed(() => {
   return LEVELS.filter(l => levels[l]).map(l => ({ level: l, n: levels[l] }))
 })
 
-const HOME_STEPS = ['connect', 'feeds', 'checks', 'unread']
+const tiles = computed(() => {
+  const s = software.value
+  if (!s?.total) return []
+  const kev = (intel.value?.sources ?? []).some((x: any) => x.name === 'kev' && !x.never_succeeded)
+  const fixable = s.programs.length === s.programs_total
+    ? s.programs.reduce((a, p) => a + (p.malicious ? 0 : p.problems - p.without_fix), 0) : null
+  return [
+    { label: 'Problems found', value: s.problems.toLocaleString(), to: '/findings' },
+    { label: 'Serious', value: levelCounts(s.levels).serious.toLocaleString(), to: '/findings',
+      tone: levelCounts(s.levels).serious ? 'serious' : '' },
+    { label: 'Used in real attacks', value: kev ? s.known_exploited.toLocaleString() : 'Unknown',
+      to: '/findings?show=kev', tone: s.known_exploited ? 'serious' : '' },
+    ...(fixable == null ? [] : [{ label: 'You can fix today', value: Math.min(fixable, s.problems).toLocaleString(), to: '/findings?show=has_fix' }]),
+  ]
+})
+
+const softwareRead = computed(() => latest(devices.value.map(n => n.collection?.collectors?.list_packages?.completed_at)))
+const listsRead = computed(() => latest((intel.value?.sources ?? []).map((s: any) => s.last_success_at)))
+
+const canCheck = computed(() => canOperateNodes(me.value) && devices.value.length > 0)
+const checking = ref(false)
+const checkNote = ref<{ text: string; failed: boolean } | null>(null)
+async function checkNow() {
+  checking.value = true
+  checkNote.value = null
+  const asked = await Promise.allSettled([
+    api('intel/refresh', { method: 'POST' }),
+    ...devices.value.map(n => api(`nodes/${n.id}/collect`, { method: 'POST' })),
+  ])
+  const failed = asked.filter(x => x.status === 'rejected').length
+  checkNote.value = failed
+    ? { text: failed === asked.length ? 'The check could not be started. Try again.' : 'Part of the check could not be started. Try again.', failed: true }
+    : { text: 'Checking now. This takes a few minutes, and this page updates by itself.', failed: false }
+  checking.value = false
+}
+useEvents(['jobs'], refreshIntel)
+
+const HOME_STEPS = ['connect', 'feeds', 'stopped', 'checks', 'unread']
 const steps = computed(() => nextSteps({
   findings: null, model: null, unclassified: null,
   coverage: coverage.value ?? null, sources: intel.value?.sources ?? null, nodes: fleet.value?.nodes ?? null,
 }).filter(s => HOME_STEPS.includes(s.id)))
 
-const action = computed(() => {
-  switch (summary.value.state) {
-    case 'malware': return { to: '/findings', label: 'See what to remove' }
-    case 'update': return { to: '/findings', label: 'See what to update' }
-    case 'no_fix': return { to: '/findings', label: 'See the problems' }
-    default: return null
-  }
-})
 const ICONS = {
   bad: 'M12 8v5M12 16.2v.1M12 3.5l9 16H3z',
   warn: 'M12 8v5M12 16.2v.1M12 3.5l9 16H3z',
@@ -65,14 +94,40 @@ const ICONS = {
     <h1 class="sr-only">Home</h1>
 
     <section class="hero" :class="summary.tone">
-      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
-           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="ICONS[summary.tone]" /></svg>
+      <span class="shield">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="ICONS[summary.tone]" /></svg>
+      </span>
       <div class="say">
         <h2>{{ summary.title }}</h2>
         <p>{{ summary.detail }}</p>
+        <p v-if="softwareRead || listsRead" class="when">
+          <template v-if="softwareRead">Devices checked {{ relativeAge(softwareRead, Date.now()) }}</template>
+          <template v-if="softwareRead && listsRead"> · </template>
+          <template v-if="listsRead">Problem lists updated {{ relativeAge(listsRead, Date.now()) }}</template>
+        </p>
+        <p v-if="checkNote" class="checknote" :class="{ failed: checkNote.failed }" role="status">{{ checkNote.text }}</p>
       </div>
-      <NuxtLink v-if="action" :to="action.to" class="btn primary">{{ action.label }}</NuxtLink>
-      <button v-else-if="summary.state === 'unknown'" class="btn primary" @click="refreshSoftware()">Try again</button>
+      <button v-if="summary.state === 'unknown'" class="btn primary" @click="refreshSoftware()">Try again</button>
+      <button v-else-if="canCheck" class="btn" :disabled="checking" @click="checkNow">
+        {{ checking ? 'Starting…' : 'Check now' }}
+      </button>
+    </section>
+
+    <ul v-if="tiles.length" class="tiles">
+      <li v-for="t in tiles" :key="t.label">
+        <NuxtLink :to="t.to"><strong class="tnum" :class="t.tone">{{ t.value }}</strong><span>{{ t.label }}</span></NuxtLink>
+      </li>
+    </ul>
+
+    <section v-if="top.length" class="card fixes" aria-labelledby="fix-title">
+      <div class="cardhead">
+        <h2 id="fix-title">Fix these first</h2>
+        <NuxtLink to="/findings">{{ more > 0 ? `See all ${software!.programs_total.toLocaleString()}` : 'See every problem' }}</NuxtLink>
+      </div>
+      <ol>
+        <FixCard v-for="(p, i) in top" :key="programKey(p)" :program="p" :rank="i + 1" />
+      </ol>
     </section>
 
     <div v-if="software?.total" class="grid">
@@ -82,12 +137,14 @@ const ICONS = {
         <p v-if="software.counts.not_checked" class="note">
           Athena can’t check {{ uncheckedText(software) }} yet, so problems there won’t show up.
         </p>
+        <NuxtLink v-if="software.counts.set_aside" to="/findings?include=no_fix,baseline,suppressed" class="all">
+          Show {{ software.counts.set_aside.toLocaleString() }} set aside
+        </NuxtLink>
       </section>
 
-      <section v-if="top.length" class="card" aria-labelledby="bars-title">
-        <h2 id="bars-title">Problems in each program</h2>
-        <ProgramBars :programs="top" />
-        <NuxtLink v-if="more > 0" to="/findings" class="all">See {{ more.toLocaleString() }} more</NuxtLink>
+      <section v-if="software.history" class="card" aria-labelledby="history-title">
+        <h2 id="history-title">Last {{ software.history.found.length }} days</h2>
+        <HistoryChart :found="software.history.found" :fixed="software.history.fixed" />
       </section>
     </div>
 
@@ -131,10 +188,29 @@ const ICONS = {
 .page { max-width: 1100px; }
 .hero { display: flex; align-items: center; gap: 1.1rem; padding: 1.4rem 1.5rem; margin-bottom: 1rem;
         border: 1px solid var(--rule); border-radius: var(--r-xl); background: var(--surface); }
-.hero svg { flex-shrink: 0; color: var(--ink-muted); }
-.hero.bad svg { color: var(--lvl-serious); }
-.hero.warn svg { color: var(--lvl-moderate); }
-.hero.good svg { color: var(--good); }
+.hero { --tone: var(--ink-muted); }
+.hero.bad { --tone: var(--lvl-serious); }
+.hero.warn { --tone: var(--lvl-moderate); }
+.hero.good { --tone: var(--good); }
+.hero.bad, .hero.warn, .hero.good {
+  background: color-mix(in srgb, var(--tone) 7%, var(--surface)); border-color: color-mix(in srgb, var(--tone) 35%, var(--rule)); }
+.shield { flex-shrink: 0; display: grid; place-items: center; width: 4rem; height: 4rem; border-radius: 50%;
+          color: var(--tone); background: color-mix(in srgb, var(--tone) 14%, var(--surface)); }
+.hero .when { font-size: var(--fs-sm); margin-top: .5rem; white-space: normal; }
+.hero .checknote { font-size: var(--fs-md); color: var(--ink); font-weight: 600; }
+.hero .checknote.failed { color: var(--crit); }
+.tiles { list-style: none; margin: 0 0 1rem; padding: 0; display: grid; gap: 1rem;
+         grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); }
+.tiles a { display: flex; flex-direction: column; height: 100%; padding: .9rem 1.1rem; border: 1px solid var(--rule);
+           border-radius: var(--r-xl); background: var(--surface); text-decoration: none; color: var(--ink-2); font-size: var(--fs-md); }
+.tiles a:hover { border-color: var(--line-strong); }
+.tiles strong { font-size: 1.7rem; line-height: 1.25; font-weight: 640; color: var(--ink); }
+.tiles strong.serious { color: var(--lvl-serious); }
+.card.fixes { margin-bottom: 1rem; padding-bottom: .2rem; }
+.fixes ol { list-style: none; margin: 0; padding: 0; }
+.cardhead { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+.cardhead h2 { margin-bottom: 0; }
+.cardhead a { font-size: var(--fs-md); color: var(--ink); }
 .say { flex: 1 1 auto; min-width: 0; }
 .hero h2 { margin: 0; font-size: 1.45rem; line-height: 1.25; font-weight: 640; letter-spacing: -.015em;
            text-transform: none; color: var(--ink); text-wrap: balance; }
@@ -158,7 +234,9 @@ h2 + .note { margin-top: 0; }
 .levels { display: flex; flex-wrap: wrap; gap: .3rem 1.1rem; margin: .4rem 0 0; font-size: var(--fs-sm); }
 @media (max-width: 640px) {
   .hero { flex-wrap: wrap; align-items: flex-start; padding: 1.1rem; }
-  .say { flex-basis: calc(100% - 4rem); }
+  .shield { width: 3rem; height: 3rem; }
+  .say { flex-basis: calc(100% - 5rem); }
+  .tiles { grid-template-columns: 1fr 1fr; gap: .7rem; }
   .hero .btn { width: 100%; min-height: 2.75rem; }
 }
 </style>

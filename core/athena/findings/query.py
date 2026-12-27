@@ -95,6 +95,9 @@ class Page:
     unbaselined_asset_count: int = 0
     facets: dict[str, dict[str, int]] = field(default_factory=dict)
 
+# Matches no longer, or was fixed. Asking for one of these states by name still lists it.
+GONE_STATES = ("unmatched", "resolved", "mitigated")
+
 
 def _base(query: FindingQuery) -> Select:
     stmt = (
@@ -106,7 +109,7 @@ def _base(query: FindingQuery) -> Select:
     if query.state:
         stmt = stmt.where(Finding.state == query.state)
     else:
-        stmt = stmt.where(Finding.state != "unmatched")
+        stmt = stmt.where(Finding.state.notin_(GONE_STATES))
         if not query.include_no_fix:
             stmt = stmt.where(Finding.state != "no_fix_available")
     if query.asset_id:
@@ -344,7 +347,7 @@ def query_findings(session: Session, query: FindingQuery) -> Page:
             Finding.kind == VULNERABILITY,
             _suppressed_exists(),
             Vulnerability.withdrawn_at.is_(None),
-            Finding.state != "unmatched",
+            Finding.state.notin_(GONE_STATES),
         )
     ).scalar_one()
 
@@ -357,7 +360,7 @@ def query_findings(session: Session, query: FindingQuery) -> Page:
             Finding.kind == VULNERABILITY,
             ~_is_new(),
             Vulnerability.withdrawn_at.is_(None),
-            Finding.state != "unmatched",
+            Finding.state.notin_(GONE_STATES),
         )
     ).scalar_one()
 

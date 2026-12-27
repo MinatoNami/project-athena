@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from datetime import UTC, datetime, timedelta
 from functools import cmp_to_key
 from typing import Any
 
-from sqlalchemy import Integer, and_, case, func, select, tuple_
+from sqlalchemy import Integer, and_, case, exists, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from athena.db.models import (
+    VULNERABILITY,
     Asset,
     AssetComponent,
     Component,
@@ -32,6 +34,7 @@ from athena.versions.compare import UncomparableVersions, UnknownEcosystem, comp
 STATUSES = ("needs_update", "no_fix", "set_aside", "clear", "not_checked")
 LEVELS = {4: "critical", 3: "high", 2: "medium", 1: "low", 0: "unrated"}
 DEFAULT_PROGRAMS = 50
+HISTORY_DAYS = 14
 
 # A finding assessed as informational still counts as low: it was looked at, not left unrated.
 _LEVEL = case(
@@ -98,7 +101,8 @@ def _installed(session: Session, keys: list[tuple[str, str]]) -> dict[tuple[str,
             Component.ecosystem,
             Component.name,
             func.array_agg(func.distinct(Component.version)).label("versions"),
-            func.count(func.distinct(Asset.id)).label("devices"),
+            func.count(func.distinct(Asset.id)).filter(Asset.kind != "image").label("devices"),
+            func.count(func.distinct(Asset.id)).filter(Asset.kind == "image").label("images"),
         )
         .join(AssetComponent, AssetComponent.component_id == Component.id)
         .join(Asset, Asset.id == AssetComponent.asset_id)
@@ -109,6 +113,35 @@ def _installed(session: Session, keys: list[tuple[str, str]]) -> dict[tuple[str,
         .group_by(Component.ecosystem, Component.name)
     ).all()
     return {(r.ecosystem, r.name): r for r in rows}
+
+
+def _history(session: Session) -> dict[str, list[int]]:
+    """Problems found and fixed per day, oldest first. The last entry is the past 24 hours."""
+    installed = exists().where(
+        AssetComponent.asset_id == Finding.asset_id,
+        AssetComponent.component_id == Finding.component_id,
+    )
+    # An unmatched finding whose program is still there was withdrawn, not fixed.
+    gone = or_(
+        Finding.state.in_(("resolved", "mitigated")),
+        and_(Finding.state == "unmatched", ~installed),
+    )
+    now = datetime.now(UTC)
+    found_at = func.min(Finding.first_seen)
+    fixed_at = case((func.bool_and(gone), func.max(Finding.state_changed_at)))
+    start = now - timedelta(days=HISTORY_DAYS)
+    rows = session.execute(
+        select(found_at, fixed_at)
+        .join(Asset, Asset.id == Finding.asset_id)
+        .where(Finding.kind == VULNERABILITY, Asset.tombstoned_at.is_(None))
+        .group_by(Finding.group_key)
+        .having(or_(found_at > start, fixed_at > start))
+    ).all()
+    out = {"found": [0] * HISTORY_DAYS, "fixed": [0] * HISTORY_DAYS}
+    for name, at in (pair for row in rows for pair in zip(out, row, strict=True)):
+        if at is not None and at > start:
+            out[name][HISTORY_DAYS - 1 - max((now - at).days, 0)] += 1
+    return out
 
 
 def software(session: Session, *, limit: int = DEFAULT_PROGRAMS) -> dict[str, Any]:
@@ -180,7 +213,7 @@ def software(session: Session, *, limit: int = DEFAULT_PROGRAMS) -> dict[str, An
             ),
             "_order": (
                 not malicious, -max(r.kev for r in rows), -max(r.level for r in rows),
-                -len(rows), name, ecosystem,
+                -sum(1 for r in rows if r.level >= 3), -len(rows), name, ecosystem,
             ),
         })
 
@@ -194,6 +227,7 @@ def software(session: Session, *, limit: int = DEFAULT_PROGRAMS) -> dict[str, An
         row = where.get((p["ecosystem"], p["name"]))
         p["versions"] = sorted(row.versions) if row else []
         p["devices"] = row.devices if row else 0
+        p["images"] = row.images if row else 0
 
     return {
         "total": sum(counts.values()),
@@ -207,4 +241,5 @@ def software(session: Session, *, limit: int = DEFAULT_PROGRAMS) -> dict[str, An
         ],
         "programs": top,
         "programs_total": len(listed),
+        "history": _history(session),
     }

@@ -35,6 +35,8 @@ export interface Program {
   update_to: string | null
   versions: string[]
   devices: number
+  /** Container images it was found in. */
+  images?: number
 }
 
 export interface Software {
@@ -47,6 +49,8 @@ export interface Software {
   not_checked: { ecosystem: string; programs: number }[]
   programs: Program[]
   programs_total: number
+  /** Problems found and fixed per day, oldest first, ending with the past 24 hours. */
+  history?: { found: number[]; fixed: number[] }
 }
 
 export type HomeState = 'unknown' | 'unchecked' | 'malware' | 'update' | 'no_fix' | 'clear'
@@ -221,4 +225,73 @@ const HARM: [string, number[]][] = [
 export function harmOf(cwe: readonly string[] | null | undefined): string | null {
   const ids = new Set((cwe ?? []).map(c => Number(/^CWE-(\d+)$/i.exec(c)?.[1])))
   return HARM.find(([, listed]) => listed.some(id => ids.has(id)))?.[0] ?? null
+}
+
+export interface Guide {
+  steps: string[]
+  /** Shown for copying, never run. Null when no single command is right. */
+  command: string | null
+}
+
+const SAFE_NAME = /^[@A-Za-z0-9][A-Za-z0-9@._/+-]*$/
+
+/** How to make the change by hand. Names come from scanned devices, so odd ones get no command. */
+export function updateGuide(p: Program): Guide {
+  const command = (text: string) => (SAFE_NAME.test(p.name) ? text : null)
+  if (p.malicious) {
+    return { steps: ['Uninstall it.', 'Change any passwords used on that device.', 'Press “Check now” to confirm it is gone.'], command: null }
+  }
+  if (p.status === 'no_fix') {
+    return { steps: ['There is nothing to install yet. If you do not use it, uninstall it.'], command: null }
+  }
+  const check = 'Then press “Check now” so Athena can confirm it.'
+  if (p.images && !p.devices) {
+    return { steps: ['It is inside a Docker image, so updating it on your computer will not help.',
+      'Download a newer version of that image, or rebuild it if you made it.', check], command: null }
+  }
+  switch (p.ecosystem) {
+    case 'pypi':
+      return { steps: [
+        'On a Mac, open System Settings, then General, then Software Update. Apple’s developer tools bring their own copy.',
+        'If you installed Python yourself, run this in Terminal with that Python:', check,
+      ], command: command(`python3 -m pip install --upgrade ${p.name}`) }
+    case 'npm':
+      return { steps: ['If it came with an app, update that app.', 'If you installed it yourself, run this in Terminal:', check],
+        command: command(`npm install -g ${p.name}@latest`) }
+    case 'brew':
+      return { steps: ['Run this in Terminal:', check], command: command(`brew upgrade ${p.name}`) }
+    case 'deb':
+      return { steps: ['Run this on the device:', check], command: 'sudo apt update && sudo apt upgrade' }
+    case 'rpm':
+      return { steps: ['Run this on the device:', check], command: 'sudo dnf upgrade' }
+    case 'apk':
+      return { steps: ['Run this on the device:', check], command: 'sudo apk upgrade --update-cache' }
+    default:
+      return { steps: [kindAdvice(p.ecosystem), check], command: null }
+  }
+}
+
+/** What one update achieves, said before the reader commits to it. */
+export function payoff(p: Program): string {
+  const all = p.problems
+  if (p.malicious) return 'This is malware'
+  if (p.status === 'no_fix') return `${plural(all, 'problem')}, no update yet`
+  return p.without_fix
+    ? `Clears ${all - p.without_fix} of ${plural(all, 'problem')}`
+    : `Clears ${all === 1 ? 'its only problem' : `all ${all} problems`}`
+}
+
+export function latest(times: (string | null | undefined)[]): string | null {
+  const known = times.filter((t): t is string => !!t && !Number.isNaN(Date.parse(t)))
+  return known.length ? known.reduce((a, b) => (Date.parse(a) > Date.parse(b) ? a : b)) : null
+}
+
+const STOPPED_AFTER_HOURS = 3
+
+/** Hours since any list was last tried. They are tried hourly, so a long gap means nothing is running. */
+export function hoursSinceChecks(sources: any[] | null | undefined, now = Date.now()): number | null {
+  const at = latest((sources ?? []).map(s => s.last_attempt_at))
+  if (!at) return null
+  const hours = (now - Date.parse(at)) / 3_600_000
+  return hours > STOPPED_AFTER_HOURS ? Math.floor(hours) : null
 }

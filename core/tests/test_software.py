@@ -210,3 +210,69 @@ def test_findings_can_be_narrowed_to_one_program_or_searched_by_its_name(session
     assert ids(program="pypi:sw-one") == {"CVE-SW-8"}
     assert ids(q="SW-ONE") == {"CVE-SW-8", "CVE-SW-9"}
     assert ids(program="nonsense") == set()
+
+
+def test_history_counts_a_problem_fixed_only_once_its_program_is_gone(session):
+    mac = _device(session)
+    now = datetime.now(UTC)
+    for name, cve, state, removed in (
+        ("open", "CVE-H-1", "discovered", False),
+        ("updated", "CVE-H-2", "unmatched", True),
+        ("withdrawn", "CVE-H-3", "unmatched", False),
+    ):
+        component = _install(session, mac, "pypi", name)
+        _problem(session, mac, component, cve)
+        finding = session.query(Finding).filter_by(vulnerability_id=cve).one()
+        finding.first_seen = now - timedelta(days=3, hours=1)
+        finding.state, finding.state_changed_at = state, now - timedelta(hours=1)
+        if removed:
+            session.query(AssetComponent).filter_by(component_id=component.id).delete()
+    session.flush()
+
+    history = software(session)["history"]
+    assert history["found"] == [0] * 10 + [3, 0, 0, 0]
+    assert history["fixed"] == [0] * 13 + [1]
+
+
+def test_an_update_that_still_has_the_problem_is_neither_new_nor_fixed(session):
+    mac = _device(session)
+    now = datetime.now(UTC)
+    old = _install(session, mac, "pypi", "pip", "1.0.0")
+    _problem(session, mac, old, "CVE-H-4")
+    finding = session.query(Finding).one()
+    finding.first_seen, finding.state = now - timedelta(days=30), "unmatched"
+    session.query(AssetComponent).filter_by(component_id=old.id).delete()
+    _problem(session, mac, _install(session, mac, "pypi", "pip", "1.1.0"), "CVE-H-4")
+
+    history = software(session)["history"]
+    assert sum(history["found"]) == sum(history["fixed"]) == 0
+
+
+def test_programs_inside_images_are_told_apart_from_devices(session):
+    image = Asset(kind="image", identity_key=f"sw:{uuid.uuid4()}", display_name="web:1")
+    session.add(image)
+    session.flush()
+    _problem(session, image, _install(session, image, "npm", "left-pad"), "CVE-H-5")
+    program = software(session)["programs"][0]
+    assert (program["devices"], program["images"]) == (0, 1)
+
+
+def test_more_serious_problems_rank_before_more_problems(session):
+    mac = _device(session)
+    many, few = _install(session, mac, "pypi", "many"), _install(session, mac, "pypi", "few")
+    _problem(session, mac, many, "CVE-R-1", cvss=7.5)
+    for n in range(3):
+        _problem(session, mac, many, f"CVE-R-1{n}", cvss=5.0)
+    _problem(session, mac, few, "CVE-R-2", cvss=7.5)
+    _problem(session, mac, few, "CVE-R-3", cvss=8.0)
+    assert [p["name"] for p in software(session)["programs"]] == ["few", "many"]
+
+
+def test_a_fixed_problem_leaves_the_list_and_the_count(session):
+    mac = _device(session)
+    _problem(session, mac, _install(session, mac, "pypi", "pip"), "CVE-G-1")
+    session.query(Finding).one().state = "resolved"
+    session.flush()
+    assert software(session)["problems"] == 0
+    assert query_findings(session, FindingQuery()).groups == []
+    assert len(query_findings(session, FindingQuery(state="resolved")).groups) == 1

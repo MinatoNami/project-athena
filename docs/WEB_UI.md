@@ -143,7 +143,13 @@ Global chrome: `⌘K` command palette, persistent patrol indicator, and an appro
 
 **Action before volume.** Posture counts are context; the action card is the product. With nothing to act on, the card says so rather than manufacturing urgency.
 
-**Home is for someone who is not a security expert.** It shows one sentence and one button, a ring of every program by what is known about it, a bar per program that needs attention, the devices, and up to three steps for a fuller picture. The wording lives in `web/utils/plain.ts`, the numbers come from `GET /findings/software`.
+**Home is for someone who is not a security expert.** Top to bottom: one coloured status with a "Check now" button, four numbers, the three updates worth making first, a ring of every program by what is known about it, problems found and fixed over 14 days, devices, and up to three steps for a fuller picture. The wording lives in `web/utils/plain.ts`, the numbers come from `GET /findings/software`.
+
+**The unit of work is an update, not a vulnerability.** One card per program says what the update clears and opens to numbered steps, with a command to copy only when a single one is right. Commands are never run, and a program with an unusual name gets none, because names come from scanned devices. "Fixed" means the program that had the problem is gone or updated, not that the advisory was withdrawn.
+
+**Patterns borrowed from other products:** one overall status first (Kaspersky, Microsoft Defender), fixes grouped by the update that clears them with the gain shown up front (Snyk, Defender), one button per recommendation, and items set aside kept out of the way but one click from view. There is deliberately no single security score: with most software unchecked it would look better than the facts.
+
+**Home says when nothing is running.** The lists of known problems are tried hourly, so if none was tried for three hours, a step says automatic checks are not running.
 
 **A program nothing was checked against is never shown as fine.** "No known problems" needs a feed for that program's ecosystem that has succeeded at least once, on every device it runs on. Everything else is grey and counted as "not checked". The sentence only turns green when nothing is left unchecked.
 

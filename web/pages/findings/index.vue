@@ -306,10 +306,9 @@ function instanceLines(g: any) {
         <h2 id="programs-title">{{ program ? 'Program' : 'What to update' }}</h2>
         <button v-if="program" class="btn" @click="program = ''">Show all programs</button>
       </div>
-      <ProgramBars :programs="listed" :selected="program" actions />
-      <p v-if="program && listed[0] && !listed[0].malicious && listed[0].status === 'needs_update'" class="advice">
-        This is a {{ kindLabel(listed[0].ecosystem) }}. {{ kindAdvice(listed[0].ecosystem) }}
-      </p>
+      <ol class="fixlist">
+        <FixCard v-for="p in listed" :key="programKey(p)" :program="p" :open="!!program" />
+      </ol>
       <button v-if="!program && programs.length > 10" class="btn" @click="allPrograms = !allPrograms">
         {{ allPrograms ? 'Show fewer' : `Show ${programs.length === 200 ? 'the first 200' : `all ${programs.length}`}` }}
       </button>
@@ -614,11 +613,11 @@ function instanceLines(g: any) {
 </template>
 
 <style scoped>
+.fixlist { list-style: none; margin: 0; padding: 0; }
 .programs-card { padding: 1.1rem 1.4rem; margin-bottom: 1rem; }
 .programs-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .6rem; }
 .programs-head h2 { margin: 0; font-size: var(--fs-base); font-weight: 640; letter-spacing: 0; text-transform: none; color: var(--ink); }
 .programs-card > .btn { margin-top: .8rem; }
-.advice { margin: .8rem 0 0; font-size: var(--fs-md); color: var(--ink-2); max-width: 65ch; }
 .what { display: flex; flex-direction: column; gap: .1rem; min-width: 0; font-size: var(--fs-md); overflow-wrap: anywhere; }
 .in { font-size: var(--fs-sm); color: var(--ink-2); }
 .in strong { color: var(--crit); font-weight: 600; }

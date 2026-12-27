@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  arcs, harmOf, homeSummary, kindLabel, levelCounts, levelOf, programKey, programName, type Software,
+  arcs, harmOf, homeSummary, hoursSinceChecks, latest, payoff, type Program, updateGuide, kindLabel, levelCounts, levelOf, programKey, programName, type Software,
   softwareSlices, uncheckedText, whatToDo,
 } from '../../utils/plain.ts'
 
@@ -86,4 +86,40 @@ test('a flaw type is explained, and an uninformative one is not guessed at', () 
   assert.equal(harmOf(['CWE-400', 'CWE-78']), 'Could let someone run their own commands')
   assert.equal(harmOf(['CWE-20', 'NVD-CWE-noinfo']), null)
   assert.equal(harmOf(null), null)
+})
+
+function program(over: Partial<Program> = {}): Program {
+  return { ecosystem: 'pypi', name: 'pip', status: 'needs_update', malicious: false, problems: 7, levels: {},
+    known_exploited: 0, without_fix: 0, update_to: '26.2.0', versions: ['21.2.4'], devices: 1, images: 0, ...over }
+}
+
+test('the guide offers a command only when one is right', () => {
+  assert.equal(updateGuide(program()).command, 'python3 -m pip install --upgrade pip')
+  assert.equal(updateGuide(program({ ecosystem: 'npm', name: '@x/y' })).command, 'npm install -g @x/y@latest')
+  assert.equal(updateGuide(program({ status: 'no_fix' })).command, null)
+  assert.equal(updateGuide(program({ malicious: true })).command, null)
+  assert.equal(updateGuide(program({ devices: 0, images: 2 })).command, null)
+  assert.equal(updateGuide(program({ ecosystem: 'golang' })).command, null)
+})
+
+test('a program name cannot smuggle anything into the command', () => {
+  for (const name of ['a; rm -rf ~', '$(x)', '-r evil', 'a b', 'a\nb', '`x`', "a'b", ''])
+    for (const ecosystem of ['pypi', 'npm', 'brew'])
+      assert.equal(updateGuide(program({ ecosystem, name })).command, null, name)
+})
+
+test('the payoff counts only what the update clears', () => {
+  assert.equal(payoff(program()), 'Clears all 7 problems')
+  assert.equal(payoff(program({ problems: 1 })), 'Clears its only problem')
+  assert.equal(payoff(program({ without_fix: 2 })), 'Clears 5 of 7 problems')
+  assert.equal(payoff(program({ status: 'no_fix', without_fix: 7 })), '7 problems, no update yet')
+})
+
+test('checks count as stopped only after a long gap', () => {
+  const now = Date.parse('2026-12-28T12:00:00Z')
+  const at = (h: number) => [{ last_attempt_at: new Date(now - h * 3_600_000).toISOString() }]
+  assert.equal(hoursSinceChecks(at(2), now), null)
+  assert.equal(hoursSinceChecks([...at(30), ...at(7.5)], now), 7)
+  assert.equal(hoursSinceChecks([], now), null)
+  assert.equal(latest([null, 'nonsense']), null)
 })

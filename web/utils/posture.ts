@@ -1,4 +1,5 @@
 import { plural } from './days.ts'
+import { hoursSinceChecks } from './plain.ts'
 
 /** What the overview endpoints answered. null means that one could not be read. */
 export interface Posture {
@@ -129,6 +130,16 @@ export function nextSteps(p: Posture): Step[] {
     })
   }
 
+  const quietFor = hoursSinceChecks(p.sources)
+  if (quietFor) {
+    steps.push({
+      id: 'stopped', title: 'Automatic checks are not running',
+      why: `The lists of known problems were last updated ${plural(quietFor, 'hour')} ago, so newer problems will not show up. `
+        + 'Press “Check now” for today, and start Athena’s scheduler to fix it for good.',
+      to: '/intel', action: 'See the lists',
+    })
+  }
+
   const needs = facet(p.findings, 'needs_attention')
   if (needs) {
     steps.push({
@@ -165,9 +176,9 @@ export function nextSteps(p: Posture): Step[] {
   const never = p.coverage?.assets_never_scanned ?? 0
   if (never) {
     steps.push({
-      id: 'unread', title: `Look at ${plural(never, 'item')} Athena has never read`,
-      why: 'What is inside them is unknown, so finding no problems there means nothing.',
-      to: '/coverage', action: 'Open coverage',
+      id: 'unread', title: `${plural(never, 'item has', 'items have')} never been looked inside`,
+      why: 'Mostly Docker images and similar. Problems inside them would not show up.',
+      to: '/coverage', action: 'See which',
     })
   }
 
