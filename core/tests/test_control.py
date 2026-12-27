@@ -397,6 +397,20 @@ def test_sweep_skips_a_held_finding_until_it_is_resumed(session, sweep_ready):
     assert _open_jobs(session, finding.id) == ["investigate.finding"]
 
 
+def test_sweep_queues_nothing_without_a_model(session, sweep_ready, monkeypatch):
+    from athena.config import get_settings
+
+    finding = sweep_ready
+    _set_disposition(session, finding, "investigate")
+    monkeypatch.setattr(get_settings(), "llm_model", " ")
+    _sweep(session)
+    assert _open_jobs(session, finding.id) == []
+
+    monkeypatch.setattr(get_settings(), "llm_model", "some-model")
+    _sweep(session)
+    assert _open_jobs(session, finding.id) == ["investigate.finding"]
+
+
 def test_sweep_queues_no_investigation_while_halted(session, sweep_ready):
     finding = sweep_ready
     _set_disposition(session, finding, "investigate")

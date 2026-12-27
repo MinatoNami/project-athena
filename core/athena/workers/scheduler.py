@@ -152,6 +152,10 @@ def _sweep_triage(session, last_run: dict[str, float], now: float) -> None:
     from athena.llm.budget import current
     from athena.queue import enqueue
 
+    # Without a model every review fails and stays due, so it would be queued again on each sweep.
+    if not get_settings().llm_model.strip():
+        return
+
     budget = current(session)
     if budget.exhausted:
         log.warning("scheduler.ai_budget_exhausted", **budget.as_dict())
