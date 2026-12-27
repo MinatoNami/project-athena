@@ -35,6 +35,9 @@ BENIGN_SHA256 = {
     "2638ce9e2500e572a5e0de7faed6661eb569d1b696fcba07b0dd223da5f5d224": (
         "setuptools distutils-precedence.pth, setuptools 60 to 84"
     ),
+    "7ea7ffef3fe2a117ee12c68ed6553617f0d7fd2f0590257c25c484959a3b7373": (
+        "setuptools distutils-precedence.pth, setuptools 50.1 to 59"
+    ),
 }
 
 

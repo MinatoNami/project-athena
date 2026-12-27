@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from athena.audit import record
 from athena.db.models import CsafDocument
 from athena.intel import csaf
+from athena.intel.ingest import lock_vulnerabilities
 
 ACTOR = "system:worker"
 REJECTED = "rejected"
@@ -162,11 +163,18 @@ def retract_missing(
         .scalars()
         .all()
     )
-    for row in missing:
-        if row.url in listed:
-            continue
+    gone = [
+        (row, row.source_record or _record_by_filename(session, row.url))
+        for row in missing
+        if row.url not in listed
+    ]
+    # Documents share vulnerabilities, so going document by document would lock them out of order.
+    affected: set[str] = set()
+    for source_record in {record_ for _, record_ in gone if record_ is not None}:
+        affected |= csaf.recorded_vulnerabilities(session, source_record)
+    lock_vulnerabilities(session, affected)
+    for row, source_record in gone:
         row.retracted_at = now
-        source_record = row.source_record or _record_by_filename(session, row.url)
         if source_record is None:
             continue
         if _still_published(session, row, source_record):

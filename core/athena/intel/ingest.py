@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -13,6 +14,24 @@ from athena.intel import cvss
 from athena.intel.model import NormalisedAdvisory, content_hash
 
 log = structlog.get_logger(__name__)
+
+
+# Feeds run at the same time and write the same vulnerability rows, many to a transaction. Two
+# transactions that take the same rows in different orders deadlock, so every writer takes them in
+# ascending id order.
+def in_lock_order(advisories: Iterable[NormalisedAdvisory]) -> list[NormalisedAdvisory]:
+    return sorted(advisories, key=lambda advisory: advisory.id)
+
+
+def lock_vulnerabilities(session: Session, ids: Iterable[str]) -> None:
+    session.execute(
+        text(
+            # "C" sorts by code point, as Python does, whatever the database's own collation.
+            'SELECT 1 FROM vulnerability WHERE id = ANY(:ids) ORDER BY id COLLATE "C"'
+            " FOR NO KEY UPDATE"
+        ),
+        {"ids": list(ids)},
+    )
 
 
 def upsert_advisory(session: Session, advisory: NormalisedAdvisory) -> str:
@@ -134,6 +153,7 @@ def upsert_advisory(session: Session, advisory: NormalisedAdvisory) -> str:
 def _classify(
     session: Session, advisory: NormalisedAdvisory, *, source_record: str, now: datetime
 ) -> str:
+    lock_vulnerabilities(session, [advisory.id])
     malicious = advisory.source_withdrawn_at is None and is_malicious(advisory)
     session.execute(
         text(
@@ -223,6 +243,7 @@ def _retract_source(
     if exists is None:
         return "unchanged"
 
+    lock_vulnerabilities(session, [advisory.id])
     removed = session.execute(
         delete(AffectedRange).where(
             AffectedRange.vulnerability_id == advisory.id,
@@ -287,10 +308,9 @@ def _replace_ranges(
 
 def apply_kev(session: Session, entries: list[dict[str, Any]]) -> int:
     marked = 0
-    for entry in entries:
-        cve = entry.get("cveID")
-        if not cve:
-            continue
+    listed = [entry for entry in entries if entry.get("cveID")]
+    for entry in sorted(listed, key=lambda entry: entry["cveID"]):
+        cve = entry["cveID"]
         params = {
             "cve": cve,
             "ransom": (entry.get("knownRansomwareCampaignUse") or "").lower() == "known",
@@ -339,7 +359,7 @@ def _kev_date(value: Any) -> date | None:
 def apply_epss(session: Session, scores: dict[str, tuple[float, float]]) -> int:
     updated = 0
     now = datetime.now(UTC)
-    for cve, (score, percentile) in scores.items():
+    for cve, (score, percentile) in sorted(scores.items()):
         result = session.execute(
             text(
                 "UPDATE vulnerability SET epss_score = :score, "

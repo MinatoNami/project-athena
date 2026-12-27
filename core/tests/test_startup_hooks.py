@@ -15,6 +15,7 @@ DISTUTILS_PRECEDENCE = (
     b"import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') "
     b"== 'local'; enabled and __import__('_distutils_hack').add_shim(); \n"
 )
+DISTUTILS_PRECEDENCE_STDLIB = DISTUTILS_PRECEDENCE.replace(b"(var, 'local')", b"(var, 'stdlib')")
 EDITABLE_FINDER = (
     b"import __editable___demo_pkg_0_1_0_finder; __editable___demo_pkg_0_1_0_finder.install()"
 )
@@ -57,13 +58,15 @@ def test_every_line_break_python_splits_on_is_honoured():
     ]
 
 
-def test_setuptools_distutils_precedence_is_allowlisted_by_its_hash():
-    assert hashlib.sha256(DISTUTILS_PRECEDENCE).hexdigest() in startup_hooks.BENIGN_SHA256
-    assert startup_hooks.benign_reason("distutils-precedence.pth", DISTUTILS_PRECEDENCE)
+@pytest.mark.parametrize("content", [DISTUTILS_PRECEDENCE, DISTUTILS_PRECEDENCE_STDLIB])
+def test_setuptools_distutils_precedence_is_allowlisted_by_its_hash(content):
+    assert hashlib.sha256(content).hexdigest() in startup_hooks.BENIGN_SHA256
+    assert startup_hooks.benign_reason("distutils-precedence.pth", content)
 
 
-def test_an_edited_distutils_precedence_is_not_allowlisted():
-    tampered = DISTUTILS_PRECEDENCE.replace(b"add_shim()", b"add_shim(); import evil")
+@pytest.mark.parametrize("content", [DISTUTILS_PRECEDENCE, DISTUTILS_PRECEDENCE_STDLIB])
+def test_an_edited_distutils_precedence_is_not_allowlisted(content):
+    tampered = content.replace(b"add_shim()", b"add_shim(); import evil")
     assert startup_hooks.benign_reason("distutils-precedence.pth", tampered) is None
 
 
