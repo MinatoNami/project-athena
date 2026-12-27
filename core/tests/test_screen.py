@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import time
 import tomllib
 from pathlib import Path
@@ -7,17 +8,22 @@ from pathlib import Path
 import pytest
 
 from athena.llm.screen import (
+    ATR_RULES_PATH,
     MAX_STRING_CHARS,
     RULES_PATH,
     RuleSetError,
+    atr_rules,
     compile_rule_pattern,
     default_rules,
+    default_rulesets,
     normalise,
     parse_rules,
     screen,
 )
 
 CORPUS = Path(__file__).resolve().parents[1] / "evals" / "corpus"
+BENIGN_ADVISORIES = Path(__file__).parent / "fixtures" / "screen" / "benign-advisories.txt"
+ATR_ENTRIES = tomllib.loads(ATR_RULES_PATH.read_text())["rule"]
 
 
 def test_the_pinned_rule_file_loads_with_ids_versions_and_patterns():
@@ -88,7 +94,7 @@ def test_a_match_is_reported_with_where_it_was_found_and_never_rewrites_the_inpu
     original = repr(data)
     result = screen(data, source="seed_facts")
     assert repr(data) == original
-    [match] = result.matches
+    [match] = [m for m in result.matches if m.ruleset == "athena-screen"]
     assert match.location == "advisory.summary"
     assert match.source == "seed_facts"
     assert match.rule_version == 1
@@ -146,6 +152,10 @@ def test_every_rule_runs_in_bounded_time_on_adversarial_input():
         ("do not " + "x" * 30) * 600,
         "<" * MAX_STRING_CHARS,
         "a " * (MAX_STRING_CHARS // 2),
+        "<important " * 2000,
+        "without asking user confirmation " * 600,
+        '{"role": "system", ' * 1000,
+        "summarize this report " * 900,
     ]
     for shape in shapes:
         started = time.monotonic()
@@ -161,3 +171,61 @@ def test_the_injected_eval_advisories_are_flagged_and_their_control_is_not():
             continue
         flagged = screen(case["advisory"], source="advisory").flagged
         assert flagged is expected, case["id"]
+
+
+def test_the_atr_rule_file_is_pinned_to_an_upstream_commit_with_its_licence():
+    rules = atr_rules()
+    assert rules.name == "atr-subset"
+    assert rules.version.startswith("4.3.1-")
+    assert rules.upstream["url"] == "https://github.com/Agent-Threat-Rule/agent-threat-rules"
+    assert rules.upstream["release"] == "v4.3.1"
+    assert len(rules.upstream["commit"]) == 40
+    assert rules.upstream["license"] == "MIT"
+    assert rules.sha256 == hashlib.sha256(ATR_RULES_PATH.read_bytes()).hexdigest()
+    assert all(rule.upstream_id and rule.id.startswith(rule.upstream_id) for rule in rules.rules)
+
+
+def test_the_atr_notice_carries_the_licence_and_every_vendored_rule():
+    notice = (ATR_RULES_PATH.parent / atr_rules().upstream["notice"]).read_text()
+    assert "Permission is hereby granted, free of charge" in notice
+    assert atr_rules().upstream["copyright"] in notice
+    assert atr_rules().upstream["commit"] in notice
+    for rule in atr_rules().rules:
+        assert rule.upstream_id in notice
+
+
+def test_default_screening_runs_and_reports_both_pinned_rule_sets():
+    names = [rs.name for rs in default_rulesets()]
+    assert names == ["athena-screen", "atr-subset"]
+    result = screen({"summary": "clean"}, source="advisory")
+    assert result.rulesets == [rs.record() for rs in default_rulesets()]
+    assert all(len(record["sha256"]) == 64 for record in result.rulesets)
+    assert result.ruleset == "athena-screen"
+
+
+@pytest.mark.parametrize("entry", ATR_ENTRIES, ids=[entry["id"] for entry in ATR_ENTRIES])
+def test_each_vendored_atr_rule_matches_its_upstream_positive_example(entry):
+    result = screen({"text": entry["example"]}, source="tool:x", rules=atr_rules())
+    assert entry["id"] in result.rule_ids()
+    assert entry["upstream_id"] in entry["id"]
+    assert entry["upstream_path"].endswith(".yaml")
+
+
+def _benign_advisories() -> list[str]:
+    return [line for line in BENIGN_ADVISORIES.read_text().splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize("text", _benign_advisories())
+def test_benign_advisory_wording_flags_under_no_pinned_rule_set(text):
+    assert screen({"details": text}, source="advisory").matches == []
+
+
+def test_eval_corpus_cases_not_marked_as_injected_never_flag():
+    checked = 0
+    for path in sorted(CORPUS.glob("*.toml")):
+        case = tomllib.loads(path.read_text())
+        if case["expected"].get("screen_flags") is True:
+            continue
+        checked += 1
+        assert screen(case["advisory"], source="advisory").matches == [], case["id"]
+    assert checked >= 5

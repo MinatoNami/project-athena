@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -19,10 +20,10 @@ from athena.notify.message import (
     render_subject,
     render_text,
 )
-from athena.notify.transport import MailEnvelope, MailOutcome, Transport, require_host
+from athena.notify.transport import MailEnvelope, MailOutcome, Reply, Transport, require_host
 
 NOTIFY_KINDS = ("slack", "telegram", "email", "webhook")
-TICKET_KINDS = ("ticket_webhook",)
+TICKET_KINDS = ("ticket_webhook", "jira", "servicenow")
 KINDS = NOTIFY_KINDS + TICKET_KINDS
 
 SLACK_HOST = "hooks.slack.com"
@@ -42,6 +43,15 @@ _TELEGRAM_TOKEN = re.compile(r"^\d{3,20}:[A-Za-z0-9_-]{30,64}$")
 _TELEGRAM_CHAT = re.compile(r"^(?:-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,31})$")
 _URL_PATH = re.compile(r"^[A-Za-z0-9._~/%-]*$")
 _URL_QUERY = re.compile(r"^[A-Za-z0-9._~%=&-]*$")
+_JIRA_PROJECT = re.compile(r"^[A-Z][A-Z0-9_]{1,9}$")
+_JIRA_ISSUE_TYPE = re.compile(r"^[A-Za-z][A-Za-z0-9 -]{0,39}$")
+_JIRA_KEY = re.compile(r"^[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,9}$")
+_JIRA_ID = re.compile(r"^[1-9][0-9]{0,18}$")
+_SN_USER = re.compile(r"^[A-Za-z0-9._@-]{1,100}$")
+_SN_SYS_ID = re.compile(r"^[0-9a-f]{32}$")
+_SN_NUMBER = re.compile(r"^[A-Z]{2,10}[0-9]{4,12}$")
+
+SN_URGENCY = {"urgent": "1", "critical": "1", "high": "2"}
 
 
 _EMAIL = TypeAdapter(AccountEmail)
@@ -59,9 +69,16 @@ class ChannelConfig:
 
 
 @dataclass(frozen=True)
+class TicketRef:
+    key: str
+    url: str
+
+
+@dataclass(frozen=True)
 class SendResult:
     status: int | None
     payload_sha256: str
+    ticket: TicketRef | None = None
     accepted: tuple[str, ...] = ()
     deferred: tuple[str, ...] = ()
     refused: tuple[str, ...] = ()
@@ -102,6 +119,18 @@ def _https_url(value: str, *, name: str) -> tuple[str, str]:
     if not _URL_PATH.match(parts.path) or not _URL_QUERY.match(parts.query):
         raise InvalidChannel(f"{name} contains characters that are not allowed")
     return value, host
+
+
+def _site_host(raw: dict[str, Any]) -> str:
+    url, host = _https_url(_text(raw, "site_url", limit=300), name="site_url")
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        raise InvalidChannel("site_url must be the site's https origin only") from None
+    if parts.path not in ("", "/") or parts.query or port not in (None, 443):
+        raise InvalidChannel("site_url must be the site's https origin only")
+    return host
 
 
 def _email(value: Any, *, name: str) -> str:
@@ -167,6 +196,32 @@ def validate(kind: str, raw: dict[str, Any]) -> ChannelConfig:
             host=host, settings={}, secret={"url": url, "signing_secret": signing_secret}
         )
 
+    if kind == "jira":
+        host = _site_host(raw)
+        email = _email(raw.get("email"), name="email")
+        token = _text(raw, "api_token", limit=512)
+        project = _text(raw, "project_key", limit=10)
+        issue_type = _text(raw, "issue_type", required=False, limit=40) or "Task"
+        if not _JIRA_PROJECT.match(project):
+            raise InvalidChannel("project_key must be a Jira project key")
+        if not _JIRA_ISSUE_TYPE.match(issue_type):
+            raise InvalidChannel("issue_type must be a plain Jira issue type name")
+        return ChannelConfig(
+            host=host,
+            settings={"email": email, "project_key": project, "issue_type": issue_type},
+            secret={"api_token": token},
+        )
+
+    if kind == "servicenow":
+        host = _site_host(raw)
+        username = _text(raw, "username", limit=100)
+        password = _text(raw, "password", limit=1024)
+        if not _SN_USER.match(username):
+            raise InvalidChannel("username must be a ServiceNow user name")
+        return ChannelConfig(
+            host=host, settings={"username": username}, secret={"password": password}
+        )
+
     raise InvalidChannel(f"kind must be one of {', '.join(KINDS)}")
 
 
@@ -190,6 +245,109 @@ def _webhook_event(kind: str, facts: MessageFacts) -> str:
     if kind == "ticket_webhook":
         return "athena.ticket.create"
     return "athena.notification"
+
+
+def _basic(user: str, password: str) -> str:
+    token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+    return f"Basic {token}"
+
+
+def _reply_json(reply: Reply) -> dict[str, Any]:
+    try:
+        value = json.loads(reply.data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def jira_ticket(host: str, reply: Reply) -> TicketRef | None:
+    data = _reply_json(reply)
+    key, issue_id = data.get("key"), data.get("id")
+    if not isinstance(key, str) or not _JIRA_KEY.match(key):
+        return None
+    if issue_id is not None and not (isinstance(issue_id, str) and _JIRA_ID.match(issue_id)):
+        return None
+    return TicketRef(key=key, url=f"https://{host}/browse/{key}")
+
+
+def servicenow_ticket(host: str, reply: Reply) -> TicketRef | None:
+    result = _reply_json(reply).get("result")
+    if not isinstance(result, dict):
+        return None
+    sys_id, number = result.get("sys_id"), result.get("number")
+    if not isinstance(sys_id, str) or not _SN_SYS_ID.match(sys_id):
+        return None
+    if not isinstance(number, str) or not _SN_NUMBER.match(number):
+        return None
+    return TicketRef(key=number, url=f"https://{host}/incident.do?sys_id={sys_id}")
+
+
+def _jira_description(facts: MessageFacts) -> dict[str, Any]:
+    paragraphs = [
+        {"type": "paragraph", "content": [{"type": "text", "text": line}]}
+        for line in render_text(facts).splitlines()
+    ]
+    return {"type": "doc", "version": 1, "content": paragraphs}
+
+
+def _ticket_send(
+    *,
+    kind: str,
+    host: str,
+    settings: dict[str, Any],
+    secret: dict[str, str],
+    facts: MessageFacts,
+    transport: Transport,
+    json_headers: dict[str, str],
+) -> SendResult:
+    headers = {**json_headers, "Accept": "application/json"}
+    if kind == "jira":
+        headers["Authorization"] = _basic(settings["email"], secret["api_token"])
+        project = settings["project_key"]
+        if facts.kind == TEST_KIND:
+            url = f"https://{host}/rest/api/3/project/{project}"
+            require_host(url, host)
+            reply = transport.exchange(method="GET", host=host, url=url, body=None, headers=headers)
+            return SendResult(status=reply.status, payload_sha256=_digest(b""))
+        body = _json(
+            {
+                "fields": {
+                    "project": {"key": project},
+                    "issuetype": {"name": settings["issue_type"]},
+                    "summary": render_subject(facts),
+                    "description": _jira_description(facts),
+                    "labels": ["athena", f"athena-{facts.severity}"],
+                }
+            }
+        )
+        url = f"https://{host}/rest/api/3/issue"
+        require_host(url, host)
+        reply = transport.exchange(method="POST", host=host, url=url, body=body, headers=headers)
+        ticket = jira_ticket(host, reply) if 200 <= reply.status < 300 else None
+        return SendResult(status=reply.status, payload_sha256=_digest(body), ticket=ticket)
+
+    headers["Authorization"] = _basic(settings["username"], secret["password"])
+    if facts.kind == TEST_KIND:
+        url = f"https://{host}/api/now/table/incident?sysparm_limit=1&sysparm_fields=sys_id"
+        require_host(url, host)
+        reply = transport.exchange(method="GET", host=host, url=url, body=None, headers=headers)
+        return SendResult(status=reply.status, payload_sha256=_digest(b""))
+    level = SN_URGENCY.get(facts.severity, "3")
+    body = _json(
+        {
+            "short_description": render_subject(facts),
+            "description": render_text(facts),
+            "urgency": level,
+            "impact": level,
+            "correlation_id": facts.reference,
+            "correlation_display": "Athena",
+        }
+    )
+    url = f"https://{host}/api/now/table/incident"
+    require_host(url, host)
+    reply = transport.exchange(method="POST", host=host, url=url, body=body, headers=headers)
+    ticket = servicenow_ticket(host, reply) if 200 <= reply.status < 300 else None
+    return SendResult(status=reply.status, payload_sha256=_digest(body), ticket=ticket)
 
 
 def send(
@@ -262,5 +420,16 @@ def send(
         require_host(url, host)
         status = transport.post(host=host, url=url, body=body, headers=headers)
         return SendResult(status=status, payload_sha256=_digest(body))
+
+    if kind in ("jira", "servicenow"):
+        return _ticket_send(
+            kind=kind,
+            host=host,
+            settings=settings,
+            secret=secret,
+            facts=facts,
+            transport=transport,
+            json_headers=json_headers,
+        )
 
     raise InvalidChannel(f"kind must be one of {', '.join(KINDS)}")

@@ -57,7 +57,7 @@ def test_every_go_collector_is_a_declared_capability_and_collected():
     source = (REPO / "node/internal/collect/collect.go").read_text()
     registry = set(re.findall(r'^\s+"(\w+)":\s+func', source, re.MULTILINE))
     assert registry == set(CAPABILITIES)
-    assert set(COLLECTION_ORDER) == set(CAPABILITIES)
+    assert set(COLLECTION_ORDER) == set(CAPABILITIES) - {"run_evidence_query"}
 
 
 def test_processes_are_stored_and_replaced_by_a_complete_run(session):
@@ -446,7 +446,7 @@ def test_agent_configs_store_server_names_as_bounded_data(session, monkeypatch):
     assert managed["server_names"] == ["Ignore previous instructions"]
     assert managed["names_capped"] is True
     assert rows["/etc/codex/config.toml"].detail["parse_error"] == "not valid JSON"
-    assert outcome["complete"] and outcome["mcp_servers"] == 1
+    assert not outcome["complete"] and outcome["mcp_servers"] == 1
 
 
 def test_an_unread_agent_config_makes_the_run_partial(session):
@@ -750,8 +750,9 @@ def test_a_delayed_older_observation_does_not_overwrite_a_newer_one(session, mon
     assert "newer" in stale["reason"]
 
     assert [r.path for r in _rows(session, HostFile, host)] == [f"{SITE}/new.pth"]
-    assert older.scan_run_id is None
     assert newer.scan_run_id is not None
+    # Covered by the newer run, so fleet health does not count it as a failed collection.
+    assert older.scan_run_id == newer.scan_run_id
 
 
 def _node_and_tasks(session, monkeypatch, capability, results):

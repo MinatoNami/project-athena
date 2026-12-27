@@ -26,7 +26,10 @@ from tests.test_notify_message import (
     HOSTILE_BODY,
     HOSTILE_SUBJECT,
     HOSTILE_TITLE,
+    JIRA_REPLY,
     SECRETS,
+    SN_REPLY,
+    SN_SYS_ID,
     FakeTransport,
 )
 
@@ -130,7 +133,9 @@ def test_the_secret_is_sealed_at_rest(session):
     assert outbound._open_secret(channel) == {"webhook_url": CONFIGS["slack"]["webhook_url"]}
 
 
-def test_dispatch_fans_out_to_enabled_channels_that_want_the_urgency(session):
+def test_dispatch_fans_out_to_enabled_channels_that_want_the_urgency(session, monkeypatch):
+    # Notifications that other test modules sent count towards the window too.
+    monkeypatch.setattr(get_settings(), "notify_max_per_window", 1000, raising=False)
     loud = create_channel(
         session,
         name=f"loud-{uuid.uuid4().hex[:8]}",
@@ -313,6 +318,7 @@ def test_partly_refused_email_retries_only_the_deferred_recipients(engine, clean
 def test_smtp_421_mid_envelope_defers_every_recipient_not_refused_outright(monkeypatch):
     import smtplib
 
+    from athena.notify import transport as transport_module
     from athena.notify.transport import MailEnvelope, StdlibTransport
 
     recipients = ("a@example.com", "b@example.com", "c@example.com")
@@ -333,8 +339,8 @@ def test_smtp_421_mid_envelope_defers_every_recipient_not_refused_outright(monke
         def send_message(self, message):
             raise smtplib.SMTPRecipientsRefused({"b@example.com": (421, b"shutting down")})
 
-    monkeypatch.setattr(smtplib, "SMTP", Server)
-    outcome = StdlibTransport().send_mail(
+    monkeypatch.setattr(transport_module, "_PinnedSMTP", Server)
+    outcome = StdlibTransport(resolver=lambda h, p: ["93.184.216.34"]).send_mail(
         MailEnvelope(
             host="smtp.example.com", port=587, tls_mode="starttls", username=None,
             password=None, sender="s@example.com", recipients=recipients,
@@ -442,7 +448,7 @@ def _create_body(kind="webhook"):
     }
 
 
-@pytest.mark.parametrize("kind", ["slack", "telegram", "email", "webhook"])
+@pytest.mark.parametrize("kind", ["slack", "telegram", "email", "webhook", "jira", "servicenow"])
 def test_an_admin_adds_a_channel_and_never_sees_the_secret_again(app, session, cleanup, kind):
     client = _signed_in(app, session, "admin")
 
@@ -619,3 +625,268 @@ def test_viewers_cannot_request_tickets(app, session):
     assert client.get("/api/v1/notify/channels/ticketing").status_code == 403
     path = f"/api/v1/notify/channels/{uuid.uuid4()}/tickets"
     assert client.post(path, json={"finding_id": str(uuid.uuid4())}).status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("kind", "reply", "key", "url"),
+    [
+        ("jira", JIRA_REPLY, "SEC-17", "https://acme.atlassian.net/browse/SEC-17"),
+        (
+            "servicenow",
+            SN_REPLY,
+            "INC0010023",
+            f"https://acme.service-now.com/incident.do?sys_id={SN_SYS_ID}",
+        ),
+    ],
+)
+def test_a_ticket_connector_records_the_external_ticket_on_the_finding(
+    app, session, cleanup, kind, reply, key, url
+):
+    from tests.test_control import _make_finding
+
+    finding, asset, component, vulnerability = _make_finding(session)
+    session.commit()
+    channel_id = _committed_channel(session.get_bind(), cleanup, kind=kind)
+    client = _signed_in(app, session, "operator")
+
+    connectors = {c["id"]: c for c in client.get("/api/v1/notify/channels/ticketing").json()}
+    assert connectors[str(channel_id)]["kind"] == kind
+
+    queued = client.post(
+        f"/api/v1/notify/channels/{channel_id}/tickets", json={"finding_id": str(finding.id)}
+    )
+    assert queued.status_code == 202, queued.text
+    assert queued.json()["ticket_key"] is None
+
+    transport = FakeTransport(status=201, reply=reply)
+    outcome = deliver(queued.json()["id"], transport=transport)
+    assert outcome["delivered"] is True
+    assert outcome["ticket_key"] == key
+    sent = transport.posts[0]["body"].decode()
+    assert str(finding.id) in sent
+    assert finding.vulnerability_id not in sent
+
+    detail = client.get(f"/api/v1/findings/{finding.id}")
+    assert detail.status_code == 200, detail.text
+    [ticket] = detail.json()["tickets"]
+    assert ticket["connector"] == kind
+    assert ticket["state"] == "delivered"
+    assert ticket["key"] == key
+    assert ticket["url"] == url
+
+    admin = _signed_in(app, session, "admin")
+    [logged] = admin.get(f"/api/v1/notify/channels/{channel_id}/deliveries").json()
+    assert (logged["ticket_key"], logged["ticket_url"]) == (key, url)
+
+    session.delete(asset)
+    session.flush()
+    session.delete(component)
+    session.delete(vulnerability)
+    session.commit()
+
+
+def test_a_ticket_created_without_a_readable_reply_is_delivered_once_without_a_key(engine, cleanup):
+    from sqlalchemy.orm import Session
+
+    from tests.test_control import _make_finding
+
+    channel_id = _committed_channel(engine, cleanup, kind="jira")
+    with Session(engine) as s:
+        finding, asset, component, vulnerability = _make_finding(s)
+        channel = s.get(NotificationChannel, channel_id)
+        delivery, _ = outbound.queue_ticket(s, channel, finding)
+        s.commit()
+        delivery_id = delivery.id
+        owned = [(type(o), o.id) for o in (asset, component, vulnerability)]
+
+    transport = FakeTransport(status=201, reply=b"<html>")
+    assert deliver(str(delivery_id), transport=transport)["delivered"] is True
+    row = _delivery(engine, delivery_id)
+    assert row.state == "delivered"
+    assert row.ticket_key is None and row.ticket_url is None
+    assert deliver(str(delivery_id), transport=transport) == {"skipped": "delivery is delivered"}
+
+    with Session(engine) as s:
+        for index, (model, key) in enumerate(owned):
+            s.delete(s.get(model, key))
+            if index == 0:
+                s.flush()
+        s.commit()
+
+
+def _quiet_now(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    start = (now - timedelta(hours=1)).strftime("%H:%M")
+    end = (now + timedelta(hours=1)).strftime("%H:%M")
+    monkeypatch.setattr(get_settings(), "notify_quiet_hours", f"{start}-{end}")
+
+
+def test_digested_notifications_reach_routine_channels_as_one_digest(session, monkeypatch):
+    def make(kind, min_urgency):
+        return create_channel(
+            session,
+            name=f"{kind}-{uuid.uuid4().hex[:8]}",
+            kind=kind,
+            min_urgency=min_urgency,
+            raw=CONFIGS[kind],
+            actor="user:test",
+        )
+
+    routine_channel = make("slack", "routine")
+    urgent_channel = make("webhook", "urgent")
+    ticket_channel = make("jira", "routine")
+    held = [
+        emit(
+            session,
+            kind="finding.assessed",
+            group_key=f"g:{uuid.uuid4()}",
+            title=HOSTILE_TITLE,
+            body=HOSTILE_BODY,
+            urgency="routine",
+        )
+        for _ in range(2)
+    ]
+    session.flush()
+
+    _quiet_now(monkeypatch)
+    during = dispatch(session)
+    assert during["quiet_hours"] is True
+    assert during["digest_included"] == 0
+    assert all(n.state == "digested" for n in held)
+    assert all(n.digest_id is None for n in held)
+    held_channels = set(
+        session.execute(
+            select(NotificationDelivery.channel_id).where(
+                NotificationDelivery.notification_id.in_([n.id for n in held])
+            )
+        ).scalars()
+    )
+    assert held_channels == set()
+
+    monkeypatch.setattr(get_settings(), "notify_quiet_hours", "")
+    after = dispatch(session)
+    assert after["digest_included"] >= 2
+    assert after["digest_queued"] >= 1
+    for n in held:
+        session.refresh(n)
+    digest_id = held[0].digest_id
+    assert digest_id is not None and held[1].digest_id == digest_id
+
+    digests = (
+        session.execute(
+            select(NotificationDelivery).where(NotificationDelivery.digest_id == digest_id)
+        )
+        .scalars()
+        .all()
+    )
+    reached = {d.channel_id for d in digests}
+    assert routine_channel.id in reached
+    assert urgent_channel.id not in reached
+    assert ticket_channel.id not in reached
+    assert {d.purpose for d in digests} == {"digest"}
+    jobs = set(session.execute(select(Job.key).where(Job.kind == DELIVER_JOB)).scalars())
+    assert {str(d.id) for d in digests} <= jobs
+
+    again = dispatch(session)
+    assert again["digest_included"] == 0
+    assert outbound.fan_out_digest(session, digest_id) == 0
+
+
+def test_a_digest_delivery_sends_the_count_and_never_the_held_text(engine, cleanup):
+    from sqlalchemy.orm import Session
+
+    channel_id = _committed_channel(engine, cleanup, kind="slack")
+    digest_id = uuid.uuid4()
+    with Session(engine) as s:
+        for _ in range(3):
+            n = emit(
+                s,
+                kind="finding.assessed",
+                group_key=f"g:{uuid.uuid4()}",
+                title=HOSTILE_TITLE,
+                body=HOSTILE_BODY,
+                subject=HOSTILE_SUBJECT,
+            )
+            n.state = "digested"
+            n.digest_id = digest_id
+            s.flush()
+            cleanup[1].append(n.id)
+        assert outbound.fan_out_digest(s, digest_id) >= 1
+        delivery_id = s.execute(
+            select(NotificationDelivery.id).where(
+                NotificationDelivery.channel_id == channel_id,
+                NotificationDelivery.digest_id == digest_id,
+            )
+        ).scalar_one()
+        s.commit()
+
+    transport = FakeTransport()
+    assert deliver(str(delivery_id), transport=transport)["delivered"] is True
+    sent = transport.posts[0]["body"].decode()
+    assert str(digest_id) in sent
+    assert "Occurrences: 3" in sent
+    for fragment in (HOSTILE_TITLE, HOSTILE_BODY, HOSTILE_SUBJECT, *SECRETS):
+        assert fragment not in sent
+
+
+def test_approvers_are_notified_of_a_pending_change_with_ids_and_a_link(session):
+    from athena.notify.approvals import notify_approvers
+    from athena.notify.message import APPROVAL_KIND, facts_for_notification, render_text
+
+    channel = create_channel(
+        session,
+        name=f"approvers-{uuid.uuid4().hex[:8]}",
+        kind="slack",
+        min_urgency="urgent",
+        raw=CONFIGS["slack"],
+        actor="user:test",
+    )
+    change_id = uuid.uuid4()
+
+    reach = notify_approvers(session, change_record_id=change_id)
+
+    assert reach.reachable is True
+    assert reach.change_record_id == str(change_id)
+    notification = session.get(Notification, reach.notification_id)
+    assert notification.kind == APPROVAL_KIND
+    assert notification.urgency == "urgent"
+    assert notification.state == "sent"
+    assert f"change_record:{change_id}" in notification.subjects
+    delivered_to = set(
+        session.execute(
+            select(NotificationDelivery.channel_id).where(
+                NotificationDelivery.notification_id == notification.id
+            )
+        ).scalars()
+    )
+    assert channel.id in delivered_to
+    text = render_text(facts_for_notification(notification))
+    assert "waiting for an approver" in text
+    assert f"https://athena.example.com/?notification={notification.id}" in text
+
+
+def test_an_unreachable_approver_is_reported(session):
+    from datetime import UTC, datetime
+
+    from sqlalchemy import update
+
+    from athena.notify.approvals import notify_approvers
+
+    session.execute(
+        update(NotificationChannel)
+        .where(NotificationChannel.disabled_at.is_(None))
+        .values(disabled_at=datetime.now(UTC), disabled_by="user:test")
+    )
+    reach = notify_approvers(session, change_record_id=str(uuid.uuid4()))
+    assert reach.reachable is False
+    assert reach.channels_queued == 0
+    assert session.get(Notification, reach.notification_id).state == "sent"
+
+
+def test_approver_notification_refuses_a_change_id_that_is_not_a_uuid(session):
+    from athena.notify.approvals import notify_approvers
+
+    with pytest.raises(ValueError):
+        notify_approvers(session, change_record_id="1; DROP TABLE change_record")

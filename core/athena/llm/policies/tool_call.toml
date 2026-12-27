@@ -1,0 +1,72 @@
+policy = "tool_call"
+version = "2026.12.0"
+
+[variables]
+tool = "dyn"
+tool_repr = "string"
+arguments = "dyn"
+allowed_tools = "list<string>"
+scope_ids = "map<string,list<string>>"
+calls_total = "int"
+tool_calls = "map<string,int>"
+max_calls = "int"
+max_calls_per_tool = "int"
+mandate_id = "dyn"
+argument_kinds = "map<string,string>"
+max_argument_chars = "int"
+
+[constants]
+max_argument_chars = 200
+
+[constants.argument_kinds]
+asset_id = "asset"
+component_id = "component"
+vulnerability_id = "vulnerability"
+
+[[rule]]
+name = "tool_allowed"
+expression = '''type(tool) == string && tool in allowed_tools'''
+reason = '''tool_repr + " is not a tool this investigation may use. Allowed: " + allowed_tools.sort().join(", ")'''
+
+[[rule]]
+name = "arguments_well_formed"
+expression = '''
+type(arguments) == map
+&& arguments.all(k, type(k) == string && type(arguments[k]) == string)
+&& arguments.all(k, size(arguments[k]) <= max_argument_chars)
+'''
+reason = '''
+type(arguments) != map
+  ? "arguments must be an object of named identifiers"
+  : arguments.exists(k, type(k) != string || type(arguments[k]) != string)
+    ? "every argument must be a named string identifier"
+    : "argument " + arguments.filter(k, size(arguments[k]) > max_argument_chars).sort()[0]
+      + " is longer than any identifier in scope"
+'''
+
+[[rule]]
+name = "arguments_known"
+expression = '''arguments.all(k, k in argument_kinds)'''
+reason = '''"unknown argument(s) " + arguments.filter(k, !(k in argument_kinds)).sort().join(", ")'''
+
+[[rule]]
+name = "arguments_in_scope"
+expression = '''arguments.all(k, arguments[k] in scope_ids[argument_kinds[k]])'''
+reason = '''
+arguments.filter(k, !(arguments[k] in scope_ids[argument_kinds[k]])).sort().map(k,
+  k + "='" + arguments[k] + "' is outside this investigation's scope; only the "
+  + "identifiers given in the question may be passed")[0]
+'''
+
+[[rule]]
+name = "call_budget"
+expression = '''calls_total < max_calls'''
+reason = '''"the investigation has used all " + string(max_calls) + " tool calls"'''
+
+[[rule]]
+name = "per_tool_budget"
+expression = '''(tool in tool_calls ? tool_calls[tool] : 0) < max_calls_per_tool'''
+reason = '''
+tool + " has already been called " + string(max_calls_per_tool)
+  + " times; use the output you have"
+'''

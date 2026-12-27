@@ -25,26 +25,58 @@ var Registry = map[string]func(args map[string]any) (any, error){
 	"list_agent_configs":   func(args map[string]any) (any, error) { return AgentConfigs(args) },
 	"list_binaries":        func(args map[string]any) (any, error) { return Binaries(args) },
 	"list_auth_events":     func(args map[string]any) (any, error) { return AuthEvents(args) },
+	"run_evidence_query":   func(args map[string]any) (any, error) { return EvidenceQuery(args) },
 }
 
+const maxCommandOutputBytes = 256 << 20
+
 func run(name string, args ...string) (string, error) {
+	out, truncated, err := runLimited(commandTimeout, maxCommandOutputBytes, name, args...)
+	if err == nil && truncated {
+		return "", fmt.Errorf("%s output exceeded %d bytes", name, maxCommandOutputBytes)
+	}
+	return out, err
+}
+
+type cappedBuffer struct {
+	buf       strings.Builder
+	limit     int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	room := c.limit - c.buf.Len()
+	if room <= 0 {
+		c.truncated = c.truncated || len(p) > 0
+		return len(p), nil
+	}
+	if len(p) > room {
+		c.buf.Write(p[:room])
+		c.truncated = true
+		return len(p), nil
+	}
+	c.buf.Write(p)
+	return len(p), nil
+}
+
+func runLimited(timeout time.Duration, limit int, name string, args ...string) (string, bool, error) {
 	cmd := exec.Command(name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 
 	done := make(chan error, 1)
-	var out strings.Builder
-	cmd.Stdout = &out
+	out := &cappedBuffer{limit: limit}
+	cmd.Stdout = out
 	if err := cmd.Start(); err != nil {
-		return "", err
+		return "", false, err
 	}
 	go func() { done <- cmd.Wait() }()
 
 	select {
 	case err := <-done:
-		return out.String(), err
-	case <-time.After(commandTimeout):
+		return out.buf.String(), out.truncated, err
+	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
-		return "", fmt.Errorf("%s timed out after %s", name, commandTimeout)
+		return "", false, fmt.Errorf("%s timed out after %s", name, timeout)
 	}
 }
 
@@ -69,6 +101,7 @@ type Info struct {
 	OSVersion    string `json:"os_version,omitempty"`
 	OSID         string `json:"os_id,omitempty"`
 	OSVersionID  string `json:"os_version_id,omitempty"`
+	OSBuild      string `json:"os_build,omitempty"`
 	Kernel       string `json:"kernel,omitempty"`
 	Arch         string `json:"arch"`
 	CollectedAt  string `json:"collected_at"`
@@ -82,6 +115,10 @@ func SystemInfo() (Info, error) {
 		Arch:        runtime.GOARCH,
 		MachineID:   MachineID(),
 		CollectedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if isDarwin() {
+		darwinSystemInfo(&info)
+		return info, nil
 	}
 	if kernel, err := run("uname", "-r"); err == nil {
 		info.Kernel = strings.TrimSpace(kernel)
@@ -111,6 +148,9 @@ func osRelease() string {
 }
 
 func MachineID() string {
+	if isDarwin() {
+		return darwinMachineID()
+	}
 	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
 		if id := readFirstLine(path); id != "" {
 			return id
@@ -129,6 +169,9 @@ type Package struct {
 const rpmQueryFormat = "%{NAME}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\t%{ARCH}\n"
 
 func Packages() ([]Package, error) {
+	if isDarwin() {
+		return darwinPackages()
+	}
 	if out, err := run("dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\n"); err == nil {
 		return parseTabular(out, "deb")
 	}
@@ -214,6 +257,9 @@ type Service struct {
 }
 
 func Services() ([]Service, error) {
+	if isDarwin() {
+		return darwinServices()
+	}
 	out, err := run("systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain")
 	if err != nil {
 		return nil, fmt.Errorf("systemctl unavailable: %w", err)
@@ -237,6 +283,9 @@ type Port struct {
 }
 
 func Ports() ([]Port, error) {
+	if isDarwin() {
+		return darwinPorts()
+	}
 	out, err := run("ss", "-lntupH")
 	if err != nil {
 		if out, err = run("netstat", "-lntup"); err != nil {

@@ -1,0 +1,27 @@
+{
+  "apiVersion": "cilium.io/v1alpha1",
+  "kind": "TracingPolicy",
+  "metadata": {"name": "observe.module-loads", "labels": {"team": "secops"}},
+  "spec": {
+    "tracepoints": [
+      {
+        "subsystem": "syscalls",
+        "event": "sys_enter_finit_module",
+        "args": [{"index": 5, "type": "int"}],
+        "selectors": [{"matchActions": [{"action": "Post"}]}]
+      }
+    ],
+    "lsmhooks": [
+      {
+        "hook": "file_open",
+        "args": [{"index": 0, "type": "file"}],
+        "selectors": [
+          {
+            "matchArgs": [{"index": 0, "operator": "Prefix", "values": ["/etc/ssh/", "/root/.ssh/"]}],
+            "matchPIDs": [{"operator": "NotIn", "values": [1], "followForks": true}]
+          }
+        ]
+      }
+    ]
+  }
+}

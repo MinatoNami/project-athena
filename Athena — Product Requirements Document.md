@@ -2565,14 +2565,16 @@ Athena is not intended to:
 - replace professional penetration testing;
 - give an LLM unrestricted root access;
 - treat every CVE match as a confirmed vulnerability;
-- act as an EDR, IDS, or antivirus — Athena finds weaknesses, it does not detect active intrusion;
-- act as a SIEM or log analysis platform;
-- act as a WAF or any inline runtime control;
+- act as an EDR, IDS, or antivirus. Runtime telemetry and detection are in scope only as evidence feeding investigation: matches become findings that are investigated, never raw alerts;
+- act as a SIEM or log analysis platform. Telemetry is kept with short retention and a per-source watermark; Athena offers no log search, dashboards or alerting over logs;
+- act as a WAF or any inline runtime control. Runtime control, such as a Tetragon policy or a shield, happens only as a registered executor action under a grant a human approved, recorded in the audit chain, never inline and never automatic;
 - serve as a secrets manager — it finds exposed secrets, it does not store yours;
 - guarantee completeness, or certify compliance with any framework;
 - operate as a multi-tenant service in its initial form.
 
 Athena is a defensive system for environments the operator owns or has explicit authorization to assess.
+
+The detection, telemetry and runtime-control lines above were amended on 21 December 2026 by [decision 0001](docs/decisions/0001-prd-scope-amendment.md), which also brings cloud posture forward from Phase 3.
 
 ---
 

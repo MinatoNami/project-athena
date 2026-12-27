@@ -1,0 +1,14 @@
+{
+  "apiVersion": "cilium.io/v1alpha1",
+  "kind": "TracingPolicy",
+  "metadata": {"name": "override-ssl"},
+  "spec": {
+    "uprobes": [
+      {
+        "path": "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+        "symbols": ["SSL_write"],
+        "selectors": [{"matchActions": [{"action": "Override", "argError": -1}]}]
+      }
+    ]
+  }
+}

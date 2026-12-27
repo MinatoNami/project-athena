@@ -20,10 +20,13 @@ from athena.db.models import (
     Component,
     Evidence,
     Finding,
+    NotificationChannel,
+    NotificationDelivery,
     Vulnerability,
 )
 from athena.findings import FindingQuery, query_findings
 from athena.findings.query import DEFAULT_LIMIT, MAX_LIMIT, SORTS
+from athena.intel.aliases import external_aliases
 from athena.intel.ingest import source_health
 from athena.investigation.compromise import (
     AssessmentError,
@@ -178,6 +181,16 @@ def get_finding(
         )
     ).scalars().all()
 
+    tickets = session.execute(
+        select(NotificationDelivery, NotificationChannel)
+        .join(NotificationChannel, NotificationChannel.id == NotificationDelivery.channel_id)
+        .where(
+            NotificationDelivery.finding_id == finding.id,
+            NotificationDelivery.purpose == "ticket",
+        )
+        .order_by(NotificationDelivery.created_at)
+    ).all()
+
     return {
         "id": str(finding.id),
         "state": finding.state,
@@ -194,6 +207,7 @@ def get_finding(
         "vulnerability": {
             "id": vulnerability.id,
             "aliases": vulnerability.aliases,
+            "external_aliases": external_aliases(session, vulnerability.id),
             "summary": vulnerability.summary,
             "details": vulnerability.details,
             "cvss_vector": vulnerability.cvss_vector,
@@ -231,6 +245,20 @@ def get_finding(
             }
             for e in evidence
         ],
+        "tickets": [
+            {
+                "delivery_id": str(d.id),
+                "channel_id": str(c.id),
+                "channel_name": c.name,
+                "connector": c.kind,
+                "state": d.state,
+                "key": d.ticket_key,
+                "url": d.ticket_url,
+                "requested_at": d.created_at,
+                "finished_at": d.finished_at,
+            }
+            for d, c in tickets
+        ],
         "advisory_ranges": [
             {
                 "source": r.source,
@@ -253,7 +281,7 @@ def get_finding(
             }
             for r in ranges
         ],
-        "not_yet_investigated": finding.risk_band is None,
+        "not_yet_investigated": finding.investigation_id is None,
         "deferred": _deferred(finding, asset, vulnerability),
         "risk_band": finding.risk_band,
         "risk_score": finding.risk_score,
@@ -566,7 +594,9 @@ def refresh_intel(
             priority=4,
         ):
             queued += 1
-    for kind in ("intel.poll.kev", "intel.poll.epss", "intel.enrich.vulnrichment"):
+    for kind in (
+        "intel.poll.kev", "intel.poll.epss", "intel.poll.nvd", "intel.enrich.cisa_adp",
+    ):
         if enqueue(session, kind=kind, key=stamp, payload={}, priority=3):
             queued += 1
 

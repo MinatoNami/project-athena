@@ -1,0 +1,33 @@
+title: CI runner token or environment read by a job step
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a08
+status: test
+description: wfx-loot payloads read the runner's runtime token and dump its process environment to steal CI secrets.
+references:
+  - https://www.aikido.dev/blog/compromised-github-accounts-push-ci-secret-stealer-to-tens-of-thousands-of-repositories
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.credential-access
+  - attack.t1552
+logsource:
+  category: process_creation
+detection:
+  token:
+    CommandLine|contains:
+      - ACTIONS_RUNTIME_TOKEN
+      - ACTIONS_ID_TOKEN_REQUEST_TOKEN
+      - ACTIONS_CACHE_URL
+  environ:
+    CommandLine|contains|all:
+      - /proc/
+      - /environ
+  runner_memory:
+    CommandLine|contains:
+      - Runner.Worker
+    CommandLine|contains|all:
+      - /proc/
+      - /mem
+  condition: token or environ or runner_memory
+falsepositives:
+  - Actions toolkits that pass the runtime token to a child process
+level: high

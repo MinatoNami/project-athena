@@ -29,7 +29,7 @@ class ChannelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
-    kind: Literal["slack", "telegram", "email", "webhook", "ticket_webhook"]
+    kind: Literal["slack", "telegram", "email", "webhook", "ticket_webhook", "jira", "servicenow"]
     min_urgency: Literal["urgent", "routine"] = "urgent"
     config: dict[str, Any] = Field(default_factory=dict)
 
@@ -69,6 +69,9 @@ def _delivery_view(delivery: NotificationDelivery) -> dict[str, Any]:
         "last_status": delivery.last_status,
         "last_error": delivery.last_error,
         "payload_sha256": delivery.payload_sha256,
+        "ticket_key": delivery.ticket_key,
+        "ticket_url": delivery.ticket_url,
+        "digest_id": str(delivery.digest_id) if delivery.digest_id else None,
         "created_at": delivery.created_at,
         "attempted_at": delivery.attempted_at,
         "finished_at": delivery.finished_at,
@@ -106,7 +109,7 @@ def list_ticket_connectors(
         )
         .order_by(NotificationChannel.name)
     ).scalars()
-    return [{"id": str(c.id), "name": c.name, "host": c.host} for c in rows]
+    return [{"id": str(c.id), "name": c.name, "kind": c.kind, "host": c.host} for c in rows]
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)

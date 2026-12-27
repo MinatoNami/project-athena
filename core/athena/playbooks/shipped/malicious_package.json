@@ -1,0 +1,142 @@
+{
+  "type": "playbook",
+  "spec_version": "cacao-2.0",
+  "id": "playbook--61fb045e-562f-4f9c-a69b-1f2477138a3a",
+  "name": "Malicious package",
+  "description": "A package version known to be malicious was installed. Assess what it could reach, rotate exposed secrets, hunt for persistence through .pth hooks, then pin the clean version. Every executor step is a proposal that a human approves.",
+  "playbook_types": [
+    "remediation",
+    "investigation"
+  ],
+  "created_by": "identity--b5ed9555-f0e0-4769-949b-4fb17df0ddad",
+  "created": "2026-12-21T00:00:00Z",
+  "modified": "2026-12-22T00:00:00Z",
+  "labels": [
+    "athena",
+    "malicious-package"
+  ],
+  "extension_definitions": {
+    "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+      "type": "extension-definition",
+      "name": "Athena step",
+      "description": "Maps a step to an Athena executor action or human task and tags it with a D3FEND technique.",
+      "created_by": "identity--b5ed9555-f0e0-4769-949b-4fb17df0ddad",
+      "schema": "https://athena.invalid/cacao/athena-step/v1",
+      "version": "1.0.0"
+    }
+  },
+  "agent_definitions": {
+    "organization--1a6cdb1c-cdcb-48df-85c3-3249b5ad6048": {
+      "type": "organization",
+      "name": "Athena executor, through an approved change record"
+    },
+    "group--f504dc16-9f3a-4fa0-8628-6f477161a3ab": {
+      "type": "group",
+      "name": "Athena operators"
+    }
+  },
+  "workflow_start": "start--f1769b34-1347-4e6d-a0bd-0e829d56d828",
+  "workflow": {
+    "start--f1769b34-1347-4e6d-a0bd-0e829d56d828": {
+      "type": "start",
+      "name": "Malicious package confirmed on an asset",
+      "on_completion": "action--c8bc06e3-3f2f-47da-83b4-3cdb231f7e9f"
+    },
+    "action--c8bc06e3-3f2f-47da-83b4-3cdb231f7e9f": {
+      "type": "action",
+      "name": "Assess",
+      "description": "Confirm the installed version is the malicious one and decide whether secrets were reachable from where it ran.",
+      "agent": "group--f504dc16-9f3a-4fa0-8628-6f477161a3ab",
+      "commands": [
+        {
+          "type": "manual",
+          "command": "Confirm the installed version matches the malicious advisory. List the environment variables, credential files and tokens readable by the process that installed or imported it. Record exposed_secrets as true unless you can show none were reachable."
+        }
+      ],
+      "step_extensions": {
+        "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+          "d3fend": "D3-FA",
+          "outputs": [
+            "exposed_secrets"
+          ]
+        }
+      },
+      "on_success": "parallel--6b07ead1-1a9b-4e04-adab-7a7cad0a40a1"
+    },
+    "parallel--6b07ead1-1a9b-4e04-adab-7a7cad0a40a1": {
+      "type": "parallel",
+      "name": "Contain credentials and hunt for persistence",
+      "next_steps": [
+        "if-condition--4c638edc-3c42-4c5c-b900-97190194d1a6",
+        "action--a9c71e45-45c5-482b-8689-ab985859680a"
+      ],
+      "on_completion": "action--85f4022c-e0ae-49ab-8ceb-e768d7025c53"
+    },
+    "if-condition--4c638edc-3c42-4c5c-b900-97190194d1a6": {
+      "type": "if-condition",
+      "name": "Were secrets exposed?",
+      "condition": "steps[\"action--c8bc06e3-3f2f-47da-83b4-3cdb231f7e9f\"].output.exposed_secrets == true",
+      "on_true": "action--0f6ec9c3-604f-4018-9454-8ccf0c2e0db3"
+    },
+    "action--0f6ec9c3-604f-4018-9454-8ccf0c2e0db3": {
+      "type": "action",
+      "name": "Rotate exposed secrets",
+      "agent": "organization--1a6cdb1c-cdcb-48df-85c3-3249b5ad6048",
+      "commands": [
+        {
+          "type": "athena-executor",
+          "command": "secret.rotate"
+        }
+      ],
+      "step_extensions": {
+        "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+          "d3fend": "D3-CRO",
+          "target": "finding"
+        }
+      },
+      "description": "The operator supplies the provider, credential name and owner confirmation; the planner refuses anything incomplete."
+    },
+    "action--a9c71e45-45c5-482b-8689-ab985859680a": {
+      "type": "action",
+      "name": "Hunt for .pth hooks",
+      "agent": "group--f504dc16-9f3a-4fa0-8628-6f477161a3ab",
+      "commands": [
+        {
+          "type": "manual",
+          "command": "On every host and image that installed the package, list .pth files in each site-packages directory and flag any line that starts with import, since those run at interpreter start. Record found_pth_hooks."
+        }
+      ],
+      "step_extensions": {
+        "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+          "d3fend": "D3-SFA",
+          "outputs": [
+            "found_pth_hooks"
+          ]
+        }
+      }
+    },
+    "action--85f4022c-e0ae-49ab-8ceb-e768d7025c53": {
+      "type": "action",
+      "name": "Pin the clean version",
+      "agent": "organization--1a6cdb1c-cdcb-48df-85c3-3249b5ad6048",
+      "commands": [
+        {
+          "type": "athena-executor",
+          "command": "package.pin"
+        }
+      ],
+      "step_extensions": {
+        "extension-definition--8f0d2c4e-5b7a-4e61-9c3d-2a6f1e9b7c40": {
+          "d3fend": "D3-SU",
+          "target": "finding.component"
+        }
+      },
+      "on_success": "end--5a21fc0f-b66b-4c11-864f-84c0860ea66c",
+      "description": "Proposed from a patch workspace prepared for this finding; the run links that proposal."
+    },
+    "end--5a21fc0f-b66b-4c11-864f-84c0860ea66c": {
+      "type": "end",
+      "name": "Package contained"
+    }
+  }
+}

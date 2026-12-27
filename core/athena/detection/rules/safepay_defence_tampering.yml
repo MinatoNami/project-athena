@@ -1,0 +1,37 @@
+title: Endpoint defences or firewall switched off
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a03
+status: test
+description: Before encryption, SafePay affiliates disable antivirus real-time protection, audit logging and host firewalls.
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa26-293a
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.defense-evasion
+  - attack.t1562.001
+  - attack.t1562.004
+logsource:
+  category: process_creation
+detection:
+  defender:
+    CommandLine|contains:
+      - DisableRealtimeMonitoring $true
+      - DisableRealtimeMonitoring 1
+      - DisableBehaviorMonitoring $true
+      - DisableIOAVProtection $true
+  service_stop:
+    CommandLine|contains:
+      - sc stop windefend
+      - sc config windefend start= disabled
+      - systemctl stop auditd
+      - systemctl disable auditd
+      - service auditd stop
+  firewall:
+    CommandLine|contains:
+      - advfirewall set allprofiles state off
+      - ufw disable
+      - systemctl stop firewalld
+  condition: defender or service_stop or firewall
+falsepositives:
+  - Administrators troubleshooting with defences briefly off
+level: high

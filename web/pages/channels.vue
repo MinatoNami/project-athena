@@ -1,7 +1,9 @@
 <script setup lang="ts">
 useHead({ title: 'Channels' })
 
-type Kind = 'slack' | 'telegram' | 'email' | 'webhook' | 'ticket_webhook'
+type Kind = 'slack' | 'telegram' | 'email' | 'webhook' | 'ticket_webhook' | 'jira' | 'servicenow'
+
+const TICKET_KINDS: Kind[] = ['ticket_webhook', 'jira', 'servicenow']
 
 interface ChannelRow {
   id: string
@@ -22,6 +24,8 @@ interface DeliveryRow {
   max_attempts: number
   last_status: number | null
   last_error: string | null
+  ticket_key: string | null
+  ticket_url: string | null
   created_at: string
 }
 
@@ -31,6 +35,8 @@ const KINDS: { value: Kind; label: string }[] = [
   { value: 'email', label: 'Email' },
   { value: 'webhook', label: 'Signed webhook' },
   { value: 'ticket_webhook', label: 'Ticket connector (signed webhook)' },
+  { value: 'jira', label: 'Ticket connector (Jira Cloud)' },
+  { value: 'servicenow', label: 'Ticket connector (ServiceNow)' },
 ]
 
 const { data: me } = await useMe()
@@ -57,6 +63,11 @@ const form = reactive({
   recipients: '',
   url: '',
   signingSecret: '',
+  siteUrl: '',
+  jiraEmail: '',
+  apiToken: '',
+  projectKey: '',
+  issueType: 'Task',
 })
 
 const busy = ref(false)
@@ -78,6 +89,15 @@ function clearSecrets() {
   form.password = ''
   form.signingSecret = ''
   form.url = ''
+  form.apiToken = ''
+}
+
+function isTicketKind(kind: string) {
+  return (TICKET_KINDS as string[]).includes(kind)
+}
+
+function safeTicketUrl(url: string | null) {
+  return url && url.startsWith('https://') ? url : null
 }
 
 function config(): Record<string, unknown> {
@@ -96,6 +116,16 @@ function config(): Record<string, unknown> {
         sender: form.sender.trim(),
         recipients: form.recipients.split(',').map((r) => r.trim()).filter(Boolean),
       }
+    case 'jira':
+      return {
+        site_url: form.siteUrl.trim(),
+        email: form.jiraEmail.trim(),
+        api_token: form.apiToken,
+        project_key: form.projectKey.trim(),
+        issue_type: form.issueType.trim(),
+      }
+    case 'servicenow':
+      return { site_url: form.siteUrl.trim(), username: form.username.trim(), password: form.password }
     default:
       return { url: form.url.trim(), signing_secret: form.signingSecret }
   }
@@ -216,7 +246,7 @@ async function showLog(channel: ChannelRow) {
             <option v-for="k in KINDS" :key="k.value" :value="k.value">{{ k.label }}</option>
           </select>
         </label>
-        <label v-if="form.kind !== 'ticket_webhook'" class="field">
+        <label v-if="!isTicketKind(form.kind)" class="field">
           <span class="lbl">Send</span>
           <select v-model="form.minUrgency">
             <option value="urgent">Urgent only</option>
@@ -271,6 +301,43 @@ async function showLog(channel: ChannelRow) {
           <label class="field wide">
             <span class="lbl">To (comma-separated)</span>
             <input v-model="form.recipients" autocomplete="off" />
+          </label>
+        </template>
+
+        <template v-if="form.kind === 'jira' || form.kind === 'servicenow'">
+          <label class="field wide">
+            <span class="lbl">Site URL (https origin)</span>
+            <input v-model="form.siteUrl" autocomplete="off" placeholder="https://example.atlassian.net" />
+          </label>
+        </template>
+
+        <template v-if="form.kind === 'jira'">
+          <label class="field">
+            <span class="lbl">Account email</span>
+            <input v-model="form.jiraEmail" type="email" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span class="lbl">API token</span>
+            <input v-model="form.apiToken" type="password" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span class="lbl">Project key</span>
+            <input v-model="form.projectKey" class="mono" autocomplete="off" maxlength="10" />
+          </label>
+          <label class="field">
+            <span class="lbl">Issue type</span>
+            <input v-model="form.issueType" autocomplete="off" maxlength="40" />
+          </label>
+        </template>
+
+        <template v-if="form.kind === 'servicenow'">
+          <label class="field">
+            <span class="lbl">Username</span>
+            <input v-model="form.username" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span class="lbl">Password</span>
+            <input v-model="form.password" type="password" autocomplete="new-password" />
           </label>
         </template>
 
@@ -333,7 +400,7 @@ async function showLog(channel: ChannelRow) {
             <td class="wrap">{{ c.name }}</td>
             <td>{{ kindLabel(c.kind) }}</td>
             <td class="mono wrap">{{ c.host }}</td>
-            <td>{{ c.kind === 'ticket_webhook' ? 'Tickets' : c.min_urgency === 'urgent' ? 'Urgent' : 'All' }}</td>
+            <td>{{ isTicketKind(c.kind) ? 'Tickets' : c.min_urgency === 'urgent' ? 'Urgent' : 'All' }}</td>
             <td>{{ c.enabled ? 'Enabled' : 'Disabled' }}</td>
             <td class="rowacts">
               <button class="btn" :disabled="busy" @click="showLog(c)">Log</button>
@@ -358,6 +425,7 @@ async function showLog(channel: ChannelRow) {
             <th scope="col">State</th>
             <th scope="col">Attempts</th>
             <th scope="col">Last result</th>
+            <th scope="col">Ticket</th>
           </tr>
         </thead>
         <tbody>
@@ -367,6 +435,10 @@ async function showLog(channel: ChannelRow) {
             <td>{{ d.state }}</td>
             <td>{{ d.attempts }} / {{ d.max_attempts }}</td>
             <td class="wrap">{{ d.last_error ?? (d.last_status ? `HTTP ${d.last_status}` : '') }}</td>
+            <td class="mono">
+              <a v-if="safeTicketUrl(d.ticket_url)" :href="safeTicketUrl(d.ticket_url)!" target="_blank" rel="noopener noreferrer">{{ d.ticket_key }}</a>
+              <span v-else>{{ d.ticket_key ?? '' }}</span>
+            </td>
           </tr>
         </tbody>
       </table>

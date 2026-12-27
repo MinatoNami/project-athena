@@ -46,7 +46,7 @@ def build_purl(
     parts = [f"pkg:{quote(eco, safe='')}"]
     if namespace:
         parts.append(quote(namespace, safe="@"))
-    parts.append(quote(name, safe="@"))
+    parts.append(quote(name, safe="@" if eco != "brew" else ""))
 
     purl = "/".join(parts) + f"@{quote(version.strip(), safe='')}"
 

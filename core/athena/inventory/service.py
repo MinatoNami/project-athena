@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -27,6 +28,7 @@ STALENESS: dict[str, timedelta] = {
     AssetKind.CONTAINER: timedelta(hours=24),
     AssetKind.SERVICE: timedelta(hours=24),
     AssetKind.NETWORK_HOST: timedelta(days=7),
+    AssetKind.CLOUD_RESOURCE: timedelta(days=2),
 }
 DEFAULT_STALENESS = timedelta(hours=24)
 
@@ -129,6 +131,15 @@ def flag_merge_candidate(
 
 def tombstone_asset(session: Session, asset: Asset) -> None:
     asset.tombstoned_at = datetime.now(UTC)
+
+
+SCAN_TAG = "verification_run_id"
+
+
+def scan_tag(payload: Mapping[str, Any]) -> dict[str, str]:
+    """Name in the scan's stats the verification run that asked for it, if one did."""
+    asked_by = payload.get(SCAN_TAG)
+    return {SCAN_TAG: str(asked_by)} if asked_by else {}
 
 
 def start_scan(

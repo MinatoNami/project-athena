@@ -3,16 +3,16 @@ from __future__ import annotations
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
-from urllib.parse import quote, urlsplit, urlunsplit
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
 
 from athena.db.roles import (
     API,
     EGRESS_PROXY,
     EXECUTOR,
+    SANDBOX_RUNNER,
     SCHEDULER,
     SERVICE_ROLES,
     SIGNER,
@@ -26,40 +26,7 @@ from athena.db.roles import (
 
 INSUFFICIENT_PRIVILEGE = "42501"
 UNGRANTED_TABLES = {"secret"}
-AUDIT_WRITERS = {API, WORKER, SCHEDULER, SIGNER, EXECUTOR}
-
-
-def _dsn_for(dsn: str, user: str, password: str) -> str:
-    parts = urlsplit(dsn)
-    host = parts.hostname or "localhost"
-    port = f":{parts.port}" if parts.port else ""
-    netloc = f"{quote(user, safe='')}:{quote(password, safe='')}@{host}{port}"
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-
-
-@pytest.fixture(scope="module")
-def role_engines(engine, tmp_path_factory):
-    secrets_dir = tmp_path_factory.mktemp("role-secrets")
-    passwords = {}
-    for service, role in SERVICE_ROLES.items():
-        password = secrets.token_urlsafe(24)
-        (secrets_dir / f"{service}_db_password").write_text(password + "\n", encoding="utf-8")
-        passwords[role] = password
-
-    with engine.begin() as connection:
-        outcome = provision_logins(connection, secrets_dir)
-    assert outcome == {"enabled": sorted(SERVICE_ROLES.values()), "skipped": []}
-
-    engines = {
-        role: create_engine(_dsn_for(engine.url.render_as_string(hide_password=False), role, pw))
-        for role, pw in passwords.items()
-    }
-    yield engines
-    for made in engines.values():
-        made.dispose()
-    with engine.begin() as connection:
-        for role in SERVICE_ROLES.values():
-            connection.execute(text(f'ALTER ROLE "{role}" NOLOGIN'))
+AUDIT_WRITERS = {API, WORKER, SCHEDULER, SIGNER, EXECUTOR, SANDBOX_RUNNER}
 
 
 def _denied(role_engine, statement: str, params: dict | None = None) -> None:
@@ -144,7 +111,7 @@ def test_audit_privileges_are_select_and_insert_for_every_role(engine):
         "SELECT gen_random_uuid(), gen_random_uuid(), 'X'",
         "UPDATE finding SET state = state",
         "DELETE FROM finding",
-        "SELECT 1 FROM finding LIMIT 1",
+        "SELECT risk_band FROM finding LIMIT 1",
         "SELECT 1 FROM app_user LIMIT 1",
         "UPDATE job SET priority = priority",
         "INSERT INTO job (kind, key) VALUES ('system.echo', 'smuggled')",
@@ -168,7 +135,7 @@ def test_executor_reads_jobs(role_engines):
         (SCHEDULER, "UPDATE asset SET owner = owner"),
         (SCHEDULER, "UPDATE app_user SET role = role"),
         (SCHEDULER, "DELETE FROM finding"),
-        (SIGNER, "SELECT 1 FROM finding LIMIT 1"),
+        (SIGNER, "SELECT title FROM finding LIMIT 1"),
         (SIGNER, "INSERT INTO job (kind, key) VALUES ('system.echo', 'smuggled')"),
         (API, "INSERT INTO vulnerability (id) VALUES ('SMUGGLED-1')"),
         (API, "DELETE FROM finding"),
@@ -183,7 +150,10 @@ def test_every_application_table_is_granted_to_some_service(engine):
     with engine.connect() as connection:
         tables = set(
             connection.execute(
-                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                text(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                    "UNION SELECT viewname FROM pg_views WHERE schemaname = 'public'"
+                )
             ).scalars()
         )
         granted = set(
@@ -201,7 +171,7 @@ def test_every_application_table_is_granted_to_some_service(engine):
     )
 
 
-@pytest.mark.parametrize("role", [API, WORKER, SCHEDULER, SIGNER])
+@pytest.mark.parametrize("role", [API, WORKER, SCHEDULER, SIGNER, SANDBOX_RUNNER])
 def test_core_services_append_to_the_audit_chain(role_engines, role):
     from sqlalchemy.orm import Session
 
@@ -297,11 +267,49 @@ def test_audit_routes_work_under_the_api_role(api_as_its_role):
     assert verified.json()["intact"] is True
 
 
+def test_host_state_routes_work_under_the_api_role(api_as_its_role, engine):
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session
+
+    from athena.api.app import create_app
+    from athena.api.auth import SESSION_COOKIE
+    from athena.db.models import Node
+    from athena.inventory.identity import AssetKind
+    from athena.inventory.service import register_asset, start_scan
+    from athena.nodes import host_state
+
+    with Session(engine) as owner:
+        host, _ = register_asset(
+            owner, kind=AssetKind.HOST, identity_key=f"host:{uuid.uuid4()}", display_name="h"
+        )
+        owner.flush()
+        node = Node(
+            display_name="h", public_key=uuid.uuid4().bytes * 2, capabilities=[], asset_id=host.id
+        )
+        owner.add(node)
+        run = start_scan(owner, asset=host, kind="host", tool="athena-node/list_processes")
+        host_state.processes(
+            owner, asset=host, run=run, data=[{"pid": 1, "user": "root", "command": "init"}]
+        )
+        owner.commit()
+        node_id = node.id
+
+    client = TestClient(create_app(), cookies={SESSION_COOKIE: api_as_its_role})
+    for view in ("host-state", "processes", "services", "files", "binaries", "auth-events"):
+        response = client.get(f"/api/v1/nodes/{node_id}/{view}")
+        assert response.status_code == 200, (view, response.text)
+    assert client.get(f"/api/v1/nodes/{node_id}/processes").json()["total"] == 1
+
+
 def test_doctor_role_checks_pass_under_the_api_role(api_as_its_role):
     from athena.cli import _role_checks
 
     checks = {name: ok for name, ok, _ in _role_checks()}
-    assert checks == {"database roles": True, "database identity": True}
+    assert checks == {
+        "database roles": True,
+        "database identity": True,
+        "migration owner": False,
+    }
 
 
 def test_doctor_fails_when_connected_as_a_superuser(engine, monkeypatch):
@@ -427,7 +435,7 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
             base, "_factory", sessionmaker(bind=made, expire_on_commit=False, future=True)
         )
 
-    use(role_engines[WORKER])
+    use(role_engines[SANDBOX_RUNNER])
     run_id = ledger.open_run(allowlist, image="probe", timeout=60)
 
     use(role_engines[EGRESS_PROXY])
@@ -445,7 +453,7 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
     assert connection_id is not None
     ledger.connection_closed(connection_id, bytes_up=10, bytes_down=20)
 
-    use(role_engines[WORKER])
+    use(role_engines[SANDBOX_RUNNER])
     ledger.close_run(run_id, exit_code=0, outcome="ok")
 
     with engine.begin() as connection:
@@ -455,3 +463,159 @@ def test_egress_proxy_reads_grants_and_records_connections(role_engines, engine,
         ).one()
         assert row.bytes_down == 20 and row.closed_at is not None
         connection.execute(text("DELETE FROM sandbox_run WHERE id = :id"), {"id": run_id})
+
+
+INDICATOR_INSERT = (
+    "INSERT INTO indicator (source, source_ref, type, value, confidence, valid_from,"
+    " valid_until, asserted_at, content_hash) VALUES ('misp', 'role-probe', 'ipv4',"
+    " '192.0.2.1', 50, now(), now() + interval '1 day', now(), 'x')"
+)
+
+
+def test_the_worker_writes_indicators_and_matches_but_never_deletes_them(role_engines):
+    with role_engines[WORKER].connect() as connection:
+        connection.execute(text(INDICATOR_INSERT))
+        connection.execute(text("UPDATE indicator SET confidence = confidence"))
+        connection.execute(text("UPDATE indicator_match SET confidence = confidence"))
+        connection.rollback()
+    _denied(role_engines[WORKER], "DELETE FROM indicator")
+    _denied(role_engines[WORKER], "DELETE FROM indicator_match")
+
+
+@pytest.mark.parametrize("role", [API, SCHEDULER, SIGNER, EXECUTOR, EGRESS_PROXY])
+def test_only_the_worker_writes_indicators(role_engines, role):
+    _denied(role_engines[role], INDICATOR_INSERT)
+    _denied(role_engines[role], "UPDATE indicator_match SET retracted_at = now()")
+
+
+def test_the_api_reads_indicators_and_matches(role_engines):
+    _allowed(role_engines[API], "SELECT 1 FROM indicator LIMIT 1")
+    _allowed(role_engines[API], "SELECT 1 FROM indicator_match LIMIT 1")
+
+
+def test_only_the_worker_may_create_or_drop_telemetry_partitions(role_engines, engine):
+    today = datetime.now(UTC).date()
+    for role in (API, SCHEDULER, SIGNER, EXECUTOR, EGRESS_PROXY):
+        _denied(role_engines[role], "SELECT telemetry_ensure_partition(:d)", {"d": today})
+        _denied(
+            role_engines[role],
+            "SELECT telemetry_drop_partitions_before(:d)",
+            {"d": today - timedelta(days=400)},
+        )
+    with role_engines[WORKER].connect() as connection:
+        name = connection.execute(
+            text("SELECT telemetry_ensure_partition(:d)"), {"d": today}
+        ).scalar_one()
+        connection.commit()
+    assert name == f"telemetry_event_{today:%Y%m%d}"
+    with engine.connect() as connection:
+        public = connection.execute(
+            text(
+                "SELECT bool_or(has_function_privilege('public', p.oid, 'EXECUTE')) "
+                "FROM pg_proc p WHERE p.proname LIKE 'telemetry_%'"
+            )
+        ).scalar_one()
+    assert public is False
+
+
+@pytest.mark.parametrize(
+    ("role", "statement"),
+    [
+        (WORKER, "CREATE TABLE telemetry_part.smuggled (id int)"),
+        (WORKER, "DROP TABLE telemetry_event"),
+        (WORKER, "DELETE FROM telemetry_event"),
+        (
+            WORKER,
+            "INSERT INTO telemetry_batch (id, source_id, format, records, record_count, "
+            "received_by) VALUES (gen_random_uuid(), 's', 'tetragon', '[]', 0, 'x')",
+        ),
+        (API, "INSERT INTO telemetry_source (source_id, format) VALUES ('s', 'tetragon')"),
+        (API, "UPDATE telemetry_source SET accepted = 0"),
+        (API, "DELETE FROM telemetry_coverage"),
+        (SCHEDULER, "SELECT 1 FROM telemetry_event LIMIT 1"),
+    ],
+)
+def test_telemetry_tables_follow_least_privilege(role_engines, role, statement):
+    _denied(role_engines[role], statement)
+
+
+def test_the_api_stages_batches_and_reads_events(role_engines):
+    _allowed(
+        role_engines[API],
+        "INSERT INTO telemetry_batch (id, source_id, format, records, record_count, received_by) "
+        "VALUES (gen_random_uuid(), 's', 'tetragon', '[]', 0, 'x') RETURNING id",
+    )
+    _allowed(role_engines[API], "SELECT id FROM telemetry_event LIMIT 1")
+
+
+MANDATE_INSERT = (
+    "INSERT INTO investigation_mandate (mandate_id, finding_id, key_id, canonical_body, "
+    "signature, issued_at, expires_at) VALUES (gen_random_uuid(), gen_random_uuid(), 'k', "
+    "'{}', '\\x00'::bytea, now(), now() + interval '5 minutes') RETURNING mandate_id"
+)
+
+
+def test_the_worker_reads_and_records_mandates(role_engines):
+    _allowed(role_engines[WORKER], MANDATE_INSERT)
+    _allowed(role_engines[WORKER], "SELECT mandate_id FROM investigation_mandate LIMIT 1")
+    _allowed(role_engines[SIGNER], "SELECT mandate_id FROM investigation_mandate LIMIT 1")
+
+
+@pytest.mark.parametrize(
+    ("role", "statement"),
+    [
+        (WORKER, "UPDATE investigation_mandate SET key_id = 'forged'"),
+        (WORKER, "DELETE FROM investigation_mandate"),
+        (WORKER, "TRUNCATE investigation_mandate"),
+        (WORKER, "ALTER TABLE investigation_mandate DISABLE TRIGGER USER"),
+        (WORKER, "DROP TRIGGER investigation_mandate_no_update ON investigation_mandate"),
+        (SIGNER, MANDATE_INSERT),
+        (SIGNER, "UPDATE investigation_mandate SET key_id = 'forged'"),
+        (API, "SELECT 1 FROM investigation_mandate LIMIT 1"),
+        (API, MANDATE_INSERT),
+        (SCHEDULER, MANDATE_INSERT),
+        (EXECUTOR, "SELECT 1 FROM investigation_mandate LIMIT 1"),
+        (EGRESS_PROXY, MANDATE_INSERT),
+    ],
+)
+def test_nobody_but_migrate_alters_mandates(role_engines, role, statement):
+    _denied(role_engines[role], statement)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT 1 FROM finding LIMIT 1",
+        "SELECT 1 FROM job LIMIT 1",
+        "SELECT 1 FROM secret LIMIT 1",
+        "INSERT INTO job (kind, key) VALUES ('system.echo', 'smuggled')",
+        "DELETE FROM sandbox_run",
+        "SELECT 1 FROM sandbox_connection LIMIT 1",
+        "UPDATE audit_event SET actor = actor",
+    ],
+)
+def test_sandbox_runner_touches_only_the_run_ledger_and_the_audit_chain(role_engines, statement):
+    _denied(role_engines[SANDBOX_RUNNER], statement)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO sandbox_run (id, image, purpose, expires_at) "
+        "VALUES (gen_random_uuid(), 'x', 'x', now())",
+        "UPDATE sandbox_run SET finished_at = now()",
+    ],
+)
+def test_the_worker_can_no_longer_write_egress_grants(role_engines, statement):
+    _denied(role_engines[WORKER], statement)
+
+
+def test_the_column_grant_helper_refuses_delete_and_the_audit_table(engine):
+    from athena.db.roles import grant_column_privileges
+
+    with engine.connect() as connection:
+        with pytest.raises(ValueError):
+            grant_column_privileges(connection, {API: {"finding": {"DELETE": ("id",)}}})
+        with pytest.raises(ValueError):
+            grant_column_privileges(connection, {API: {"audit_event": {"SELECT": ("seq",)}}})
+        connection.rollback()

@@ -1,0 +1,36 @@
+title: Remote execution with PsExec, WinRM or RDP
+id: 6b1d3c2e-5a0f-4e7b-9d61-0c8a2f4e1a06
+status: test
+description: SafePay moves laterally with PsExec and WinRM after VPN credential abuse, and with RDP sessions to further hosts.
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa26-293a
+author: Athena
+date: 2026-12-21
+tags:
+  - attack.lateral-movement
+  - attack.t1021.001
+  - attack.t1021.002
+  - attack.t1021.006
+logsource:
+  category: process_creation
+detection:
+  psexec:
+    CommandLine|contains:
+      - psexec
+      - paexec
+    CommandLine|contains|all:
+      - '\\'
+  winrm:
+    CommandLine|contains:
+      - 'winrs -r:'
+      - 'winrs /r:'
+      - Enter-PSSession -ComputerName
+      - Invoke-Command -ComputerName
+  rdp:
+    CommandLine|contains:
+      - 'mstsc /v:'
+      - 'mstsc.exe /v:'
+  condition: psexec or winrm or rdp
+falsepositives:
+  - Administrators managing hosts remotely
+level: medium

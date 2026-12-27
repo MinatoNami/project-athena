@@ -1,0 +1,45 @@
+[Unit]
+Description=Athena privileged node helper (grant-verified host actions)
+Documentation=https://github.com/MinatoNami/project-athena
+After=network-online.target athena-node.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/athena-helper serve --config /etc/athena-helper/helper.json
+Restart=always
+RestartSec=10
+
+User=root
+Group=root
+RuntimeDirectory=athena-helper
+RuntimeDirectoryMode=0755
+StateDirectory=athena-helper
+StateDirectoryMode=0700
+UMask=0077
+
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_KILL
+AmbientCapabilities=
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+CPUQuota=50%
+MemoryMax=512M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

@@ -109,7 +109,7 @@ function ago(at: string) {
     <ul v-else-if="data" class="list">
       <li v-for="f in data.findings" :key="f.id" class="item" :class="{ resolved: f.resolved_at }">
         <button class="row" :aria-expanded="open === f.id" @click="open = open === f.id ? null : f.id">
-          <span class="tag caps kind" :class="{ bad: f.kind === 'secret' || f.kind === 'startup-hook' }">
+          <span class="tag caps kind" :class="{ bad: f.kind === 'secret' || f.kind === 'startup-hook' || f.kind === 'malicious_package' }">
             {{ codeKindTag(f.kind) }}
           </span>
           <SeverityChip :severity="f.severity === 'info' ? 'informational' : f.severity" />
@@ -140,6 +140,21 @@ function ago(at: string) {
             </p>
             <ol v-if="data.guidance['startup-hook']?.steps?.length" class="steps">
               <li v-for="(s, i) in data.guidance['startup-hook'].steps" :key="i">{{ s }}</li>
+            </ol>
+          </template>
+          <template v-else-if="f.kind === 'malicious_package'">
+            <p class="guide">{{ data.guidance.malicious_package?.summary }}</p>
+            <ol v-if="data.guidance.malicious_package?.steps?.length" class="steps">
+              <li v-for="(s, i) in data.guidance.malicious_package.steps" :key="i">{{ s }}</li>
+            </ol>
+          </template>
+          <template v-else-if="f.kind === 'supply-chain'">
+            <p class="guide">{{ data.guidance['supply-chain']?.summary }}</p>
+            <p v-if="f.detail.indicator" class="fix">
+              <span class="lbl">Indicator</span> <UntrustedText :text="f.detail.indicator" />
+            </p>
+            <ol v-if="data.guidance['supply-chain']?.steps?.length" class="steps">
+              <li v-for="(s, i) in data.guidance['supply-chain'].steps" :key="i">{{ s }}</li>
             </ol>
           </template>
           <template v-else>

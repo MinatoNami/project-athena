@@ -426,6 +426,9 @@ NOT_SCANNED_DIRECTLY = {
         "A network host is only ever seen from the outside, so there is nothing here "
         "to look inside."
     ),
+    AssetKind.CLOUD_RESOURCE: (
+        "A cloud resource is scanned through its cloud account, not on its own."
+    ),
 }
 
 NO_NODE = "No node is enrolled for this host, so there is nothing to collect from."

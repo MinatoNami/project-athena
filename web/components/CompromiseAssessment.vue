@@ -11,6 +11,30 @@ const open = computed(() =>
 const answered = computed(() =>
   (props.assessment?.questions ?? []).filter((q: any) => q.answer != null))
 const ready = computed(() => Object.keys(chosen.value).length > 0)
+const asked = computed(() => (props.assessment?.questions ?? []).length > 0)
+const automated = computed(() => props.assessment?.automated ?? null)
+
+const OUTCOME_TEXT: Record<string, string> = {
+  evidence_found: 'Evidence of compromise found',
+  no_evidence: 'No evidence of compromise',
+  insufficient_telemetry: 'Insufficient telemetry — not a clean result',
+}
+const WINDOW_SOURCE: Record<string, string> = {
+  kev_date_added: 'the date CISA added it to KEV',
+  cisa_ssvc_exploitation_active: 'CISA’s “active exploitation” assessment',
+  malware_advisory_published: 'the malware advisory’s publication',
+  component_first_seen: 'the package’s first sighting on this asset',
+  unknown_start: 'unknown start, widened to the component’s first sighting',
+}
+
+function outcomeText(outcome: string) {
+  return OUTCOME_TEXT[outcome] ?? outcome
+}
+
+function windowText(a: any) {
+  const start = a?.window?.start ? new Date(a.window.start).toLocaleDateString() : 'unknown'
+  return `since ${start}, set by ${WINDOW_SOURCE[a?.window?.set_by] ?? a?.window?.set_by}`
+}
 
 function labelOf(q: any) {
   return q.options.find((o: any) => o.value === q.answer)?.label ?? q.answer
@@ -37,6 +61,21 @@ async function submit() {
 <template>
   <div class="assess">
     <div class="lbl">Compromise assessment</div>
+    <div v-if="automated" class="auto" :class="automated.outcome">
+      <div class="outcome"><strong>{{ outcomeText(automated.outcome) }}</strong>
+        <span class="muted">· automated, {{ windowText(automated) }}</span></div>
+      <ul v-if="automated.found.length" class="done">
+        <li v-for="f in automated.found" :key="f.source + f.detail">
+          <code>{{ f.source }}</code> <UntrustedText :text="f.detail" />
+        </li>
+      </ul>
+      <ul v-if="automated.gaps.length" class="done">
+        <li v-for="g in automated.gaps" :key="g.source + g.reason">
+          <code>{{ g.source }}</code> <span class="muted"><UntrustedText :text="g.reason" /></span>
+        </li>
+      </ul>
+    </div>
+    <template v-if="asked">
     <p v-if="open.length">
       <strong>Did it run, and what could it reach?</strong>
       Removing the package does not undo code that ran at install or startup. Answers
@@ -67,6 +106,7 @@ async function submit() {
         {{ busy ? 'Saving…' : 'Record answers' }}
       </button>
     </template>
+    </template>
   </div>
 </template>
 
@@ -86,4 +126,7 @@ async function submit() {
 .reason.on { background: var(--ink); color: var(--surface); border-color: var(--ink); font-weight: 600; }
 .done { margin: 0 0 .6rem; padding-left: 1rem; font-size: .78rem; line-height: 1.5; }
 .failed { color: var(--crit) !important; }
+.auto { margin: .45rem 0 .6rem; font-size: .8rem; line-height: 1.5; }
+.auto .outcome strong { color: var(--ink); font-weight: 600; }
+.auto.evidence_found .outcome strong { color: var(--crit); }
 </style>
