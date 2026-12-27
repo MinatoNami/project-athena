@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import type { FleetFilters, NodeStatus } from '~/utils/fleet'
 
-useHead({ title: 'Nodes' })
+useHead({ title: 'My devices' })
+const details = useDetails()
 const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
 
@@ -56,18 +57,20 @@ function minutes(seconds: number | undefined) {
   <div class="page">
     <div class="page-head">
       <div class="page-title">
-        <h1>Nodes</h1>
+        <h1>My devices</h1>
         <p>
-          Hosts running the read-only Athena agent. Each one reports its processes, services,
-          watched files, binaries and sign-in events; open a node to see what it last reported.
+          {{ details
+            ? 'Hosts running the read-only Athena agent. Each one reports its processes, services, watched files, binaries and sign-in events.'
+            : 'Computers Athena watches. The helper on each one only reads, and changes nothing.' }}
         </p>
       </div>
-      <div v-if="isAdmin" class="actions">
-        <button class="btn primary" @click="adding = true">Add a node</button>
+      <div class="actions">
+        <DetailsToggle />
+        <button v-if="isAdmin" class="btn primary" @click="adding = true">Add a device</button>
       </div>
     </div>
 
-    <nav class="tiles" aria-label="Fleet summary">
+    <nav v-if="details || (summary?.total ?? 0) > 5" class="tiles" aria-label="Device summary">
       <NuxtLink
         v-for="t in tiles" :key="t.status" class="tilelink"
         :class="{ on: filters.status === t.status }"
@@ -79,7 +82,7 @@ function minutes(seconds: number | undefined) {
     </nav>
 
     <div class="card">
-      <form class="filters" role="search" @submit.prevent="setFilter({ q: search })">
+      <form v-if="details || filtered || (summary?.total ?? 0) > 5" class="filters" role="search" @submit.prevent="setFilter({ q: search })">
         <select :value="filters.status" aria-label="Status"
                 @change="setFilter({ status: ($event.target as HTMLSelectElement).value as NodeStatus | '' })">
           <option value="">Any status</option>
@@ -101,19 +104,22 @@ function minutes(seconds: number | undefined) {
         </span>
       </form>
 
-      <p v-if="error" class="err" role="alert">The node list could not be loaded.</p>
+      <p v-if="error" class="err" role="alert">Your devices could not be loaded.</p>
 
       <div class="tablewrap">
       <table>
         <thead>
           <tr>
-            <th>node</th><th>tier</th><th>platform</th><th>agent</th><th>last seen</th>
-            <th>collectors</th><th>open findings</th><th>status</th><th><span class="sr-only">actions</span></th>
+            <th>device</th>
+            <template v-if="details"><th>tier</th><th>platform</th><th>agent</th></template>
+            <th>last seen</th>
+            <th v-if="details">collectors</th><th>problems</th><th>status</th><th><span class="sr-only">actions</span></th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="n in nodes" :key="n.id" :class="{ revoked: n.status === 'revoked' }">
             <td><NuxtLink :to="`/nodes/${n.id}`"><UntrustedText :text="n.display_name" /></NuxtLink></td>
+            <template v-if="details">
             <td class="muted">{{ n.tier === 'unknown' || !n.tier ? 'unset' : n.tier }}</td>
             <td class="muted"><UntrustedText :text="[n.platform, n.arch].filter(Boolean).join(' / ') || '—'" /></td>
             <td class="mono">
@@ -121,12 +127,13 @@ function minutes(seconds: number | undefined) {
               <span v-if="n.agent_version_behind" class="tag warn chip"
                     :title="newest ? `Newest enrolled agent is ${newest}` : 'An enrolled node runs a newer agent'">behind</span>
             </td>
+            </template>
             <td>
               <span v-if="n.status === 'never_reported'" class="never">never</span>
               <span v-else-if="!n.last_seen_at" class="muted">—</span>
               <FreshnessIndicator v-else :at="n.last_seen_at" :stale="n.status === 'late' || n.status === 'offline'" />
             </td>
-            <td>
+            <td v-if="details">
               <span v-if="!n.collection" class="muted">—</span>
               <span v-else :class="collectorsTone(n.collection) || undefined"
                     :title="collectorProblems(n.collection).join(', ') || 'All collectors fresh'">
@@ -138,6 +145,9 @@ function minutes(seconds: number | undefined) {
             </td>
             <td>
               <span v-if="!findingBands(n.open_findings).length" class="muted">{{ noFindingsText(n) }}</span>
+              <NuxtLink v-else-if="!details" :to="n.asset_id ? `/assets/${n.asset_id}` : `/nodes/${n.id}`">
+                {{ plural(findingBands(n.open_findings).reduce((a, b) => a + b.count, 0), 'problem') }}
+              </NuxtLink>
               <span v-else class="bands">
                 <NuxtLink v-for="b in findingBands(n.open_findings)" :key="b.severity"
                           :to="n.asset_id ? `/assets/${n.asset_id}` : `/nodes/${n.id}`" class="band">
@@ -147,7 +157,7 @@ function minutes(seconds: number | undefined) {
               </span>
             </td>
             <td>
-              <span class="status" :class="statusTone(n.status) || 'quiet'">{{ statusLabel(n.status) }}</span>
+              <span class="status" :class="statusTone(n.status) || 'quiet'">{{ details ? statusLabel(n.status) : deviceStatus(n.status) }}</span>
             </td>
             <td class="rowacts">
               <NodeActions :node-id="n.id" :display-name="n.display_name" :revoked="n.status === 'revoked'"
@@ -155,8 +165,8 @@ function minutes(seconds: number | undefined) {
             </td>
           </tr>
           <tr v-if="!nodes.length && loadState !== 'pending'">
-            <td colspan="9" class="muted">
-              {{ filtered ? 'No node matches these filters.' : 'No node is enrolled yet.' }}
+            <td :colspan="details ? 9 : 5" class="muted">
+              {{ filtered ? 'No device matches these filters.' : 'No device is connected yet.' }}
             </td>
           </tr>
         </tbody>

@@ -94,8 +94,9 @@ Every data-bound component renders four distinct states: loading, empty, error, 
 # 5. Routes
 
 ```text
-/                     Overview: posture, action required, coverage
-/findings             list, filters, saved views, grouped by vulnerability
+/                     Home: one sentence, what was checked, problems per program, devices
+/queue                Decision queue: next steps, what needs a decision, risk counts
+/findings             Problems: what to update, then the list; `?program=ecosystem:name` for one program
 /findings/[id]        evidence chain, investigation, risk breakdown
 /groups/[id]          one vulnerability across all affected instances
 /approvals[/id]       queue · blast radius, diff, validation, rollback, approve
@@ -142,11 +143,17 @@ Global chrome: `⌘K` command palette, persistent patrol indicator, and an appro
 
 **Action before volume.** Posture counts are context; the action card is the product. With nothing to act on, the card says so rather than manufacturing urgency.
 
-**Today reads in this order:** one plain sentence, up to five next steps, the queue, then the counts behind them. The sentence never says clear while a finding is unassessed or the counts could not be read. A next step has one button and disappears once it is done; the rules are in `web/utils/posture.ts`.
+**Home is for someone who is not a security expert.** It shows one sentence and one button, a ring of every program by what is known about it, a bar per program that needs attention, the devices, and up to three steps for a fuller picture. The wording lives in `web/utils/plain.ts`, the numbers come from `GET /findings/software`.
 
-**Not assessed is its own state.** A finding nobody has assessed shows its published severity beside a dashed "not assessed" mark, never as an Athena score. When no AI model answers, Today says that is why.
+**A program nothing was checked against is never shown as fine.** "No known problems" needs a feed for that program's ecosystem that has succeeded at least once, on every device it runs on. Everything else is grey and counted as "not checked". The sentence only turns green when nothing is left unchecked.
 
-**Navigation** is grouped as Work, Fix, Estate, Records and Admin. The list lives in `web/utils/navigation.ts` and also feeds the command palette. Below 860px it becomes a menu that includes the account and sign out.
+**Plain by default, technical on request.** Problems, a single problem, My devices and Fixes open with everyday words: Serious, Moderate or Minor, what could happen, and what to update. **Show technical details** brings back CVE ids, scores, the evidence tabs and agent versions, and is remembered per browser. A link with `?tab=` always opens the technical view. "What could happen" comes from the CWE type, and is left out when the type says too little.
+
+**The decision queue reads in this order:** one plain sentence, up to five next steps, the queue, then the counts behind them. The sentence never says clear while a finding is unassessed or the counts could not be read. A next step has one button and disappears once it is done; the rules are in `web/utils/posture.ts`.
+
+**Not assessed is its own state.** A finding nobody has assessed shows its published severity beside a dashed "not assessed" mark, never as an Athena score. When no AI model answers, the decision queue says that is why.
+
+**Navigation** has four entries: Home, Problems, My devices and Fixes. Every other page is under Advanced, grouped, and closed until opened. The list lives in `web/utils/navigation.ts` and also feeds the command palette. Below 860px it becomes a menu that includes the account and sign out.
 
 ## Finding detail
 

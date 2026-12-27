@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from athena.db.models import (
+    Asset,
+    AssetComponent,
+    Component,
+    Finding,
+    IntelSource,
+    ScanRun,
+    Vulnerability,
+)
+from athena.findings import FindingQuery, query_findings
+from athena.findings.software import software
+
+pytestmark = pytest.mark.usefixtures("engine")
+
+
+@pytest.fixture(autouse=True)
+def empty(session):
+    session.query(Finding).delete()
+    session.query(AssetComponent).delete()
+    session.query(IntelSource).delete()
+    session.flush()
+
+
+def _feed(session, name, *, ok=True):
+    session.add(IntelSource(name=name, last_success_at=datetime.now(UTC) if ok else None))
+    session.flush()
+
+
+def _device(session, name="mac", **attributes):
+    asset = Asset(
+        kind="host", identity_key=f"sw:{name}:{uuid.uuid4()}", display_name=name,
+        attributes=attributes,
+    )
+    session.add(asset)
+    session.flush()
+    return asset
+
+
+def _install(session, asset, ecosystem, name, version="1.0.0"):
+    component = (
+        session.query(Component).filter_by(ecosystem=ecosystem, name=name, version=version)
+        .one_or_none()
+    )
+    if component is None:
+        component = Component(ecosystem=ecosystem, name=name, version=version)
+        session.add(component)
+        session.flush()
+    run = ScanRun(asset_id=asset.id, kind="packages", tool="test", tool_version="1",
+                  status="succeeded")
+    session.add(run)
+    session.flush()
+    session.add(AssetComponent(
+        asset_id=asset.id, component_id=component.id, scope="os", scan_run_id=run.id,
+    ))
+    session.flush()
+    return component
+
+
+def _problem(session, asset, component, cve, *, fix="2.0.0", cvss=7.5, kev=False,
+             malicious=False, band=None):
+    if session.get(Vulnerability, cve) is None:
+        session.add(Vulnerability(
+            id=cve, summary=f"summary for {cve}", cvss_score=cvss, kev=kev,
+            malicious=malicious, content_hash=cve,
+        ))
+        session.flush()
+    session.add(Finding(
+        group_key=cve, vulnerability_id=cve, asset_id=asset.id, component_id=component.id,
+        state="discovered" if fix else "no_fix_available", match_method="purl_exact",
+        match_confidence=0.95, fixed_version=fix, risk_band=band, advisory_revision=1,
+    ))
+    session.flush()
+
+
+def test_a_program_is_counted_once_and_updates_to_the_highest_fix(session):
+    _feed(session, "osv:pypi")
+    mac, server = _device(session), _device(session, "server")
+    old = _install(session, mac, "pypi", "sw-pip", "21.2.4")
+    older = _install(session, server, "pypi", "sw-pip", "9.0.0")
+    _problem(session, mac, old, "CVE-SW-1", fix="9.3")
+    _problem(session, mac, old, "CVE-SW-2", fix="26.1.2", cvss=5.0)
+    _problem(session, server, older, "CVE-SW-1", fix="9.3")
+
+    out = software(session)
+
+    assert out["total"] == 1
+    assert out["counts"]["needs_update"] == 1
+    assert out["problems"] == 2
+    assert out["levels"] == {"critical": 0, "high": 1, "medium": 1, "low": 0, "unrated": 0}
+    (program,) = out["programs"]
+    assert program["name"] == "sw-pip"
+    assert program["problems"] == 2
+    assert program["update_to"] == "26.1.2"
+    assert program["versions"] == ["21.2.4", "9.0.0"]
+    assert program["devices"] == 2
+
+
+def test_no_feed_for_a_kind_of_software_is_not_checked_rather_than_clear(session):
+    _feed(session, "osv:pypi")
+    _feed(session, "osv:npm", ok=False)
+    mac = _device(session)
+    _install(session, mac, "pypi", "sw-six")
+    _install(session, mac, "npm", "sw-corepack")
+    _install(session, mac, "brew", "sw-wget")
+    _install(session, mac, "brew", "sw-jq")
+
+    out = software(session)
+
+    assert out["counts"]["clear"] == 1
+    assert out["counts"]["not_checked"] == 3
+    assert out["not_checked"] == [
+        {"ecosystem": "brew", "programs": 2}, {"ecosystem": "npm", "programs": 1},
+    ]
+
+
+def test_a_distribution_is_checked_only_by_its_own_feed_and_a_known_release(session):
+    _feed(session, "osv:debian")
+    _install(session, _device(session, distro="debian", distro_release="12"), "deb", "sw-a")
+    _install(session, _device(session, distro="ubuntu", distro_release="24.04"), "deb", "sw-b")
+    _install(session, _device(session, distro="debian"), "deb", "sw-c")
+
+    counts = software(session)["counts"]
+
+    assert (counts["clear"], counts["not_checked"]) == (1, 2)
+
+
+def test_unchecked_on_one_device_is_not_clear(session):
+    _feed(session, "osv:debian")
+    _install(session, _device(session, distro="debian", distro_release="12"), "deb", "sw-ssl")
+    _install(session, _device(session, distro="kali", distro_release="2026.1"), "deb", "sw-ssl")
+
+    assert software(session)["counts"]["not_checked"] == 1
+
+
+def test_problems_held_out_of_the_list_never_read_as_clear(session):
+    _feed(session, "osv:pypi")
+    mac = _device(session)
+    mac.baseline_at = datetime.now(UTC) + timedelta(days=1)
+    _problem(session, mac, _install(session, mac, "pypi", "sw-old"), "CVE-SW-3")
+
+    out = software(session)
+
+    assert out["counts"]["set_aside"] == 1
+    assert out["counts"]["clear"] == 0
+    assert out["programs"] == []
+
+
+def test_a_problem_without_a_fix_is_shown_as_one(session):
+    _feed(session, "osv:pypi")
+    mac = _device(session)
+    _problem(session, mac, _install(session, mac, "pypi", "sw-stuck"), "CVE-SW-4", fix=None)
+
+    out = software(session)
+
+    assert out["counts"]["no_fix"] == 1
+    assert out["programs"][0]["update_to"] is None
+    assert out["programs"][0]["without_fix"] == 1
+
+
+def test_malware_leads_and_has_no_version_to_update_to(session):
+    _feed(session, "osv:npm")
+    mac = _device(session)
+    _problem(session, mac, _install(session, mac, "npm", "sw-a-bad"), "CVE-SW-5", cvss=9.9,
+             kev=True)
+    _problem(session, mac, _install(session, mac, "npm", "sw-z-evil"), "MAL-SW-1", cvss=None,
+             malicious=True)
+
+    out = software(session)
+
+    assert [p["name"] for p in out["programs"]] == ["sw-z-evil", "sw-a-bad"]
+    assert out["programs"][0]["update_to"] is None
+    assert (out["malicious"], out["known_exploited"]) == (1, 1)
+
+
+def test_an_assessed_band_replaces_the_published_severity(session):
+    mac = _device(session)
+    _problem(session, mac, _install(session, mac, "pypi", "sw-low"), "CVE-SW-6", cvss=9.8,
+             band="informational")
+
+    assert software(session)["levels"]["low"] == 1
+
+
+def test_removed_devices_do_not_count(session):
+    _feed(session, "osv:pypi")
+    gone = _device(session)
+    _problem(session, gone, _install(session, gone, "pypi", "sw-gone"), "CVE-SW-7")
+    gone.tombstoned_at = datetime.now(UTC)
+    session.flush()
+
+    assert software(session)["total"] == 0
+
+
+def test_findings_can_be_narrowed_to_one_program_or_searched_by_its_name(session):
+    mac = _device(session)
+    _problem(session, mac, _install(session, mac, "pypi", "sw-one"), "CVE-SW-8")
+    _problem(session, mac, _install(session, mac, "npm", "sw-one"), "CVE-SW-9")
+    _problem(session, mac, _install(session, mac, "pypi", "sw-two"), "CVE-SW-10")
+
+    def ids(**query):
+        page = query_findings(session, FindingQuery(**query))
+        return {g["vulnerability_id"] for g in page.groups}
+
+    assert ids(program="pypi:sw-one") == {"CVE-SW-8"}
+    assert ids(q="SW-ONE") == {"CVE-SW-8", "CVE-SW-9"}
+    assert ids(program="nonsense") == set()

@@ -12,7 +12,8 @@ import {
   type ChangeRecord,
 } from '~/utils/changes'
 
-useHead({ title: 'Changes' })
+useHead({ title: 'Fixes already made' })
+const details = useDetails()
 
 const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
@@ -121,13 +122,15 @@ function requestRollback(change: ChangeRecord) {
   <div class="page">
     <div class="page-head">
       <div class="page-title">
-        <h1>Changes</h1>
+        <h1>Fixes</h1>
         <p>
-          Every change Athena has been asked to make, how far it got, whether its health window is still open,
-          and what the rescan after it found.
+          {{ details
+            ? 'Every change Athena has been asked to make, how far it got, whether its health window is still open, and what the rescan after it found.'
+            : 'Changes Athena was asked to make, and whether each one worked.' }}
         </p>
       </div>
       <div class="actions">
+        <DetailsToggle />
         <select v-model="stateFilter" aria-label="Show changes">
           <option value="">All states</option>
           <option v-for="s in CHANGE_STATES" :key="s" :value="s">{{ changeStateLabel(s) }}</option>
@@ -135,6 +138,8 @@ function requestRollback(change: ChangeRecord) {
         <button class="btn" :disabled="pending" @click="refresh()">Refresh</button>
       </div>
     </div>
+
+    <FixTabs />
 
     <section v-if="confirmingIdentity" class="card panel stepup" role="group" aria-labelledby="stepup-title">
       <h2 id="stepup-title">Confirm it is you</h2>
@@ -164,7 +169,7 @@ function requestRollback(change: ChangeRecord) {
 
     <div v-else class="split">
       <section class="card">
-        <p v-if="!listing?.change_records.length" class="lead pad">No change records match.</p>
+        <p v-if="!listing?.change_records.length" class="lead pad">{{ stateFilter ? 'No change is in that state.' : 'Athena has not made any changes.' }}</p>
         <table v-else class="rows">
           <thead>
             <tr>

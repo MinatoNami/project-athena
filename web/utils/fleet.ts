@@ -17,6 +17,18 @@ export function statusLabel(status: unknown): string {
   return isNodeStatus(status) ? STATUS_LABELS[status] : 'unknown'
 }
 
+const DEVICE_STATUS: Record<NodeStatus, string> = {
+  reporting: 'Connected',
+  late: 'Late to check in',
+  offline: 'Not responding',
+  never_reported: 'Never checked in',
+  revoked: 'Removed',
+}
+
+export function deviceStatus(status: unknown): string {
+  return isNodeStatus(status) ? DEVICE_STATUS[status] : 'Unknown'
+}
+
 export type Tone = 'good' | 'warn' | 'bad' | null
 
 export function statusTone(status: unknown): Tone {
@@ -73,14 +85,14 @@ export function degradation(summary: FleetSummary | null): Degradation | null {
   const { offline, never_reported: never } = summary
   if (offline + never === 0) return null
   const parts: string[] = []
-  if (offline) parts.push(`${offline} ${offline === 1 ? 'node' : 'nodes'} offline`)
-  if (never) parts.push(`${never} ${never === 1 ? 'node has' : 'nodes have'} never reported`)
+  if (offline) parts.push(`${offline} ${offline === 1 ? 'device' : 'devices'} offline`)
+  if (never) parts.push(`${never} ${never === 1 ? 'device has' : 'devices have'} never reported`)
   const total = offline + never
   const [its, it] = total === 1 ? ['its', 'it'] : ['their', 'them']
-  const inventory = offline && never ? 'stale or missing' : offline ? 'stale' : 'missing'
+  const inventory = offline && never ? 'out of date or missing' : offline ? 'out of date' : 'missing'
   return {
     count: total,
-    text: `${parts.join(' and ')}: ${its} inventory is ${inventory} and findings on ${it} are not being re-checked.`,
+    text: `${parts.join(' and ')}: ${its} software list is ${inventory}, so new problems on ${it} will not show up.`,
     to: offline ? '/nodes?status=offline' : '/nodes?status=never_reported',
   }
 }

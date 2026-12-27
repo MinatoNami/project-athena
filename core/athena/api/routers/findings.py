@@ -26,6 +26,7 @@ from athena.db.models import (
 )
 from athena.findings import FindingQuery, query_findings
 from athena.findings.query import DEFAULT_LIMIT, MAX_LIMIT, SORTS
+from athena.findings.software import DEFAULT_PROGRAMS, software
 from athena.intel.aliases import external_aliases
 from athena.intel.ingest import source_health
 from athena.investigation.compromise import (
@@ -64,6 +65,7 @@ def list_findings(
     include_suppressed: bool = False,
     include_baseline: bool = False,
     q: str | None = None,
+    program: str | None = None,
     assessed: bool | None = None,
     fully_assessed: bool | None = None,
     exposure: str | None = None,
@@ -94,6 +96,7 @@ def list_findings(
             include_suppressed=include_suppressed,
             include_baseline=include_baseline,
             q=q,
+            program=program,
             assessed=assessed,
             fully_assessed=fully_assessed,
             kev=kev_only,
@@ -150,6 +153,15 @@ def list_findings(
             "checked whether they run, are reachable, or are exploitable here."
         ),
     }
+
+
+@router.get("/software")
+def list_software(
+    limit: int = Query(default=DEFAULT_PROGRAMS, ge=1, le=MAX_LIMIT),
+    _: Principal = Depends(can_read),
+    session: Session = Depends(db),
+) -> dict[str, Any]:
+    return software(session, limit=limit)
 
 
 @router.get("/findings/{finding_id}")
@@ -212,6 +224,8 @@ def get_finding(
             "details": vulnerability.details,
             "cvss_vector": vulnerability.cvss_vector,
             "cvss_score": vulnerability.cvss_score,
+            "severity": vulnerability.severity,
+            "cwe": vulnerability.cwe,
             "provisional_severity": _severity_of(vulnerability),
             "epss_score": vulnerability.epss_score,
             "kev": vulnerability.kev,

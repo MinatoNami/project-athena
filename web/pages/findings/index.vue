@@ -1,5 +1,5 @@
 <script setup lang="ts">
-useHead({ title: 'Findings' })
+useHead({ title: 'Problems' })
 
 const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
@@ -14,6 +14,8 @@ const includeNoFix = ref(start.include.includes('no_fix'))
 const includeBaseline = ref(start.include.includes('baseline'))
 const includeSuppressed = ref(start.include.includes('suppressed'))
 const query = ref(start.q)
+const program = ref(start.program)
+const details = useDetails()
 const debounced = ref(start.q)
 const facets = ref<string[]>(start.facets)
 const sort = ref<FindingSort>(start.sort)
@@ -31,6 +33,7 @@ watch(query, value => {
 
 const view = computed<FindingsView>(() => ({
   q: debounced.value,
+  program: program.value,
   facets: facets.value,
   sort: sort.value,
   include: [
@@ -53,6 +56,7 @@ watch(() => route.query, (q) => {
   if (same(next, view.value)) return
   clearTimeout(debounceTimer)
   query.value = debounced.value = next.q
+  program.value = next.program
   facets.value = next.facets
   sort.value = next.sort
   includeNoFix.value = next.include.includes('no_fix')
@@ -71,6 +75,29 @@ const { data: intel, refresh: refreshIntelData } = await useAsyncData('intel', (
 const { data: coverage } = await useAsyncData('findings-coverage', () =>
   api<any>('coverage').catch(() => null),
 )
+const { data: software, refresh: refreshSoftware } = await useAsyncData('findings-software', () =>
+  api<Software>('software?limit=200').catch(() => null),
+)
+const programs = computed(() => software.value?.programs ?? [])
+const allPrograms = ref(false)
+const listed = computed(() => {
+  if (program.value) return programs.value.filter(p => programKey(p) === program.value)
+  return allPrograms.value ? programs.value : programs.value.slice(0, 10)
+})
+const narrowed = computed(() => !!(query.value.trim() || facets.value.length || program.value))
+function plainLevel(g: any): Level {
+  return levelOf(g.worst_band ?? publishedSeverity(g.cvss_score, g.severity))
+}
+function plainFix(g: any): string {
+  if (g.malicious) return 'Remove it'
+  const fixes = new Set<string>((g.instances ?? []).map((i: any) => i.fixed_version).filter(Boolean))
+  if (!fixes.size) return 'No update yet'
+  return fixes.size === 1 ? `Fixed in ${[...fixes][0]}` : 'Update available'
+}
+function componentNames(g: any): string {
+  const names = [...new Set<string>((g.instances ?? []).map((i: any) => String(i.component).replace(/ \S+$/, '')))]
+  return names.slice(0, 2).join(', ') + (names.length > 2 ? ` and ${names.length - 2} more` : '')
+}
 const emptyReason = computed(() => verdict({
   findings: data.value ?? null, coverage: coverage.value ?? null, sources: intel.value?.sources ?? null,
   nodes: null, model: null, unclassified: null,
@@ -84,7 +111,7 @@ watch(data, value => {
   if (!kept) expanded.value = named?.group_key ?? null
 }, { immediate: true })
 
-useEvents(['findings'], refresh)
+useEvents(['findings'], () => { refresh(); refreshSoftware() })
 
 async function loadMore() {
   if (!cursor.value || loadingMore.value) return
@@ -152,7 +179,21 @@ function facetCount(id: string) {
   return data.value?.facets?.[id] ?? { total: 0, matching: 0 }
 }
 
-const facetGroups = computed(() => [
+const facetGroups = computed(() => details.value ? technicalFacets.value : [{
+  label: 'Show only',
+  options: [
+    { id: 'kev', label: 'Used in real attacks' },
+    { id: 'has_fix', label: 'Has an update' },
+    { id: 'no_fix', label: 'No update yet' },
+    ...(['malicious', 'assessed', 'unassessed', 'exposure:internet']
+      .filter(id => facets.value.includes(id))
+      .map(id => ({ id, label: FACET_LABEL[id]! }))),
+  ],
+}])
+const FACET_LABEL: Record<string, string> = {
+  malicious: 'Malware', assessed: 'Assessed', unassessed: 'Not assessed', 'exposure:internet': 'Internet-facing',
+}
+const technicalFacets = computed(() => [
   {
     label: 'Assessment',
     options: [
@@ -192,6 +233,7 @@ function toggle(id: string) {
 }
 
 function clearAll() {
+  program.value = ''
   facets.value = []
   query.value = ''
   debounced.value = ''
@@ -238,18 +280,20 @@ function instanceLines(g: any) {
   <div class="page">
     <div class="page-head">
       <div class="page-title">
-        <h1>Findings</h1>
+        <h1>Problems</h1>
         <p>
-          Grouped by vulnerability. One row is one thing to decide about, however many
-          assets carry it.
+          {{ details
+            ? 'Grouped by vulnerability. One row is one thing to decide about, however many assets carry it.'
+            : 'Known security problems in the software on your devices.' }}
         </p>
       </div>
       <div class="actions">
-        <button class="btn" :disabled="exportingVex" @click="exportVex"
+        <DetailsToggle />
+        <button v-if="details" class="btn" :disabled="exportingVex" @click="exportVex"
                 title="OpenVEX for every finding: not_affected only where a person decided it">
           {{ exportingVex ? 'Exporting…' : 'Export VEX' }}
         </button>
-        <button class="btn" :disabled="refreshing" @click="refreshIntel">
+        <button v-if="details" class="btn" :disabled="refreshing" @click="refreshIntel">
           {{ refreshing ? 'Queuing…' : 'Refresh intelligence' }}
         </button>
       </div>
@@ -257,7 +301,25 @@ function instanceLines(g: any) {
 
     <p v-if="exportNote" class="err" role="alert">{{ exportNote }}</p>
 
-    <div v-if="data" class="statstrip">
+    <section v-if="listed.length" class="card programs-card" aria-labelledby="programs-title">
+      <div class="programs-head">
+        <h2 id="programs-title">{{ program ? 'Program' : 'What to update' }}</h2>
+        <button v-if="program" class="btn" @click="program = ''">Show all programs</button>
+      </div>
+      <ProgramBars :programs="listed" :selected="program" actions />
+      <p v-if="program && listed[0] && !listed[0].malicious && listed[0].status === 'needs_update'" class="advice">
+        This is a {{ kindLabel(listed[0].ecosystem) }}. {{ kindAdvice(listed[0].ecosystem) }}
+      </p>
+      <button v-if="!program && programs.length > 10" class="btn" @click="allPrograms = !allPrograms">
+        {{ allPrograms ? 'Show fewer' : `Show ${programs.length === 200 ? 'the first 200' : `all ${programs.length}`}` }}
+      </button>
+    </section>
+    <p v-else-if="program" class="mix">
+      Showing one program: <strong><UntrustedText :text="programName(program)" /></strong>.
+      <button class="btn" @click="program = ''">Show all programs</button>
+    </p>
+
+    <div v-if="data && details" class="statstrip">
       <StatTile
         label="Assessed"
         :value="(data.assessed_count ?? 0).toLocaleString()"
@@ -290,7 +352,7 @@ function instanceLines(g: any) {
     </div>
 
     <ChartFrame
-      v-if="bands.length"
+      v-if="details && bands.length"
       title="Worst band reached"
       :note="unbanded
         ? `${unbanded.toLocaleString()} more match but have no band — nothing has assessed them`
@@ -306,15 +368,14 @@ function instanceLines(g: any) {
     </ChartFrame>
 
     <div v-if="intel && !intel.sources.length" class="mix warn">
-      <strong>No intelligence has been fetched.</strong>
-      Nothing can be matched, so this list is empty because Athena has not looked — not
-      because you are clean.
+      <strong>The lists of known problems have not been downloaded.</strong>
+      This page is empty because Athena has nothing to compare with, not because all is well.
     </div>
 
     <div class="cols">
       <aside class="facets">
-        <input v-model="query" class="search" type="search" aria-label="Search findings"
-               placeholder="Search CVE or summary…">
+        <input v-model="query" class="search" type="search" aria-label="Search problems"
+               placeholder="Search a program or problem…">
 
         <div v-for="fg in facetGroups" :key="fg.label" class="fgroup">
           <div class="lbl">{{ fg.label }}</div>
@@ -334,11 +395,11 @@ function instanceLines(g: any) {
           </button>
         </div>
 
-        <label class="fgroup toggle">
+        <label v-if="details || includeNoFix || data?.no_fix_available_count" class="fgroup toggle">
           <input v-model="includeNoFix" type="checkbox">
           <span>
             Include {{ (data?.no_fix_available_count ?? 0).toLocaleString() }} with no
-            published fix
+            update yet
           </span>
         </label>
 
@@ -357,7 +418,7 @@ function instanceLines(g: any) {
           </span>
         </label>
 
-        <div v-if="intel?.sources?.length" class="fgroup sources">
+        <div v-if="details && intel?.sources?.length" class="fgroup sources">
           <div class="lbl">Sources</div>
           <div v-for="s in intel.sources" :key="s.name" class="source">
             <code>{{ s.name }}</code>
@@ -370,16 +431,16 @@ function instanceLines(g: any) {
         <div class="resulthead">
           <span class="n">
             {{ (data?.matching_group_count ?? 0).toLocaleString() }}
-            {{ data?.matching_group_count === 1 ? 'vulnerability' : 'vulnerabilities' }}
+            {{ data?.matching_group_count === 1 ? 'problem' : 'problems' }}
           </span>
           <span class="of">
-            {{ !query.trim() && !facets.length
-              ? 'no filters applied'
+            {{ !narrowed
+              ? (details ? 'no filters applied' : '')
               : `of ${(data?.group_count ?? 0).toLocaleString()}` }}
           </span>
           <div class="seg">
-            <button :class="{ on: sort === 'risk' }" :aria-pressed="sort === 'risk'" @click="sort = 'risk'">Risk</button>
-            <button :class="{ on: sort === 'spread' }" :aria-pressed="sort === 'spread'" @click="sort = 'spread'">Spread</button>
+            <button :class="{ on: sort === 'risk' }" :aria-pressed="sort === 'risk'" @click="sort = 'risk'">{{ details ? 'Risk' : 'Most serious' }}</button>
+            <button :class="{ on: sort === 'spread' }" :aria-pressed="sort === 'spread'" @click="sort = 'spread'">{{ details ? 'Spread' : 'Most devices' }}</button>
             <button :class="{ on: sort === 'recent' }" :aria-pressed="sort === 'recent'" @click="sort = 'recent'">Newest</button>
           </div>
         </div>
@@ -392,19 +453,22 @@ function instanceLines(g: any) {
         </StateBlock>
 
         <template v-else-if="!data?.group_count">
-          <StateBlock v-if="emptyReason === 'held'" kind="empty" title="Everything found is held back">
-            {{ plural(heldBack(data), 'finding is', 'findings are') }} kept out of this list. Use
+          <StateBlock v-if="emptyReason === 'held'" kind="empty" title="Everything found has been set aside">
+            {{ plural(heldBack(data), 'problem is', 'problems are') }} kept out of this list. Use
             the Include options to see them.
           </StateBlock>
-          <StateBlock v-else-if="emptyReason === 'no-matches'" kind="empty" title="No known vulnerabilities matched">
+          <StateBlock v-else-if="emptyReason === 'no-matches'" kind="empty" title="No known problems found">
             {{ (coverage?.assets_total ?? 0) - (coverage?.assets_never_scanned ?? 0) }} of
-            {{ plural(coverage?.assets_total, 'asset') }} read. Assets that were not read are not
-            covered.
+            {{ plural(coverage?.assets_total, 'item') }} read. Anything Athena has not read could
+            still have problems.
             <template #actions><NuxtLink to="/coverage" class="btn">Open coverage</NuxtLink></template>
           </StateBlock>
           <StateBlock v-else-if="emptyReason === 'unchecked'" kind="never" title="Nothing has been checked yet">
-            Athena needs an inventory to check and vulnerability data to check it against.
-            <template #actions><NuxtLink to="/intel" class="btn">Open intelligence</NuxtLink></template>
+            Athena needs a connected device, and the lists of known problems to compare it with.
+            <template #actions>
+              <NuxtLink v-if="coverage && !coverage.assets_total" to="/nodes" class="btn">Go to devices</NuxtLink>
+              <NuxtLink v-else to="/intel" class="btn">See the lists</NuxtLink>
+            </template>
           </StateBlock>
           <StateBlock v-else kind="error" title="Athena cannot say why this is empty">
             Coverage or feed status could not be read, so this is not an all-clear.
@@ -415,9 +479,7 @@ function instanceLines(g: any) {
         <StateBlock
           v-else-if="!shown.length" kind="empty" title="Nothing matches those filters"
         >
-          That is a statement about the filters, not about your estate.
-          {{ (data?.group_count ?? 0).toLocaleString() }} vulnerabilities are still here
-          with them cleared.
+          {{ plural(data?.group_count, 'problem is', 'problems are') }} still here with the filters cleared.
           <template #actions><button class="btn" @click="clearAll">Clear filters</button></template>
         </StateBlock>
 
@@ -425,12 +487,25 @@ function instanceLines(g: any) {
           v-for="g in shown" :key="g.group_key" :id="g.vulnerability_id" class="group"
         >
           <div
-            class="grow" role="button" tabindex="0"
+            class="grow" :class="{ simple: !details }" role="button" tabindex="0"
             :aria-expanded="expanded === g.group_key"
             @click="expanded = expanded === g.group_key ? null : g.group_key"
             @keydown.enter.prevent="expanded = expanded === g.group_key ? null : g.group_key"
             @keydown.space.prevent="expanded = expanded === g.group_key ? null : g.group_key"
           >
+            <template v-if="!details">
+              <LevelChip :level="plainLevel(g)" />
+              <span class="what">
+                <span><UntrustedText :text="harmOf(g.cwe) ?? g.summary ?? g.vulnerability_id" /></span>
+                <span v-if="harmOf(g.cwe) && g.summary" class="in"><UntrustedText :text="g.summary" /></span>
+                <span class="in">in <UntrustedText :text="componentNames(g)" />
+                  <span v-if="g.instance_count > 1"> · {{ g.instance_count }} places</span>
+                  <strong v-if="g.malicious"> · malware</strong>
+                  <strong v-else-if="g.kev"> · used in real attacks</strong></span>
+              </span>
+              <span class="fix">{{ plainFix(g) }}</span>
+            </template>
+            <template v-else>
             <SeverityChip v-if="g.worst_band" :severity="g.worst_band" :kev="g.kev" />
             <UnassessedChip v-else :kev="g.kev" :score="g.cvss_score" :severity="g.severity" />
             <span class="idcell">
@@ -446,12 +521,19 @@ function instanceLines(g: any) {
               {{ g.instance_count }} {{ g.instance_count === 1 ? 'asset' : 'assets' }}
               <template v-if="g.investigated_count">· {{ g.investigated_count }} assessed</template>
             </span>
+            </template>
             <svg class="chev" :class="{ up: expanded === g.group_key }" width="12" height="12" viewBox="0 0 24 24"
                  fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"
                  stroke-linejoin="round" aria-hidden="true"><path d="M9 5.5l6.5 6.5L9 18.5" /></svg>
           </div>
 
-          <div v-if="expanded === g.group_key" class="detail">
+          <ul v-if="expanded === g.group_key && !details" class="places">
+            <li v-for="line in instanceLines(g)" :key="line.key">
+              <span><code>{{ line.first.component }}</code> on {{ line.label }}</span>
+              <NuxtLink :to="`/findings/${line.first.finding_id}`" class="btn">What to do</NuxtLink>
+            </li>
+          </ul>
+          <div v-else-if="expanded === g.group_key" class="detail">
             <div class="facts">
               <span v-if="g.cvss_score">CVSS {{ g.cvss_score }}</span>
               <span v-if="g.epss_score != null">EPSS {{ (g.epss_score * 100).toFixed(1) }}%</span>
@@ -532,6 +614,20 @@ function instanceLines(g: any) {
 </template>
 
 <style scoped>
+.programs-card { padding: 1.1rem 1.4rem; margin-bottom: 1rem; }
+.programs-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .6rem; }
+.programs-head h2 { margin: 0; font-size: var(--fs-base); font-weight: 640; letter-spacing: 0; text-transform: none; color: var(--ink); }
+.programs-card > .btn { margin-top: .8rem; }
+.advice { margin: .8rem 0 0; font-size: var(--fs-md); color: var(--ink-2); max-width: 65ch; }
+.what { display: flex; flex-direction: column; gap: .1rem; min-width: 0; font-size: var(--fs-md); overflow-wrap: anywhere; }
+.in { font-size: var(--fs-sm); color: var(--ink-2); }
+.in strong { color: var(--crit); font-weight: 600; }
+.fix { font-size: var(--fs-sm); color: var(--ink-2); text-align: right; }
+.places { list-style: none; margin: 0; padding: .2rem .85rem .7rem; background: var(--plane); }
+.places li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .5rem 0;
+             font-size: var(--fs-md); overflow-wrap: anywhere; }
+.places li + li { border-top: 1px solid var(--rule); }
+.places .btn { flex-shrink: 0; }
 .idcell { display: flex; flex-direction: column; align-items: flex-start; gap: .15rem; min-width: 0; }
 .due { white-space: nowrap; font-size: .76rem; color: var(--ink-2); }
 .statstrip {
@@ -603,6 +699,8 @@ function instanceLines(g: any) {
   display: grid; grid-template-columns: 8rem 8.6rem 1fr 4.6rem 6.4rem 9rem 1rem;
   gap: .7rem; align-items: center; padding: .55rem .85rem; cursor: pointer;
 }
+.group .grow.simple { grid-template: auto / 6.2rem minmax(0, 1fr) 10rem 1rem; padding-block: .75rem; }
+.group .grow.simple > * { grid-area: auto; align-self: center; }
 .grow:hover { background: var(--plane); }
 .cve { font-size: .79rem; font-weight: 600; }
 .summary { font-size: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -640,6 +738,12 @@ function instanceLines(g: any) {
   .summary { grid-area: sum; white-space: normal; color: var(--ink-2); }
   .spread { display: none; }
   .chev { grid-area: chev; }
+}
+@media (max-width: 640px) {
+  .group .grow.simple { grid-template-columns: minmax(0, 1fr) auto; row-gap: .4rem; }
+  .group .grow.simple .what { grid-column: 1 / -1; order: 1; }
+  .group .grow.simple .chev { display: none; }
+  .resulthead { flex-wrap: wrap; }
 }
 @media (max-width: 1000px) {
   .cols { flex-direction: column; }

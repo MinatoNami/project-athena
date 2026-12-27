@@ -49,6 +49,7 @@ class FindingQuery:
     include_baseline: bool = False
 
     q: str | None = None
+    program: str | None = None
     assessed: bool | None = None
     fully_assessed: bool | None = None
     kev: bool = False
@@ -67,6 +68,7 @@ class FindingQuery:
         return any(
             (
                 self.q,
+                self.program,
                 self.assessed is not None,
                 self.fully_assessed is not None,
                 self.kev,
@@ -146,6 +148,18 @@ def _facet_predicates(query: FindingQuery) -> list[Any]:
             or_(
                 func.lower(Vulnerability.id).like(needle),
                 func.lower(func.coalesce(Vulnerability.summary, "")).like(needle),
+                Finding.component_id.in_(
+                    select(Component.id).where(func.lower(Component.name).like(needle))
+                ),
+            )
+        )
+    if query.program:
+        ecosystem, _, name = query.program.partition(":")
+        preds.append(
+            Finding.component_id.in_(
+                select(Component.id).where(
+                    Component.ecosystem == ecosystem, Component.name == name
+                )
             )
         )
     if query.kev:
@@ -460,6 +474,7 @@ def _hydrate(
                 "summary": vulnerability.summary if vulnerability else None,
                 "cvss_score": vulnerability.cvss_score if vulnerability else None,
                 "severity": vulnerability.severity if vulnerability else None,
+                "cwe": vulnerability.cwe if vulnerability else [],
                 "epss_score": vulnerability.epss_score if vulnerability else None,
                 "epss_percentile": vulnerability.epss_percentile if vulnerability else None,
                 "kev": bool(row.kev),

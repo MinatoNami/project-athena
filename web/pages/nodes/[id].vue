@@ -216,7 +216,7 @@ function when(at: string | null | undefined) {
 <template>
   <div v-if="summary" class="page">
     <nav class="crumbs">
-      <NuxtLink to="/nodes">Nodes</NuxtLink>
+      <NuxtLink to="/nodes">My devices</NuxtLink>
       <span>/</span>
       <span><UntrustedText :text="summary.node.display_name" /></span>
     </nav>

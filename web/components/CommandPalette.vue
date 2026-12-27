@@ -25,7 +25,9 @@ const go = (to: string) => async () => {
 
 const { data: me } = useNuxtData<Me | null>('me')
 const PAGES = computed<Item[]>(() => [
-  ...navGroups(showsAdminNav(me.value)).flatMap(g => g.items),
+  ...MAIN,
+  ...advancedGroups(showsAdminNav(me.value)).flatMap(g => g.items),
+  { to: '/changes', label: 'Fixes already made', hint: 'applied changes and rollbacks' },
   { to: '/assets/classify', label: 'Classify assets', hint: 'say what matters most' },
   { to: '/account', label: 'Account', hint: 'password and sign-in security' },
 ].map(p => ({ id: `p-${p.to}`, group: 'Go to', label: p.label, hint: p.hint, run: go(p.to) })))
@@ -191,7 +193,7 @@ watch(active, async (i) => {
           </svg>
           <input
             ref="input" v-model="text" type="text" spellcheck="false" autocomplete="off"
-            placeholder="Search advisories and assets, or jump to a page"
+            placeholder="Search problems and devices, or jump to a page"
             role="combobox" aria-expanded="true" aria-controls="cmd-list"
             :aria-activedescendant="items.length ? `cmd-${active}` : undefined"
             @keydown="onKey"

@@ -98,14 +98,14 @@ function close() {
 </script>
 
 <template>
-  <ModalDialog title="Add a node" label-id="add-node-title" @close="close">
+  <ModalDialog title="Add a device" label-id="add-node-title" @close="close">
     <template v-if="stage === 'tier'">
       <p class="lead">
-        Mint a one-time enrolment token for a new host. The token is shown once and lasts 15
-        minutes; run the install command on the host before it runs out.
+        Get a one-time install command for a new device. It is shown once and lasts 15 minutes, so
+        run it on that device before then.
       </p>
       <label class="field">
-        <span class="lbl">Tier of the host</span>
+        <span class="lbl">What the device is used for</span>
         <select v-model="tier" :disabled="confirming">
           <option v-for="t in ENROL_TIERS" :key="t" :value="t">{{ t === 'unknown' ? 'unset' : t }}</option>
         </select>
@@ -123,7 +123,7 @@ function close() {
 
     <template v-else-if="stage === 'token'">
       <div class="field">
-        <span id="add-node-system" class="lbl">System of the host</span>
+        <span id="add-node-system" class="lbl">System it runs</span>
         <div class="seg systems" role="group" aria-labelledby="add-node-system">
           <button
             v-for="s in INSTALL_SYSTEMS" :key="s.key" type="button"
@@ -132,7 +132,7 @@ function close() {
         </div>
       </div>
       <p v-if="!target.binary" class="lead">
-        On the new host, from the unpacked agent bundle, run this as root. It is shown only now:
+        On the new device, from the unpacked agent bundle, run this as root. It is shown only now:
         closing this dialog forgets it.
       </p>
       <p v-else class="lead">
@@ -161,7 +161,7 @@ function close() {
         Tier {{ tier === 'unknown' ? 'unset' : tier }} · expires in
         <strong class="mono tnum" :class="{ warn: left.seconds < 120 }">{{ left.label }}</strong>
       </p>
-      <p class="waiting" role="status">Waiting for the node to enrol…</p>
+      <p class="waiting" role="status">Waiting for the device to connect…</p>
       <div class="acts">
         <button class="btn" type="button" @click="close">Close</button>
       </div>
@@ -169,7 +169,7 @@ function close() {
 
     <template v-else-if="stage === 'expired'">
       <p class="lead warn" role="status">
-        The token expired before a node enrolled with it. It can no longer be used.
+        The token expired before a device connected with it. It can no longer be used.
       </p>
       <div class="acts">
         <button class="btn primary" :disabled="busy" @click="stage = 'tier'">Mint a new token</button>
@@ -180,10 +180,10 @@ function close() {
     <template v-else>
       <p class="lead good" role="status">
         Enrolled: <strong><UntrustedText :text="enrolled?.display_name ?? ''" /></strong>.
-        It now appears in the node list.
+        It now appears under My devices.
       </p>
       <div class="acts">
-        <NuxtLink v-if="enrolled" :to="`/nodes/${enrolled.id}`" class="btn primary" @click="close">Open node</NuxtLink>
+        <NuxtLink v-if="enrolled" :to="`/nodes/${enrolled.id}`" class="btn primary" @click="close">Open device</NuxtLink>
         <button class="btn" type="button" @click="close">Done</button>
       </div>
     </template>

@@ -45,7 +45,7 @@ function onRevoked() {
 <template>
   <span v-if="canCollect || canRevoke" class="nodeacts" :class="{ compact: props.compact }">
     <button v-if="canCollect" class="btn small" :disabled="collecting" @click="collect">
-      {{ collecting ? 'Queuing…' : 'Collect now' }}
+      {{ collecting ? 'Queuing…' : 'Check now' }}
     </button>
     <button v-if="canRevoke" class="btn small danger" @click="revoking = true">Revoke</button>
     <span v-if="note" class="note" :class="{ failed: note.failed }" role="status">{{ note.text }}</span>

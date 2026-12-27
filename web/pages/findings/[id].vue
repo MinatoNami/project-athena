@@ -4,6 +4,7 @@ const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
 
 type Tab = 'verdict' | 'priority' | 'fix' | 'risk' | 'evidence' | 'advisory'
+const details = useDetails()
 const TAB_IDS: Tab[] = ['verdict', 'priority', 'fix', 'risk', 'evidence', 'advisory']
 
 const { data, pending, error, refresh } = await useAsyncData(`finding-${route.params.id}`, () =>
@@ -16,9 +17,10 @@ const tab = ref<Tab>(
     ?? (data.value?.vulnerability?.malicious ? 'fix'
       : data.value?.not_yet_investigated ? 'priority' : 'verdict'),
 )
+const technical = computed(() => !!details.value || !!route.query.tab)
 watch(tab, t => navigateTo({ query: { ...route.query, tab: t } }, { replace: true }))
 
-useHead({ title: () => data.value?.vulnerability?.id ?? 'Finding' })
+useHead({ title: () => data.value?.vulnerability?.id ?? 'Problem' })
 
 const { data: suppression, refresh: refreshSuppression } = await useAsyncData(
   `suppression-${route.params.id}`,
@@ -179,17 +181,17 @@ const tabs = [
   <div class="page">
     <RowSkeleton v-if="pending" :rows="3" />
 
-    <StateBlock v-else-if="error" kind="error" title="Cannot load this finding">
+    <StateBlock v-else-if="error" kind="error" title="Cannot load this problem">
       It may have been resolved and removed, or the core service did not answer.
       <template #actions>
         <button class="btn primary" @click="refresh()">Retry</button>
-        <NuxtLink to="/findings" class="btn">Back to findings</NuxtLink>
+        <NuxtLink to="/findings" class="btn">Back to problems</NuxtLink>
       </template>
     </StateBlock>
 
     <template v-else-if="data">
       <nav class="crumbs">
-        <NuxtLink to="/findings">Findings</NuxtLink>
+        <NuxtLink to="/findings">Problems</NuxtLink>
         <span>/</span>
         <code>{{ data.vulnerability.id }}</code>
       </nav>
@@ -198,15 +200,19 @@ const tabs = [
         <div class="headmain">
           <div class="titleline">
             <SeverityChip
-              v-if="data.risk_band" :severity="data.risk_band" :kev="data.vulnerability.kev"
+              v-if="technical && data.risk_band" :severity="data.risk_band" :kev="data.vulnerability.kev"
             />
-            <span v-else class="unassessed">
+            <span v-else-if="technical" class="unassessed">
               unassessed
               <span v-if="data.vulnerability.kev" class="kevflag">KEV</span>
             </span>
-            <h1><UntrustedText :text="data.vulnerability.summary || data.vulnerability.id" /></h1>
+            <h1 v-if="technical"><UntrustedText :text="data.vulnerability.summary || data.vulnerability.id" /></h1>
+            <h1 v-else><UntrustedText :text="`${data.vulnerability.malicious ? 'Malware' : 'Problem'}: ${data.component.name}`" /></h1>
           </div>
-          <div class="badges">
+          <p v-if="!technical && data.vulnerability.summary" class="official">
+            <UntrustedText :text="data.vulnerability.summary" />
+          </p>
+          <div v-if="technical" class="badges">
             <span v-if="data.vulnerability.malicious" class="tag bad strong caps">malware</span>
             <SsvcChip v-else :outcome="data.prioritization?.ssvc?.outcome" />
             <span v-if="deadlineBadge" class="tag" :class="{ bad: deadlineBadge.bad }"
@@ -222,7 +228,7 @@ const tabs = [
               EPSS {{ epssText(data.prioritization.epss.score) }}
             </span>
           </div>
-          <div class="subline">
+          <div v-if="technical" class="subline">
             <code>{{ data.component.ecosystem }}:{{ data.component.name }}
               {{ data.component.version }}</code>
             <span class="sep">·</span>
@@ -244,20 +250,23 @@ const tabs = [
 
         <div class="headside">
           <div class="headacts">
+            <DetailsToggle v-if="!route.query.tab || details" />
             <button v-if="!suppression?.active" class="btn" @click="suppressing = true">
               Stop showing this…
             </button>
           </div>
-          <div v-if="data.risk_score != null" class="scorefig">
+          <div v-if="technical && data.risk_score != null" class="scorefig">
             <span class="mono tnum n">{{ data.risk_score }}</span>
             <span class="of">of 100</span>
           </div>
-          <div v-else class="scorefig">
+          <div v-else-if="technical" class="scorefig">
             <span class="hatchbox hatch" />
             <span class="of">not scored</span>
           </div>
         </div>
       </div>
+
+      <PlainProblem :data="data" />
 
       <div v-if="data.vulnerability.malicious" class="banner bad">
         <strong>Malware installed on {{ data.asset.display_name }}.</strong> <code>{{ data.component.name }} {{ data.component.version }}</code> is a published
@@ -280,7 +289,7 @@ const tabs = [
         />
       </div>
 
-      <div v-else-if="data.deferred" class="banner">
+      <div v-else-if="technical && data.deferred" class="banner">
         <strong>This has not been investigated, and will not be at the current
           setting.</strong>
         <UntrustedText :text="data.deferred.reason" />
@@ -291,7 +300,7 @@ const tabs = [
         </span>
       </div>
 
-      <div v-else-if="data.not_yet_investigated" class="banner">
+      <div v-else-if="technical && data.not_yet_investigated" class="banner">
         <strong>This has not been investigated.</strong>
         It is a version match against a published advisory. Nothing has checked whether
         the component runs here, is reachable, or is exploitable — so it has no score,
@@ -366,14 +375,14 @@ const tabs = [
       </div>
 
       <InvestigationControl
-        v-if="canOperateInvestigations(me)"
+        v-if="technical && canOperateInvestigations(me)"
         :finding-id="String(route.params.id)"
         :mfa-enabled="!!me?.mfa_enabled"
         :held="data?.investigation_held === true"
         @changed="refresh()"
       />
 
-      <div class="tabs" role="tablist" aria-label="Case file">
+      <div v-if="technical" class="tabs" role="tablist" aria-label="Case file">
         <button
           v-for="t in tabs" :id="`case-tab-${t.id}`" :key="t.id" class="tab" :class="{ on: tab === t.id }"
           role="tab" :aria-selected="tab === t.id" aria-controls="case-panel"
@@ -383,7 +392,7 @@ const tabs = [
         >{{ t.label }}</button>
       </div>
 
-      <div id="case-panel" role="tabpanel" :aria-labelledby="`case-tab-${tab}`">
+      <div v-if="technical" id="case-panel" role="tabpanel" :aria-labelledby="`case-tab-${tab}`">
 
       <div v-if="tab === 'verdict'" class="cols">
         <div class="main">
@@ -673,6 +682,7 @@ const tabs = [
 </template>
 
 <style scoped>
+.official { margin: .3rem 0 0; font-size: var(--fs-md); color: var(--ink-2); max-width: 75ch; }
 .crumbs { display: flex; align-items: center; gap: .4rem; font-size: .76rem;
           color: var(--ink-muted); margin-bottom: .75rem; }
 .crumbs a { color: var(--ink-muted); }
@@ -778,4 +788,10 @@ const tabs = [
 }
 .badges { display: flex; flex-wrap: wrap; gap: .35rem; margin: .45rem 0 .1rem; }
 .wide { max-width: 1100px; }
+
+@media (max-width: 720px) {
+  .head { flex-direction: column; gap: .7rem; }
+  .headside { flex-wrap: wrap; }
+  .headacts { flex-wrap: wrap; padding-top: 0; }
+}
 </style>

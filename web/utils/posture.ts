@@ -115,17 +115,17 @@ export function nextSteps(p: Posture): Step[] {
 
   if (p.coverage && p.nodes && !total && !p.nodes.length) {
     steps.push({
-      id: 'connect', title: 'Connect a host',
-      why: 'Athena has nothing to check until a host or repository is connected.',
-      to: '/nodes', action: 'Go to nodes',
+      id: 'connect', title: 'Connect a device',
+      why: 'Athena has nothing to check until a computer is connected.',
+      to: '/nodes', action: 'Go to devices',
     })
   }
 
   if (p.sources && !everFetched(p.sources)) {
     steps.push({
-      id: 'feeds', title: 'Fetch vulnerability data',
-      why: 'No feed has been read, so nothing can be matched.',
-      to: '/intel', action: 'Open intelligence',
+      id: 'feeds', title: 'Download the lists of known problems',
+      why: 'Without them, Athena has nothing to compare your software with.',
+      to: '/intel', action: 'Open downloads',
     })
   }
 
@@ -134,7 +134,7 @@ export function nextSteps(p: Posture): Step[] {
     steps.push({
       id: 'decide', title: `Decide on ${plural(needs, 'finding')}`,
       why: 'Scored medium or higher, known to be exploited, or malware.',
-      to: '/#queue', action: 'Show queue',
+      to: '/queue', action: 'Show queue',
     })
   }
 
@@ -156,17 +156,17 @@ export function nextSteps(p: Posture): Step[] {
     const names = [...new Set<string>(failing.flatMap(n => n.collection.failing))].map(checkName)
     const shown = names.slice(0, 3).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '')
     steps.push({
-      id: 'checks', title: `Fix failed checks on ${plural(failing.length, 'host')}`,
-      why: `Not checked: ${shown}. Problems there would not show up.`,
-      to: only ? `/nodes/${only.id}` : '/nodes', action: only ? 'Open host' : 'Open nodes',
+      id: 'checks', title: `Fix failed checks on ${plural(failing.length, 'device')}`,
+      why: `Athena could not check ${shown}, so problems there would not show up.`,
+      to: only ? `/nodes/${only.id}` : '/nodes', action: only ? 'Open device' : 'Open devices',
     })
   }
 
   const never = p.coverage?.assets_never_scanned ?? 0
   if (never) {
     steps.push({
-      id: 'unread', title: `Look at ${plural(never, 'asset')} never read`,
-      why: 'Their contents are unknown, so no findings there means nothing.',
+      id: 'unread', title: `Look at ${plural(never, 'item')} Athena has never read`,
+      why: 'What is inside them is unknown, so finding no problems there means nothing.',
       to: '/coverage', action: 'Open coverage',
     })
   }

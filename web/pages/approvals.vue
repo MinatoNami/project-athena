@@ -15,7 +15,8 @@ import {
   type SignerChallenge,
 } from '~/utils/approvals'
 
-useHead({ title: 'Approvals' })
+useHead({ title: 'Fixes' })
+const details = useDetails()
 
 interface WindowRow {
   id: string
@@ -230,14 +231,16 @@ function enrolKey() {
   <div class="page">
     <div class="page-head">
       <div class="page-title">
-        <h1>Approvals</h1>
+        <h1>Fixes</h1>
         <p>
-          Changes Athena has planned and dry-run. An approver who did not request a change confirms it
-          with a security key; the signer re-checks everything before it issues a grant.
+          {{ details
+            ? 'Changes Athena has planned and dry-run. An approver who did not request a change confirms it with a security key; the signer re-checks everything before it issues a grant.'
+            : 'Changes Athena suggests. Nothing here happens until someone approves it.' }}
         </p>
       </div>
       <div class="actions">
-        <select v-model="stateFilter" aria-label="Show proposals">
+        <DetailsToggle />
+        <select v-if="details" v-model="stateFilter" aria-label="Show proposals">
           <option value="ready">Ready</option>
           <option value="stale">Stale</option>
           <option value="withdrawn">Withdrawn</option>
@@ -246,6 +249,8 @@ function enrolKey() {
         <button class="btn" :disabled="pending" @click="refresh()">Refresh</button>
       </div>
     </div>
+
+    <FixTabs />
 
     <section v-for="w in activeWindows.filter((w) => w.kind === 'freeze')" :key="w.id" class="card panel freeze"
              role="status">
@@ -282,14 +287,20 @@ function enrolKey() {
 
     <div v-else class="split">
       <section class="card">
-        <p v-if="!listing?.proposals.length" class="lead pad">Nothing is waiting here.</p>
+        <p v-if="!listing?.proposals.length" class="lead pad">
+          <template v-if="details">Nothing is waiting here.</template>
+          <template v-else>
+            Nothing is waiting for you. To see what you can update yourself, open
+            <NuxtLink to="/findings">Problems</NuxtLink>.
+          </template>
+        </p>
         <table v-else class="rows">
           <thead>
             <tr>
               <th scope="col">Change</th>
-              <th scope="col">Action</th>
+              <th v-if="details" scope="col">Action</th>
               <th scope="col">State</th>
-              <th scope="col">Autonomy</th>
+              <th v-if="details" scope="col">Autonomy</th>
             </tr>
           </thead>
           <tbody>
@@ -300,9 +311,9 @@ function enrolKey() {
                   <UntrustedText :text="p.summary" />
                 </button>
               </td>
-              <td class="mono">{{ p.change_record.action }}</td>
+              <td v-if="details" class="mono">{{ p.change_record.action }}</td>
               <td>{{ proposalStateLabel(p) }}<span v-if="p.rollout_stage !== 'single'"> · {{ p.rollout_stage }}</span></td>
-              <td>{{ p.autonomy_level ?? 0 }}</td>
+              <td v-if="details">{{ p.autonomy_level ?? 0 }}</td>
             </tr>
           </tbody>
         </table>
@@ -364,7 +375,7 @@ function enrolKey() {
       </section>
     </div>
 
-    <section v-if="isAdmin" class="card panel" aria-labelledby="enrol-title">
+    <section v-if="isAdmin && (details || listing?.proposals.length)" class="card panel" aria-labelledby="enrol-title">
       <h2 id="enrol-title">Enrol an approver's security key</h2>
       <p class="lead">
         Insert the approver's key and register it here, then confirm with your own admin key. The signer

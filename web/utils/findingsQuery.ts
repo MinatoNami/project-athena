@@ -16,6 +16,8 @@ export type HeldKind = (typeof HELD)[number]
 
 export interface FindingsView {
   q: string
+  /** "ecosystem:name", or empty for every program. */
+  program: string
   facets: string[]
   sort: FindingSort
   include: HeldKind[]
@@ -43,6 +45,7 @@ export function parseFindingsQuery(query: Record<string, unknown>): FindingsView
   const sort = single(query.sort) as FindingSort
   return {
     q: single(query.q).slice(0, 255),
+    program: single(query.program).slice(0, 255),
     facets: listed(query.show, Object.keys(FACET_PARAM)),
     sort: SORTS.includes(sort) ? sort : 'risk',
     include: listed(query.include, HELD),
@@ -53,6 +56,7 @@ export function parseFindingsQuery(query: Record<string, unknown>): FindingsView
 export function findingsRouteQuery(view: FindingsView): Record<string, string> {
   const out: Record<string, string> = {}
   if (view.q.trim()) out.q = view.q.trim()
+  if (view.program) out.program = view.program
   if (view.facets.length) out.show = view.facets.join(',')
   if (view.sort !== 'risk') out.sort = view.sort
   if (view.include.length) out.include = view.include.join(',')
@@ -62,6 +66,7 @@ export function findingsRouteQuery(view: FindingsView): Record<string, string> {
 export function findingsApiParams(view: FindingsView): string {
   const parts = ['limit=50', `sort=${view.sort}`, ...view.include.map(k => `include_${k}=true`)]
   if (view.q.trim()) parts.push(`q=${encodeURIComponent(view.q.trim())}`)
+  if (view.program) parts.push(`program=${encodeURIComponent(view.program)}`)
   for (const id of view.facets) if (FACET_PARAM[id]) parts.push(FACET_PARAM[id])
   return parts.join('&')
 }

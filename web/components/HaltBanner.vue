@@ -98,13 +98,15 @@ function resume() {
     </section>
 
     <div v-if="props.canAdminister && control && !control.halted" class="toggle">
-      <button v-if="!editing" class="btn" @click="editing = true">Halt</button>
+      <button v-if="!editing" class="btn"
+              title="Stops Athena’s investigations and changes until someone resumes them"
+              @click="editing = true">Emergency stop</button>
       <form v-else class="haltform" @submit.prevent="halt">
         <label>
-          Reason for halting
+          Why stop Athena?
           <input v-model="reason" required :minlength="HALT_REASON_MIN" :maxlength="HALT_REASON_MAX" />
         </label>
-        <button class="btn primary" type="submit" :disabled="busy || !reasonValid">Halt</button>
+        <button class="btn primary" type="submit" :disabled="busy || !reasonValid">Stop Athena</button>
         <button class="btn" type="button" :disabled="busy" @click="editing = false; reason = ''">Cancel</button>
       </form>
     </div>
