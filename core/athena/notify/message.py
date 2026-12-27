@@ -15,6 +15,9 @@ APPROVAL_KIND = "change.pending_approval"
 NEEDS_HUMAN_KIND = "change.needs_human"
 VERIFY_FAILED_KIND = "change.verify_failed"
 STUCK_KIND = "change.stuck_applying"
+NODE_OFFLINE_KIND = "node.offline"
+NODE_BACK_ONLINE_KIND = "node.back_online"
+NODE_COLLECTION_FAILING_KIND = "node.collection_failing"
 
 KIND_HEADLINES: dict[str, str] = {
     "finding.assessed": "A finding was assessed and needs attention",
@@ -29,6 +32,9 @@ KIND_HEADLINES: dict[str, str] = {
     NEEDS_HUMAN_KIND: "A change needs a person to reconcile it",
     VERIFY_FAILED_KIND: "A change did not fix its finding",
     STUCK_KIND: "A change is stuck applying with no executor working on it",
+    NODE_OFFLINE_KIND: "A node has stopped reporting",
+    NODE_BACK_ONLINE_KIND: "A node that stopped reporting is back",
+    NODE_COLLECTION_FAILING_KIND: "A node's collector keeps failing",
     GENERIC_KIND: "Athena has a new notification",
 }
 

@@ -6,12 +6,11 @@ from typing import Any
 import structlog
 
 from athena.audit import record
-from athena.cloud.accounts import open_credential
-from athena.cloud.ingest import ingest
+from athena.cloud.ingest import identity_problem, ingest
 from athena.db.base import session_scope
-from athena.db.models import CloudAccount, CloudCredential
+from athena.db.models import CloudAccount
 from athena.inventory.service import finish_scan, start_scan
-from athena.queue import publish
+from athena.queue import Claim, publish, stop_when_claim_lost
 from athena.queue.registry import handler
 from athena.scanners import prowler
 from athena.scanners.sandbox import SandboxError
@@ -24,39 +23,46 @@ SCAN_KIND = "cloud"
 
 
 @handler(SCAN_CLOUD)
+@stop_when_claim_lost
 def scan_cloud(payload: dict[str, Any]) -> dict[str, Any]:
     account_id = payload["cloud_account_id"]
+    claim = Claim.of(payload)
     with session_scope() as session:
         account = session.get(CloudAccount, account_id)
         if account is None:
             raise LookupError(f"No such cloud account {account_id}")
         if not account.enabled:
             return {"status": "skipped", "reason": "cloud account is disabled"}
-        credential = session.get(CloudCredential, account.credential_id)
-        if credential is None:
-            raise LookupError(f"Cloud account {account_id} has no credential")
-        secret = open_credential(credential)
-        provider, account_ref, regions = (
+        provider, account_ref, regions, profile = (
             account.provider,
             account.account_ref,
             list(account.regions),
+            account.credential_profile,
         )
 
     try:
         run = prowler.scan(
-            provider=provider, account_ref=account_ref, regions=regions, secret=secret
+            provider=provider, account_ref=account_ref, regions=regions, profile=profile
         )
     except SandboxError as exc:
-        _finish(account_id, status="failed", error=str(exc)[:500], version=None, stats={})
-        return {"status": "failed", "reason": str(exc)[:200]}
+        error = str(exc)
+        _finish(account_id, claim, status="failed", error=error[:500], version=None)
+        return {"status": "failed", "reason": error[:200]}
 
     if run.records is None:
         status = "timeout" if run.result.timed_out else "failed"
-        _finish(account_id, status=status, error=run.problem, version=None, stats={})
+        _finish(account_id, claim, status=status, error=run.problem, version=None)
         return {"status": status, "reason": run.problem}
+
+    with session_scope() as session:
+        mismatch = identity_problem(session.get(CloudAccount, account_id), run.records)
+    if mismatch:
+        _finish(account_id, claim, status="failed", error=mismatch, version=run.version)
+        return {"status": "failed", "reason": mismatch}
 
     status = "succeeded" if run.complete else "partial"
     with session_scope() as session:
+        claim.lock(session)
         account = session.get(CloudAccount, account_id)
         scan = start_scan(session, asset=None, kind=SCAN_KIND, tool=TOOL, tool_version=run.version)
         outcome = ingest(
@@ -95,16 +101,22 @@ def _stamp(session, account: CloudAccount, scan_id, status: str) -> None:
 
 
 def _finish(
-    account_id: str, *, status: str, error: str | None, version: str | None, stats: dict
+    account_id: str,
+    claim: Claim,
+    *,
+    status: str,
+    error: str | None,
+    version: str | None,
 ) -> None:
     with session_scope() as session:
+        claim.lock(session)
         account = session.get(CloudAccount, account_id)
         scan = start_scan(session, asset=None, kind=SCAN_KIND, tool=TOOL, tool_version=version)
         finish_scan(
             session,
             scan,
             status=status,
-            stats={**stats, "cloud_account_id": str(account_id)},
+            stats={"cloud_account_id": str(account_id)},
             error=error,
         )
         if account is not None:

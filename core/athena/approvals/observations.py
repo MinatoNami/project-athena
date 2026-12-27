@@ -10,7 +10,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from athena.approvals.connector_plans import REVOKE, ROTATE, VALIDATE, finding_target
 from athena.audit import record
-from athena.db.models import CodeFinding, Finding
+from athena.db.models import Finding
 
 EXECUTOR_ACTOR = "executor"
 OBSERVED = {
@@ -32,10 +32,9 @@ _VALIDATION_FIELDS = ("provider", "token_kind", "live", "status", "identity", "c
 _REVOCATION_FIELDS = ("action", "provider", "token_kind", "old_credential_rejected", "revoked_at")
 
 
-def _row(session: Session, target: str) -> Finding | CodeFinding | None:
-    table, _, value = finding_target(target).partition(":")
-    model = Finding if table == "finding" else CodeFinding
-    return session.get(model, uuid.UUID(value))
+def _row(session: Session, target: str) -> Finding | None:
+    _, _, value = finding_target(target).partition(":")
+    return session.get(Finding, uuid.UUID(value))
 
 
 def _clean(observation: Mapping[str, Any], fields: tuple[str, ...]) -> dict[str, Any] | None:

@@ -150,7 +150,10 @@ def test_every_application_table_is_granted_to_some_service(engine):
     with engine.connect() as connection:
         tables = set(
             connection.execute(
-                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                text(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                    "UNION SELECT viewname FROM pg_views WHERE schemaname = 'public'"
+                )
             ).scalars()
         )
         granted = set(
@@ -262,6 +265,40 @@ def test_audit_routes_work_under_the_api_role(api_as_its_role):
     verified = client.get("/api/v1/audit/verify")
     assert verified.status_code == 200, verified.text
     assert verified.json()["intact"] is True
+
+
+def test_host_state_routes_work_under_the_api_role(api_as_its_role, engine):
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session
+
+    from athena.api.app import create_app
+    from athena.api.auth import SESSION_COOKIE
+    from athena.db.models import Node
+    from athena.inventory.identity import AssetKind
+    from athena.inventory.service import register_asset, start_scan
+    from athena.nodes import host_state
+
+    with Session(engine) as owner:
+        host, _ = register_asset(
+            owner, kind=AssetKind.HOST, identity_key=f"host:{uuid.uuid4()}", display_name="h"
+        )
+        owner.flush()
+        node = Node(
+            display_name="h", public_key=uuid.uuid4().bytes * 2, capabilities=[], asset_id=host.id
+        )
+        owner.add(node)
+        run = start_scan(owner, asset=host, kind="host", tool="athena-node/list_processes")
+        host_state.processes(
+            owner, asset=host, run=run, data=[{"pid": 1, "user": "root", "command": "init"}]
+        )
+        owner.commit()
+        node_id = node.id
+
+    client = TestClient(create_app(), cookies={SESSION_COOKIE: api_as_its_role})
+    for view in ("host-state", "processes", "services", "files", "binaries", "auth-events"):
+        response = client.get(f"/api/v1/nodes/{node_id}/{view}")
+        assert response.status_code == 200, (view, response.text)
+    assert client.get(f"/api/v1/nodes/{node_id}/processes").json()["total"] == 1
 
 
 def test_doctor_role_checks_pass_under_the_api_role(api_as_its_role):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import signal
@@ -13,6 +14,8 @@ import structlog
 
 from athena.config import Settings, get_settings
 from athena.scanners import sandbox
+from athena.scanners.cloud_profiles import ProfileUnavailable
+from athena.scanners.cloud_profiles import environment as profile_environment
 from athena.scanners.egress_ledger import DatabaseLedger, EgressLedger
 from athena.scanners.runner_auth import (
     SIGNATURE_HEADER,
@@ -21,9 +24,10 @@ from athena.scanners.runner_auth import (
     load_secret,
     sign_response,
 )
-from athena.scanners.runner_client import PULL_PATH, RUN_PATH, encode
+from athena.scanners.runner_client import CLOUD_SCAN_PATH, PULL_PATH, RUN_PATH, encode
 from athena.scanners.runner_wire import (
     SpecRefused,
+    cloud_scan_from_wire,
     declared_network,
     pull_from_wire,
     result_to_wire,
@@ -59,6 +63,7 @@ class DatabaseAuditor:
 
 
 Executor = Callable[[SandboxSpec, EgressLedger, Settings], SandboxResult]
+Parser = Callable[[Any, Settings], SandboxSpec]
 
 
 def _execute_locally(spec: SandboxSpec, ledger: EgressLedger, settings: Settings) -> SandboxResult:
@@ -78,6 +83,7 @@ def _describe(spec: SandboxSpec, settings: Settings) -> dict[str, Any]:
         ).hexdigest(),
         "timeout": spec.timeout,
         "memory": spec.memory,
+        "credential_profile": spec.credential_profile,
     }
 
 
@@ -103,8 +109,12 @@ class SandboxRunner:
         auditor: Auditor | None = None,
         executor: Executor = _execute_locally,
         puller: Callable[[str], None] = ensure_image,
+        profiles: Callable[[str], dict[str, str]] | None = None,
     ) -> None:
         self.settings = settings
+        self.profiles = profiles or (
+            lambda profile: profile_environment(profile, settings.cloud_credentials_dir)
+        )
         self.ledger = ledger or DatabaseLedger()
         self.auditor = auditor or DatabaseAuditor()
         self.executor = executor
@@ -114,6 +124,8 @@ class SandboxRunner:
     def handle(self, path: str, payload: Any) -> dict[str, Any]:
         if path == RUN_PATH:
             return self.run(payload)
+        if path == CLOUD_SCAN_PATH:
+            return self.cloud_scan(payload)
         if path == PULL_PATH:
             return self.pull(payload)
         raise Refusal(HTTPStatus.NOT_FOUND, "not_found", "unknown runner endpoint")
@@ -130,11 +142,10 @@ class SandboxRunner:
             log.error("sandbox_runner.audit_failed", error=str(exc))
         return Refusal(HTTPStatus.UNPROCESSABLE_ENTITY, kind, reason)
 
-    def _validated(self, payload: Any) -> SandboxSpec:
-        image = payload.get("image") if isinstance(payload, dict) else None
+    def _validated(self, payload: Any, *, parse: Parser, image: Any) -> SandboxSpec:
         subject = f"image:{image}" if isinstance(image, str) else "image:unknown"
         try:
-            spec = spec_from_wire(payload, self.settings)
+            spec = parse(payload, self.settings)
             if spec.egress is not None:
                 permit_egress(spec, self.settings)
         except SpecRefused as exc:
@@ -146,7 +157,19 @@ class SandboxRunner:
         return spec
 
     def run(self, payload: Any) -> dict[str, Any]:
-        spec = self._validated(payload)
+        image = payload.get("image") if isinstance(payload, dict) else None
+        return self._run(self._validated(payload, parse=spec_from_wire, image=image))
+
+    def cloud_scan(self, payload: Any) -> dict[str, Any]:
+        image = self.settings.prowler_image
+        spec = self._validated(payload, parse=cloud_scan_from_wire, image=image)
+        try:
+            secrets = self.profiles(spec.credential_profile)
+        except ProfileUnavailable as exc:
+            raise self._refuse("credential_profile", str(exc), f"image:{image}"[:255]) from exc
+        return self._run(dataclasses.replace(spec, secret_env=secrets))
+
+    def _run(self, spec: SandboxSpec) -> dict[str, Any]:
         description = _describe(spec, self.settings)
         subject = f"image:{spec.image}"
         try:
@@ -236,7 +259,7 @@ class RunnerHandler(BaseHTTPRequestHandler):
         self._plain(HTTPStatus.OK, b"ok")
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path not in (RUN_PATH, PULL_PATH):
+        if self.path not in (RUN_PATH, PULL_PATH, CLOUD_SCAN_PATH):
             self._plain(HTTPStatus.NOT_FOUND, b"not found")
             return
         length_header = self.headers.get("Content-Length")

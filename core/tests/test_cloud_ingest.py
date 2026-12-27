@@ -4,7 +4,6 @@ import base64
 import json
 import os
 import pathlib
-import uuid
 
 import pytest
 from sqlalchemy import delete, select
@@ -13,7 +12,7 @@ from athena.cloud import checks
 from athena.cloud.accounts import create_account
 from athena.cloud.ingest import ingest
 from athena.config import get_settings
-from athena.db.models import Asset, AuditEvent, CloudAccount, CloudCredential, Finding
+from athena.db.models import Asset, AuditEvent, CloudAccount, Finding
 from athena.inventory.identity import AssetKind
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "prowler"
@@ -38,24 +37,13 @@ def account(session):
     created = []
 
     def make(provider="aws", ref=ACCOUNT):
-        credential = {
-            "aws": {
-                "access_key_id": "AKIAABCDEFGHIJKLMNOP",
-                "secret_access_key": "not-a-real-secret-0123456789",
-            },
-            "azure": {
-                "tenant_id": str(uuid.uuid4()),
-                "client_id": str(uuid.uuid4()),
-                "client_secret": "not-a-real-secret",
-            },
-        }[provider]
         row = create_account(
             session,
             provider=provider,
             account_ref=ref,
             display_name=f"test {provider}",
             regions=["us-east-1"] if provider == "aws" else [],
-            secret_raw=credential,
+            credential_profile="default",
             enabled=True,
             actor="user:test",
         )
@@ -66,7 +54,6 @@ def account(session):
     session.rollback()
     for row in created:
         session.execute(delete(CloudAccount).where(CloudAccount.id == row.id))
-        session.execute(delete(CloudCredential).where(CloudCredential.id == row.credential_id))
     session.execute(
         delete(Finding).where(Finding.detail["account_ref"].astext.in_([ACCOUNT, AZURE_SUB]))
     )

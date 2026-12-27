@@ -22,11 +22,10 @@ from athena.cloud.accounts import (
     InvalidCloudAccount,
     create_account,
     delete_account,
-    rotate_credential,
+    set_profile,
     validate_account_ref,
     validate_regions,
 )
-from athena.crypto.envelope import MasterKeyUnavailable
 from athena.db.models import CloudAccount
 from athena.queue import enqueue
 from athena.workers.cloud import SCAN_CLOUD
@@ -34,6 +33,8 @@ from athena.workers.cloud import SCAN_CLOUD
 router = APIRouter(prefix="/cloud/accounts", tags=["cloud"])
 
 _NAME = r"^[A-Za-z0-9][A-Za-z0-9 ._()-]*$"
+_PROFILE = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+CREDENTIAL_HOLDER = "sandbox-runner"
 
 
 class AccountRequest(BaseModel):
@@ -44,7 +45,9 @@ class AccountRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=120, pattern=_NAME)
     regions: list[str] = Field(default_factory=list, max_length=32)
     enabled: bool = True
-    credential: dict[str, Any]
+    credential_profile: str = Field(
+        default="default", min_length=1, max_length=32, pattern=_PROFILE
+    )
 
 
 class AccountUpdate(BaseModel):
@@ -55,10 +58,10 @@ class AccountUpdate(BaseModel):
     enabled: bool | None = None
 
 
-class CredentialRequest(BaseModel):
+class ProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    credential: dict[str, Any]
+    credential_profile: str = Field(min_length=1, max_length=32, pattern=_PROFILE)
 
 
 def _view(account: CloudAccount) -> dict[str, Any]:
@@ -69,8 +72,9 @@ def _view(account: CloudAccount) -> dict[str, Any]:
         "display_name": account.display_name,
         "regions": list(account.regions or []),
         "enabled": account.enabled,
-        "credential_stored": True,
-        "credential_access": "read_only",
+        "credential_profile": account.credential_profile,
+        "credential_holder": CREDENTIAL_HOLDER,
+        "credential_file": f"cloud_{account.provider}_{account.credential_profile}",
         "created_by": account.created_by,
         "created_at": account.created_at,
         "updated_at": account.updated_at,
@@ -85,12 +89,6 @@ def _account(session: Session, account_id: uuid.UUID, *, lock: bool = False) -> 
     if account is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such cloud account")
     return account
-
-
-def _no_master_key() -> HTTPException:
-    return HTTPException(
-        status.HTTP_503_SERVICE_UNAVAILABLE, "No master key to seal the cloud credential"
-    )
 
 
 @router.get("")
@@ -137,14 +135,12 @@ def add_account(
             account_ref=body.account_ref,
             display_name=body.display_name,
             regions=body.regions,
-            secret_raw=body.credential,
+            credential_profile=body.credential_profile,
             enabled=body.enabled,
             actor=principal.actor,
         )
     except InvalidCloudAccount as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
-    except MasterKeyUnavailable:
-        raise _no_master_key() from None
     record(
         session,
         actor=principal.actor,
@@ -155,6 +151,7 @@ def add_account(
             "account_ref": account.account_ref,
             "regions": list(account.regions),
             "enabled": account.enabled,
+            "credential_profile": account.credential_profile,
         },
     )
     return _view(account)
@@ -195,26 +192,29 @@ def update_account(
     return _view(account)
 
 
-@router.put("/{account_id}/credential")
-def replace_credential(
+@router.put("/{account_id}/credential-profile")
+def replace_credential_profile(
     account_id: uuid.UUID,
-    body: CredentialRequest,
+    body: ProfileRequest,
     principal: Principal = Depends(administer_with_step_up),
     session: Session = Depends(db),
 ) -> dict[str, Any]:
     account = _account(session, account_id, lock=True)
+    previous = account.credential_profile
     try:
-        rotate_credential(session, account, body.credential, actor=principal.actor)
+        set_profile(session, account, body.credential_profile)
     except InvalidCloudAccount as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
-    except MasterKeyUnavailable:
-        raise _no_master_key() from None
     record(
         session,
         actor=principal.actor,
-        action="CLOUD_CREDENTIAL_REPLACED",
+        action="CLOUD_CREDENTIAL_PROFILE_CHANGED",
         subject=f"cloud_account:{account.id}",
-        detail={"provider": account.provider},
+        detail={
+            "provider": account.provider,
+            "from": previous,
+            "to": account.credential_profile,
+        },
     )
     return _view(account)
 

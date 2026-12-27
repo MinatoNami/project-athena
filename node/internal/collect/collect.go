@@ -101,6 +101,7 @@ type Info struct {
 	OSVersion    string `json:"os_version,omitempty"`
 	OSID         string `json:"os_id,omitempty"`
 	OSVersionID  string `json:"os_version_id,omitempty"`
+	OSBuild      string `json:"os_build,omitempty"`
 	Kernel       string `json:"kernel,omitempty"`
 	Arch         string `json:"arch"`
 	CollectedAt  string `json:"collected_at"`
@@ -114,6 +115,10 @@ func SystemInfo() (Info, error) {
 		Arch:        runtime.GOARCH,
 		MachineID:   MachineID(),
 		CollectedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if isDarwin() {
+		darwinSystemInfo(&info)
+		return info, nil
 	}
 	if kernel, err := run("uname", "-r"); err == nil {
 		info.Kernel = strings.TrimSpace(kernel)
@@ -143,6 +148,9 @@ func osRelease() string {
 }
 
 func MachineID() string {
+	if isDarwin() {
+		return darwinMachineID()
+	}
 	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
 		if id := readFirstLine(path); id != "" {
 			return id
@@ -161,6 +169,9 @@ type Package struct {
 const rpmQueryFormat = "%{NAME}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\t%{ARCH}\n"
 
 func Packages() ([]Package, error) {
+	if isDarwin() {
+		return darwinPackages()
+	}
 	if out, err := run("dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\n"); err == nil {
 		return parseTabular(out, "deb")
 	}
@@ -246,6 +257,9 @@ type Service struct {
 }
 
 func Services() ([]Service, error) {
+	if isDarwin() {
+		return darwinServices()
+	}
 	out, err := run("systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain")
 	if err != nil {
 		return nil, fmt.Errorf("systemctl unavailable: %w", err)
@@ -269,6 +283,9 @@ type Port struct {
 }
 
 func Ports() ([]Port, error) {
+	if isDarwin() {
+		return darwinPorts()
+	}
 	out, err := run("ss", "-lntupH")
 	if err != nil {
 		if out, err = run("netstat", "-lntup"); err != nil {

@@ -274,6 +274,60 @@ def test_the_job_stores_a_proposed_workspace_with_its_evidence(
     ]
 
 
+def test_a_worker_that_lost_its_claim_closes_its_workspace_as_failed(
+    engine, estate, repo_for, work, monkeypatch
+):
+    from sqlalchemy import text
+
+    from athena.db.base import session_scope
+    from athena.db.models import Job
+    from athena.queue import claim, enqueue
+    from athena.workers import patch_jobs, worker
+
+    made = estate()
+    _sandbox(monkeypatch, work, repo_for(made["package"]), made["package"])
+    with session_scope() as s:
+        job_id = enqueue(
+            s,
+            kind=patch_jobs.PREPARE_JOB,
+            key=patch_jobs.prepare_job_key(made["finding_id"]),
+            payload={"finding_id": str(made["finding_id"]), "requested_by": "user:op"},
+        ).id
+
+    def claim_prepare(session):
+        return claim(session, kinds=[patch_jobs.PREPARE_JOB])
+
+    prepare = patch_jobs.prepare_workspace
+    stalled = []
+
+    def prepare_while_another_worker_takes_over(target, **kwargs):
+        outcome = prepare(target, **kwargs)
+        if not stalled:
+            stalled.append(outcome.status)
+            with session_scope() as s:
+                s.execute(
+                    text("UPDATE job SET lease_until = now() - interval '1 second' WHERE id = :id"),
+                    {"id": job_id},
+                )
+            assert worker._run_one() is True
+        return outcome
+
+    monkeypatch.setattr(worker, "claim", claim_prepare)
+    monkeypatch.setattr(patch_jobs, "prepare_workspace", prepare_while_another_worker_takes_over)
+    assert worker._run_one() is True
+
+    assert stalled == [ws.PROPOSED], "the stale worker must have had something to store"
+    rows = sorted(_workspaces(engine, made["finding_id"]), key=lambda row: row.created_at)
+    assert [row.status for row in rows] == [ws.FAILED, ws.PROPOSED]
+    lost = rows[0]
+    assert "claim" in lost.reason
+    assert lost.finished_at is not None and lost.digest is None and lost.diff is None
+    with session_scope() as s:
+        job = s.get(Job, job_id)
+        assert job.succeeded is True
+        assert job.result["workspace_id"] == str(rows[1].id)
+
+
 def test_the_job_stores_a_blocked_workspace_when_tests_fail(
     engine, estate, repo_for, work, monkeypatch
 ):

@@ -40,6 +40,9 @@ type PthReport struct {
 }
 
 func PthFiles(map[string]any) (PthReport, error) {
+	if isDarwin() {
+		return scanSiteDirs(expandRealDirs(DarwinSitePackagesPatterns)), nil
+	}
 	return scanSiteDirs(expandPatterns(SitePackagesPatterns)), nil
 }
 

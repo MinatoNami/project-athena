@@ -1,0 +1,10 @@
+PID	Status	Label
+-	0	com.apple.SafariHistoryServiceAgent
+799	0	com.apple.Finder
+936	0	com.apple.homed
+79254	-9	com.apple.knowledgeconstructiond
+30206	75	com.example.gateway
+21040	-9	com.apple.analyticsagent
+-	1	local.example.backup
+92730	-9	com.apple.spotlightknowledged.updater
+-	-15	com.example.stopped

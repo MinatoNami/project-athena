@@ -1,0 +1,672 @@
+{
+  "base": {
+    "base_event": {
+      "attributes": {
+        "activity_id": {
+          "requirement": "required",
+          "type": "integer_t"
+        },
+        "activity_name": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "category_name": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "category_uid": {
+          "requirement": "required",
+          "type": "integer_t"
+        },
+        "class_name": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "class_uid": {
+          "requirement": "required",
+          "type": "integer_t"
+        },
+        "message": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "metadata": {
+          "requirement": "required",
+          "type": "metadata"
+        },
+        "severity": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "severity_id": {
+          "requirement": "required",
+          "type": "integer_t"
+        },
+        "status": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "status_id": {
+          "requirement": "recommended",
+          "type": "integer_t"
+        },
+        "time": {
+          "requirement": "required",
+          "type": "timestamp_t"
+        },
+        "type_name": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "type_uid": {
+          "requirement": "required",
+          "type": "long_t"
+        },
+        "unmapped": {
+          "requirement": "optional",
+          "type": "object"
+        }
+      },
+      "enums": {
+        "severity_id": {
+          "0": "Unknown",
+          "1": "Informational",
+          "2": "Low",
+          "3": "Medium",
+          "4": "High",
+          "5": "Critical",
+          "6": "Fatal",
+          "99": "Other"
+        }
+      },
+      "extends": null
+    },
+    "finding": {
+      "attributes": {
+        "finding_info": {
+          "requirement": "required",
+          "type": "finding_info"
+        },
+        "resources": {
+          "requirement": "recommended",
+          "type": "resource_details[]"
+        },
+        "status": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "status_id": {
+          "requirement": "recommended",
+          "type": "integer_t"
+        }
+      },
+      "enums": {
+        "activity_id": {
+          "1": "Create",
+          "2": "Update",
+          "3": "Close"
+        },
+        "status_id": {
+          "0": "Unknown",
+          "1": "New",
+          "2": "In Progress",
+          "3": "Suppressed",
+          "4": "Resolved",
+          "5": "Archived",
+          "6": "Deleted",
+          "99": "Other"
+        }
+      },
+      "extends": "base_event"
+    }
+  },
+  "classes": {
+    "2002": {
+      "attributes": {
+        "resources": {
+          "requirement": "recommended",
+          "type": "resource_details[]"
+        },
+        "vulnerabilities": {
+          "requirement": "required",
+          "type": "vulnerability[]"
+        }
+      },
+      "extends": "finding",
+      "name": "Vulnerability Finding"
+    },
+    "2003": {
+      "attributes": {
+        "compliance": {
+          "requirement": "required",
+          "type": "compliance"
+        },
+        "evidences": {
+          "requirement": "optional",
+          "type": "evidences[]"
+        },
+        "remediation": {
+          "requirement": "recommended",
+          "type": "object"
+        },
+        "resources": {
+          "requirement": "recommended",
+          "type": "resource_details[]"
+        }
+      },
+      "extends": "finding",
+      "name": "Compliance Finding"
+    },
+    "2004": {
+      "attributes": {
+        "evidences": {
+          "requirement": "recommended",
+          "type": "evidences[]"
+        },
+        "is_alert": {
+          "requirement": "recommended",
+          "type": "boolean_t"
+        },
+        "remediation": {
+          "requirement": "optional",
+          "type": "object"
+        },
+        "resources": {
+          "requirement": "recommended",
+          "type": "resource_details[]"
+        },
+        "vulnerabilities": {
+          "requirement": "optional",
+          "type": "vulnerability[]"
+        }
+      },
+      "extends": "finding",
+      "name": "Detection Finding"
+    },
+    "2005": {
+      "attributes": {
+        "assignee": {
+          "requirement": "recommended",
+          "type": "object"
+        },
+        "assignee_group": {
+          "requirement": "recommended",
+          "type": "object"
+        },
+        "desc": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "finding_info_list": {
+          "requirement": "required",
+          "type": "finding_info[]"
+        },
+        "status": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "status_id": {
+          "requirement": "required",
+          "type": "integer_t"
+        }
+      },
+      "constraints": {
+        "at_least_one": [
+          "assignee",
+          "assignee_group"
+        ]
+      },
+      "enums": {
+        "activity_id": {
+          "1": "Create",
+          "2": "Update",
+          "3": "Close"
+        },
+        "status_id": {
+          "1": "New",
+          "2": "In Progress",
+          "3": "On Hold",
+          "4": "Resolved",
+          "5": "Closed",
+          "99": "Other"
+        }
+      },
+      "extends": "base_event",
+      "name": "Incident Finding"
+    },
+    "2006": {
+      "attributes": {
+        "data_security": {
+          "requirement": "recommended",
+          "type": "data_security"
+        },
+        "resources": {
+          "requirement": "recommended",
+          "type": "resource_details[]"
+        }
+      },
+      "enums": {
+        "activity_id": {
+          "1": "Create",
+          "2": "Update",
+          "3": "Close",
+          "4": "Suppressed"
+        }
+      },
+      "extends": "finding",
+      "name": "Data Security Finding"
+    },
+    "2007": {
+      "attributes": {
+        "application": {
+          "requirement": "recommended",
+          "type": "object"
+        },
+        "compliance": {
+          "requirement": "recommended",
+          "type": "compliance"
+        },
+        "remediation": {
+          "requirement": "recommended",
+          "type": "object"
+        },
+        "resources": {
+          "requirement": "recommended",
+          "type": "resource_details[]"
+        },
+        "vulnerabilities": {
+          "requirement": "recommended",
+          "type": "vulnerability[]"
+        }
+      },
+      "constraints": {
+        "at_least_one": [
+          "application",
+          "compliance",
+          "remediation",
+          "vulnerabilities"
+        ]
+      },
+      "extends": "finding",
+      "name": "Application Security Posture Finding"
+    }
+  },
+  "objects": {
+    "affected_package": {
+      "attributes": {
+        "fixed_in_version": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "name": {
+          "requirement": "required",
+          "type": "string_t"
+        },
+        "purl": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "version": {
+          "requirement": "required",
+          "type": "string_t"
+        }
+      }
+    },
+    "compliance": {
+      "attributes": {
+        "control": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "requirements": {
+          "requirement": "optional",
+          "type": "string_t[]"
+        },
+        "standards": {
+          "requirement": "recommended",
+          "type": "string_t[]"
+        },
+        "status": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "status_id": {
+          "requirement": "recommended",
+          "type": "integer_t"
+        }
+      },
+      "enums": {
+        "status_id": {
+          "1": "Pass",
+          "2": "Warning",
+          "3": "Fail",
+          "99": "Other"
+        }
+      }
+    },
+    "cve": {
+      "attributes": {
+        "created_time": {
+          "requirement": "recommended",
+          "type": "timestamp_t"
+        },
+        "cvss": {
+          "requirement": "recommended",
+          "type": "cvss[]"
+        },
+        "desc": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "epss": {
+          "requirement": "optional",
+          "type": "epss"
+        },
+        "related_cwes": {
+          "requirement": "optional",
+          "type": "cwe[]"
+        },
+        "title": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "uid": {
+          "requirement": "required",
+          "type": "string_t"
+        }
+      }
+    },
+    "cvss": {
+      "attributes": {
+        "base_score": {
+          "requirement": "required",
+          "type": "float_t"
+        },
+        "severity": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "vector_string": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "version": {
+          "requirement": "required",
+          "type": "string_t"
+        }
+      }
+    },
+    "cwe": {
+      "attributes": {
+        "caption": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "uid": {
+          "requirement": "required",
+          "type": "string_t"
+        }
+      }
+    },
+    "data_security": {
+      "attributes": {
+        "data_lifecycle_state": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "data_lifecycle_state_id": {
+          "requirement": "recommended",
+          "type": "integer_t"
+        },
+        "detection_pattern": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "detection_system": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "detection_system_id": {
+          "requirement": "recommended",
+          "type": "integer_t"
+        },
+        "pattern_match": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "policy": {
+          "requirement": "recommended",
+          "type": "object"
+        }
+      },
+      "constraints": {
+        "at_least_one": [
+          "data_lifecycle_state_id",
+          "detection_pattern",
+          "detection_system_id",
+          "policy"
+        ]
+      },
+      "enums": {
+        "detection_system_id": {
+          "1": "Endpoint",
+          "10": "Application-Level DLP",
+          "11": "Developer Security",
+          "12": "Data Security Posture Management",
+          "2": "DLP Gateway",
+          "3": "Mobile Device Management",
+          "4": "Data Discovery & Classification",
+          "5": "Secure Web Gateway",
+          "6": "Secure Email Gateway",
+          "7": "Digital Rights Management",
+          "8": "Cloud Access Security Broker",
+          "9": "Database Activity Monitoring",
+          "99": "Other"
+        }
+      }
+    },
+    "epss": {
+      "attributes": {
+        "created_time": {
+          "requirement": "recommended",
+          "type": "timestamp_t"
+        },
+        "percentile": {
+          "requirement": "optional",
+          "type": "float_t"
+        },
+        "score": {
+          "requirement": "required",
+          "type": "string_t"
+        },
+        "version": {
+          "requirement": "recommended",
+          "type": "string_t"
+        }
+      }
+    },
+    "evidences": {
+      "attributes": {
+        "data": {
+          "requirement": "recommended",
+          "type": "json_t"
+        },
+        "name": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "uid": {
+          "requirement": "optional",
+          "type": "string_t"
+        }
+      }
+    },
+    "finding_info": {
+      "attributes": {
+        "created_time": {
+          "requirement": "recommended",
+          "type": "timestamp_t"
+        },
+        "desc": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "first_seen_time": {
+          "requirement": "optional",
+          "type": "timestamp_t"
+        },
+        "last_seen_time": {
+          "requirement": "optional",
+          "type": "timestamp_t"
+        },
+        "modified_time": {
+          "requirement": "optional",
+          "type": "timestamp_t"
+        },
+        "resolved_time": {
+          "requirement": "recommended",
+          "type": "timestamp_t"
+        },
+        "title": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "types": {
+          "requirement": "optional",
+          "type": "string_t[]"
+        },
+        "uid": {
+          "requirement": "required",
+          "type": "string_t"
+        }
+      }
+    },
+    "metadata": {
+      "attributes": {
+        "product": {
+          "requirement": "required",
+          "type": "product"
+        },
+        "uid": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "version": {
+          "requirement": "required",
+          "type": "string_t"
+        }
+      }
+    },
+    "product": {
+      "attributes": {
+        "name": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "uid": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "vendor_name": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "version": {
+          "requirement": "recommended",
+          "type": "string_t"
+        }
+      },
+      "constraints": {
+        "at_least_one": [
+          "name",
+          "uid"
+        ]
+      }
+    },
+    "resource_details": {
+      "attributes": {
+        "name": {
+          "requirement": "recommended",
+          "type": "string_t"
+        },
+        "type": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "uid": {
+          "requirement": "recommended",
+          "type": "string_t"
+        }
+      },
+      "constraints": {
+        "at_least_one": [
+          "name",
+          "uid"
+        ]
+      }
+    },
+    "vulnerability": {
+      "attributes": {
+        "advisory": {
+          "requirement": "recommended",
+          "type": "object"
+        },
+        "affected_packages": {
+          "requirement": "optional",
+          "type": "affected_package[]"
+        },
+        "cve": {
+          "requirement": "recommended",
+          "type": "cve"
+        },
+        "cwe": {
+          "requirement": "recommended",
+          "type": "cwe"
+        },
+        "desc": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "is_exploit_available": {
+          "requirement": "optional",
+          "type": "boolean_t"
+        },
+        "is_fix_available": {
+          "requirement": "optional",
+          "type": "boolean_t"
+        },
+        "references": {
+          "requirement": "recommended",
+          "type": "string_t[]"
+        },
+        "severity": {
+          "requirement": "optional",
+          "type": "string_t"
+        },
+        "title": {
+          "requirement": "optional",
+          "type": "string_t"
+        }
+      },
+      "constraints": {
+        "just_one": [
+          "advisory",
+          "cve",
+          "cwe"
+        ]
+      }
+    }
+  },
+  "ocsf_version": "1.10.0",
+  "source": "https://github.com/ocsf/ocsf-schema/tree/v1.10.0",
+  "types": {
+    "boolean_t": "boolean",
+    "float_t": "number",
+    "integer_t": "integer",
+    "json_t": "any",
+    "long_t": "integer",
+    "object": "object",
+    "string_t": "string",
+    "timestamp_t": "integer"
+  }
+}

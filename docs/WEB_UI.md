@@ -409,8 +409,11 @@ NUXT_ATHENA_API_URL        internal core URL
 NUXT_SESSION_SECRET_FILE   session signing key
 NUXT_PUBLIC_APP_NAME       display name
 NUXT_DASHBOARD_ORIGIN      public origin for the CSRF check, e.g. https://athena.example.com
+NUXT_NODE_CORE_URL         URL agents use to reach core, shown in the "Add a node" install command
 NUXT_TLS_*                 optional direct TLS, or terminate upstream
 ```
+
+`NUXT_NODE_CORE_URL` is only displayed: the "Add a node" dialog puts it after `--core` in the `install-node.sh` command it shows with a fresh enrolment token. Set it to the address agents reach core on: core's address on a private overlay, or the root of a gateway that forwards the agent paths (FLEET_VIEW_PLAN F7). In `deploy/compose.yaml` it is `ATHENA_NODE_CORE_URL`. There is no fallback to the dashboard's own origin: the BFF serves `/api/*` rather than core's `/api/v1/*`, so an agent pointed at the dashboard cannot enrol unless a gateway routes the agent paths, and then that gateway's root is the value to set. Only a bare `http` or `https` origin is accepted, with no path, query or credentials, because agents sign the path they call; anything else leaves a `<core-url>` placeholder and the dialog says what to put there.
 
 `web` is the only service publishing a port. `/healthz` for liveness; readiness gated on core reachability so a partially-started stack does not serve a broken UI.
 

@@ -26,6 +26,7 @@ from athena.db.models import (
 )
 from athena.findings import FindingQuery, query_findings
 from athena.findings.query import DEFAULT_LIMIT, MAX_LIMIT, SORTS
+from athena.intel.aliases import external_aliases
 from athena.intel.ingest import source_health
 from athena.investigation.compromise import (
     AssessmentError,
@@ -206,6 +207,7 @@ def get_finding(
         "vulnerability": {
             "id": vulnerability.id,
             "aliases": vulnerability.aliases,
+            "external_aliases": external_aliases(session, vulnerability.id),
             "summary": vulnerability.summary,
             "details": vulnerability.details,
             "cvss_vector": vulnerability.cvss_vector,
@@ -279,7 +281,7 @@ def get_finding(
             }
             for r in ranges
         ],
-        "not_yet_investigated": finding.risk_band is None,
+        "not_yet_investigated": finding.investigation_id is None,
         "deferred": _deferred(finding, asset, vulnerability),
         "risk_band": finding.risk_band,
         "risk_score": finding.risk_score,
@@ -592,7 +594,9 @@ def refresh_intel(
             priority=4,
         ):
             queued += 1
-    for kind in ("intel.poll.kev", "intel.poll.epss", "intel.enrich.vulnrichment"):
+    for kind in (
+        "intel.poll.kev", "intel.poll.epss", "intel.poll.nvd", "intel.enrich.cisa_adp",
+    ):
         if enqueue(session, kind=kind, key=stamp, payload={}, priority=3):
             queued += 1
 

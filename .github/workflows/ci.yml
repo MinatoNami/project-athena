@@ -76,6 +76,7 @@ jobs:
       - run: go test ./...
       - run: CGO_ENABLED=0 go build -o /tmp/athena-node ./cmd/athena-node
       - run: CGO_ENABLED=0 go build -o /tmp/athena-helper ./cmd/athena-helper
+      - run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/athena-node-darwin ./cmd/athena-node
       - name: Agent and helper expose no shell capability
         run: |
           if grep -rn --include='*.go' --exclude='*_test.go' '"run_shell"\|exec.Command(cmd\|/bin/sh\|"bash"\|"sh"' internal/collect/ internal/agent/ internal/helper/ cmd/; then

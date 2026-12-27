@@ -6,6 +6,8 @@ from typing import Any
 import httpx
 
 from athena.config import Settings
+from athena.scanners.prowler import TIMEOUT as CLOUD_SCAN_TIMEOUT
+from athena.scanners.prowler import CloudScan
 from athena.scanners.runner_auth import (
     NONCE_HEADER,
     SIGNATURE_HEADER,
@@ -14,7 +16,7 @@ from athena.scanners.runner_auth import (
     sign_request,
     verify_response,
 )
-from athena.scanners.runner_wire import result_from_wire, spec_to_wire
+from athena.scanners.runner_wire import cloud_scan_to_wire, result_from_wire, spec_to_wire
 from athena.scanners.sandbox import (
     EgressNotPermitted,
     SandboxError,
@@ -25,6 +27,7 @@ from athena.scanners.sandbox import (
 
 RUN_PATH = "/v1/run"
 PULL_PATH = "/v1/pull"
+CLOUD_SCAN_PATH = "/v1/cloud-scan"
 PULL_TIMEOUT = 600
 TRANSPORT_MARGIN = 30
 
@@ -65,6 +68,14 @@ class RunnerClient:
             RUN_PATH,
             spec_to_wire(spec, self.settings),
             timeout=spec.timeout + PULL_TIMEOUT + TRANSPORT_MARGIN,
+        )
+        return result_from_wire(payload)
+
+    def cloud_scan(self, scan: CloudScan) -> SandboxResult:
+        payload = self._post(
+            CLOUD_SCAN_PATH,
+            cloud_scan_to_wire(scan),
+            timeout=CLOUD_SCAN_TIMEOUT + PULL_TIMEOUT + TRANSPORT_MARGIN,
         )
         return result_from_wire(payload)
 

@@ -1,0 +1,48 @@
+# Optional overlay: run the Caddy gateway next to the stack.
+#
+#   ATHENA_GATEWAY_SITE=athena.example.com ATHENA_GATEWAY_BIND=0.0.0.0 \
+#     docker compose -f deploy/compose.yaml -f deploy/gateway/compose.gateway.yaml up -d
+#
+# The gateway sits on its own "edge" network with web and api only, never on the
+# private network with the database. Both are told to trust forwarded client
+# addresses from that subnet and nowhere else. ATHENA_GATEWAY_BIND has no default:
+# publishing 80 and 443 off the box is a choice you make, not one this file makes.
+#
+# For nginx instead, use image nginx:1.27-alpine, mount nginx.conf as
+# /etc/nginx/conf.d/default.conf, athena-core-headers.inc next to it, and your
+# certificate as /etc/nginx/tls/{fullchain,privkey}.pem.
+
+services:
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      ATHENA_GATEWAY_SITE: ${ATHENA_GATEWAY_SITE:?set ATHENA_GATEWAY_SITE to the gateway's public name}
+    volumes:
+      # Relative to deploy/, the directory of the first compose file.
+      - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
+      - athena-gateway-data:/data
+    ports:
+      - "${ATHENA_GATEWAY_BIND:?set ATHENA_GATEWAY_BIND to the address the gateway listens on}:80:80"
+      - "${ATHENA_GATEWAY_BIND}:443:443"
+    networks: [edge]
+    depends_on: [web, api]
+
+  api:
+    environment:
+      ATHENA_TRUSTED_PROXIES: ${ATHENA_TRUSTED_PROXIES:-web,${ATHENA_GATEWAY_SUBNET:-172.31.250.0/29}}
+    networks: [edge]
+
+  web:
+    environment:
+      NUXT_TRUSTED_PROXIES: ${ATHENA_WEB_TRUSTED_PROXIES:-${ATHENA_GATEWAY_SUBNET:-172.31.250.0/29}}
+    networks: [edge]
+
+volumes:
+  athena-gateway-data:
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: ${ATHENA_GATEWAY_SUBNET:-172.31.250.0/29}
