@@ -52,7 +52,7 @@ async function submit() {
       <div style="margin-top:1.25rem">
         <button type="submit" :disabled="busy">{{ busy ? 'Signing in…' : 'Sign in' }}</button>
       </div>
-      <p v-if="error" class="err">{{ error }}</p>
+      <p v-if="error" class="err" role="alert">{{ error }}</p>
     </form>
   </div>
 </template>

@@ -29,33 +29,35 @@ useState<string>('node-core-url', () =>
   import.meta.server ? nodeCoreUrl(String(runtime.nodeCoreUrl ?? '')) : '',
 )
 
-const items = computed(() => [
-  { to: '/', label: 'Today', glyph: 'today' },
-  { to: '/findings', label: 'Findings', glyph: 'findings', count: nav.value?.findings?.group_count },
-  { to: '/assets', label: 'Assets', glyph: 'assets', count: nav.value?.coverage?.assets_total },
-  {
-    to: '/nodes', label: 'Nodes', glyph: 'nodes',
-    alert: silentNodeCount(fleet.value ?? null) || null,
-    alertLabel: 'not reporting',
-  },
-  { to: '/approvals', label: 'Approvals', glyph: 'approvals' },
-  { to: '/changes', label: 'Changes', glyph: 'changes' },
-  { to: '/playbooks', label: 'Playbooks', glyph: 'approvals' },
-  { to: '/code', label: 'Secrets & config', glyph: 'code' },
-  { to: '/ai', label: 'AI assets', glyph: 'ai' },
-  { to: '/kind-findings', label: 'Other findings', glyph: 'kinds' },
-  { to: '/intel', label: 'Intelligence', glyph: 'intel' },
-  { to: '/metrics', label: 'Metrics', glyph: 'metrics' },
-  { to: '/reports', label: 'Reports', glyph: 'activity' },
-  { to: '/activity', label: 'Activity', glyph: 'activity' },
-  { to: '/coverage', label: 'Coverage', glyph: 'assets' },
-  ...(showsAdminNav(me.value)
-    ? [
-        { to: '/users', label: 'Users', glyph: 'users' },
-        { to: '/channels', label: 'Channels', glyph: 'activity' },
-      ]
-    : []),
-])
+const { data: approvals, refresh: refreshApprovals } = await useAsyncData('shell-approvals', () =>
+  api<{ proposals: unknown[] }>('approvals/proposals', { query: { state: 'ready' } })
+    .then(r => r.proposals.length).catch(() => null),
+)
+
+interface Mark { count?: number | null; alert?: number | null; note: string }
+const marks = computed<Record<string, Mark>>(() => ({
+  '/findings': { count: nav.value?.findings?.group_count, note: 'in the list' },
+  '/assets': { count: nav.value?.coverage?.assets_total, note: 'known' },
+  '/nodes': { alert: silentNodeCount(fleet.value ?? null) || null, note: 'not reporting' },
+  '/approvals': { alert: approvals.value || null, note: 'waiting for approval' },
+}))
+const groups = computed(() =>
+  navGroups(showsAdminNav(me.value)).map(g => ({
+    ...g, items: g.items.map(i => ({ ...i, mark: marks.value[i.to] })),
+  })),
+)
+
+const menuOpen = ref(false)
+const menuButton = ref<HTMLButtonElement | null>(null)
+watch(() => route.path, (to, from) => {
+  menuOpen.value = false
+  if (to.startsWith('/approvals') || from.startsWith('/approvals')) refreshApprovals()
+})
+function closeMenu() {
+  if (!menuOpen.value) return
+  menuOpen.value = false
+  menuButton.value?.focus()
+}
 
 const paletteOpen = ref(false)
 const isMac = ref(true)
@@ -85,23 +87,7 @@ function isActive(to: string) {
   return to === '/' ? route.path === '/' : route.path.startsWith(to)
 }
 
-const intelAge = computed(() => {
-  const sources = intel.value?.sources ?? []
-  if (!sources.length) return null
-  const ages = sources.map((s: any) => s.age_seconds).filter((a: any) => a !== null)
-  if (ages.length < sources.length) return null
-  return Math.max(...ages)
-})
-
-const intelLabel = computed(() => {
-  const age = intelAge.value
-  if (age === null) return 'never fetched'
-  if (age < 5400) return `${Math.max(1, Math.round(age / 60))}m old`
-  if (age < 172800) return `${Math.round(age / 3600)}h old`
-  return `${Math.round(age / 86400)}d old`
-})
-
-const intelStale = computed(() => (intel.value ? !!intel.value.any_source_stale : true))
+const intelState = computed(() => intelSummary(intel.value))
 
 const audit = computed<'intact' | 'broken' | 'unknown'>(() =>
   nav.value?.audit == null ? 'unknown' : nav.value.audit.intact ? 'intact' : 'broken',
@@ -116,7 +102,7 @@ async function logout() {
 <template>
   <div class="shell">
     <a class="skip" href="#main">Skip to content</a>
-    <nav class="rail" aria-label="Primary">
+    <nav class="rail" :class="{ open: menuOpen }" aria-label="Primary" @keydown.esc="closeMenu">
       <NuxtLink to="/" class="brand">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
              stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -133,34 +119,46 @@ async function logout() {
         <kbd>{{ isMac ? '⌘' : 'Ctrl' }} K</kbd>
       </button>
 
-      <ul class="navlist">
-        <li v-for="item in items" :key="item.to">
-          <NuxtLink :to="item.to" class="navitem" :class="{ on: isActive(item.to) }"
-                    :aria-current="isActive(item.to) ? 'page' : undefined">
-            <NavGlyph :name="item.glyph" />
-            <span class="navlabel">{{ item.label }}</span>
-            <span v-if="item.alert" class="navalert" :title="`${item.alert} ${item.alertLabel}`">
-              {{ item.alert.toLocaleString() }}<span class="sr-only"> {{ item.alertLabel }}</span>
-            </span>
-            <span v-else-if="item.count != null" class="navcount">{{ item.count.toLocaleString() }}</span>
-          </NuxtLink>
-        </li>
-      </ul>
+      <button ref="menuButton" class="menu" :aria-expanded="menuOpen" aria-controls="nav-groups"
+              @click="menuOpen = !menuOpen">
+        <NavGlyph name="menu" /> {{ menuOpen ? 'Close' : 'Menu' }}
+      </button>
+
+      <div id="nav-groups" class="navgroups">
+        <div v-for="g in groups" :key="g.label" class="navgroup">
+          <h2 :id="`nav-${g.label}`">{{ g.label }}</h2>
+          <ul class="navlist" :aria-labelledby="`nav-${g.label}`">
+            <li v-for="item in g.items" :key="item.to">
+              <NuxtLink :to="item.to" class="navitem" :class="{ on: isActive(item.to) }"
+                        :aria-current="isActive(item.to) ? 'page' : undefined">
+                <NavGlyph :name="item.glyph" />
+                <span class="navlabel">{{ item.label }}</span>
+                <span v-if="item.mark?.alert" class="navalert" :title="`${item.mark.alert} ${item.mark.note}`">
+                  {{ item.mark.alert.toLocaleString() }}<span class="sr-only"> {{ item.mark.note }}</span>
+                </span>
+                <span v-else-if="item.mark?.count != null" class="navcount">
+                  {{ item.mark.count.toLocaleString() }}<span class="sr-only"> {{ item.mark.note }}</span>
+                </span>
+              </NuxtLink>
+            </li>
+          </ul>
+        </div>
+      </div>
 
       <div class="railfoot">
         <NotificationBell />
 
-        <NuxtLink to="/intel" class="status intel" :class="{ warn: intelStale }">
-          <span class="dot" :class="intelStale ? 'down' : 'live'" />
-          Intelligence {{ intelLabel }}
+        <NuxtLink to="/intel" class="status intel" :class="{ warn: intelState.warn }">
+          <span class="dot" :class="intelState.warn ? 'down' : 'live'" />
+          Intelligence {{ intelState.text }}
         </NuxtLink>
         <NuxtLink to="/activity" class="status audit" :class="audit">
           <span class="dot" :class="audit === 'intact' ? 'live' : audit === 'broken' ? 'broken' : 'idle hatch'" />
           Audit chain {{ audit === 'intact' ? 'intact' : audit === 'broken' ? 'BROKEN' : 'not verified' }}
         </NuxtLink>
-        <div class="status conn" :class="{ warn: !connected }" role="status">
-          <span class="dot" :class="connected ? 'live' : 'down'" />
-          {{ connected ? 'Live' : 'Reconnecting' }}
+        <div class="status conn" :class="{ warn: connected === false }" role="status">
+          <span class="dot" :class="connected ? 'live' : connected === false ? 'down' : 'idle hatch'" />
+          {{ connected ? 'Live' : connected === false ? 'Reconnecting' : 'Connecting' }}
         </div>
         <div class="who">
           <span class="avatar">{{ (me?.email || '?').charAt(0).toUpperCase() }}</span>
@@ -193,23 +191,29 @@ async function logout() {
 .rail {
   width: 216px; flex-shrink: 0; border-right: 1px solid var(--rule);
   background: var(--surface); display: flex; flex-direction: column;
-  padding: 1.1rem .75rem; gap: 1.4rem; position: sticky; top: 0; height: 100vh;
+  padding: 1.1rem .75rem .9rem; gap: 1rem; position: sticky; top: 0; height: 100vh;
 }
 .brand {
   display: flex; align-items: center; gap: .55rem; padding: 0 .5rem;
   font-weight: 640; letter-spacing: -0.01em; color: var(--ink); text-decoration: none;
 }
 .search {
-  display: flex; align-items: center; gap: .6rem; padding: .4rem .62rem; margin: -.6rem 0 -.4rem;
+  display: flex; align-items: center; gap: .6rem; padding: .4rem .62rem; margin: 0;
   border: 1px solid var(--rule); border-radius: 7px; background: var(--plane); color: var(--ink-muted);
   font-size: .82rem; font-weight: 400; cursor: pointer; text-align: left;
 }
 .search:hover { color: var(--ink); border-color: var(--ink-muted); }
 .search kbd { font: 600 .62rem ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--rule);
               border-radius: 4px; padding: 0 .25rem; background: var(--surface); }
-.navlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.menu { display: none; }
+.navgroups { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: thin;
+             margin: 0 -.35rem; padding: 0 .35rem; }
+.navgroup + .navgroup { margin-top: .9rem; }
+.navgroup h2 { margin: 0 0 .15rem; padding: 0 .62rem; font-size: .75rem; font-weight: 500;
+               letter-spacing: 0; text-transform: none; color: var(--ink-muted); }
+.navlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
 .navitem {
-  display: flex; align-items: center; gap: .6rem; padding: .44rem .62rem;
+  display: flex; align-items: center; gap: .6rem; padding: .34rem .62rem;
   border-radius: 7px; color: var(--ink-2); font-size: .87rem; text-decoration: none;
 }
 .navitem:hover { background: var(--plane); color: var(--ink); }
@@ -254,22 +258,28 @@ async function logout() {
 @media (max-width: 860px) {
   .shell { flex-direction: column; }
   .rail {
-    width: auto; height: auto; position: static; flex-direction: row;
-    align-items: center; gap: 1rem; padding: .7rem 1rem;
+    width: auto; height: auto; position: relative; z-index: 30; flex-flow: row wrap;
+    align-items: center; gap: .5rem; padding: .6rem 1rem;
     border-right: 0; border-bottom: 1px solid var(--rule);
   }
-  .navlist { flex-direction: row; gap: .2rem; }
-  .navcount { display: none; }
-  .railfoot { margin: 0 0 0 auto; border: 0; padding: 0; flex-direction: row; align-items: center; }
-  .status, .who { display: none; }
-  .search { margin: 0; }
+  .brand { margin-right: auto; padding: 0; min-height: 2.75rem; }
+  .search, .menu { min-height: 2.75rem; padding: 0 .8rem; }
   .search .navlabel, .search kbd { display: none; }
-  .rail { flex-wrap: wrap; }
-  .navlist { order: 3; flex-basis: 100%; overflow-x: auto; padding-bottom: .15rem;
-             scrollbar-width: none; }
-  .navlist::-webkit-scrollbar { display: none; }
-  .navitem { white-space: nowrap; }
-  .status.intel { display: flex; }
-  .status.audit.broken, .status.conn.warn { display: flex; }
+  .menu {
+    display: inline-flex; align-items: center; gap: .5rem; border: 1px solid var(--rule);
+    border-radius: 7px; background: transparent; color: var(--ink); font-size: .87rem;
+  }
+  .railfoot { display: contents; }
+  .navgroups { order: 1; display: none; flex: 1 0 100%; margin: 0; padding: 0; overflow: visible; }
+  .status, .who { order: 2; display: none; flex-basis: 100%; padding: 0; }
+  .rail.open .navgroups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem .5rem;
+                          padding: .8rem 0; border-top: 1px solid var(--rule); }
+  .rail.open .status, .rail.open .who { display: flex; }
+  .rail.open .who { min-height: 2.75rem; }
+  .signout { min-width: 2.75rem; min-height: 2.75rem; }
+  .navgroup + .navgroup { margin-top: 0; }
+  .navgroup h2, .navitem { padding-left: .3rem; }
+  .navitem { min-height: 2.75rem; }
+  .status.warn, .status.audit.broken { display: flex; }
 }
 </style>

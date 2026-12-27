@@ -137,11 +137,12 @@ function minutes(seconds: number | undefined) {
               </span>
             </td>
             <td>
-              <span v-if="!findingBands(n.open_findings).length" class="muted">none</span>
+              <span v-if="!findingBands(n.open_findings).length" class="muted">{{ noFindingsText(n) }}</span>
               <span v-else class="bands">
                 <NuxtLink v-for="b in findingBands(n.open_findings)" :key="b.severity"
                           :to="n.asset_id ? `/assets/${n.asset_id}` : `/nodes/${n.id}`" class="band">
-                  <SeverityChip :severity="b.severity" /><span class="mono tnum">{{ b.count }}</span>
+                  <span v-if="b.severity === 'unknown'" class="tag unknown">not assessed</span>
+                  <SeverityChip v-else :severity="b.severity" /><span class="mono tnum">{{ b.count }}</span>
                 </NuxtLink>
               </span>
             </td>
@@ -178,6 +179,9 @@ function minutes(seconds: number | undefined) {
 .filters { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-bottom: .6rem; }
 .filters input[type="search"] { width: 16rem; flex: 0 1 16rem; }
 .thresholds { margin-left: auto; }
+.filters select { font: inherit; font-size: .82rem; padding: .42rem .6rem; background: var(--plane);
+                  color: var(--ink); border: 1px solid var(--line-strong); border-radius: var(--r-md); }
+.filters input[type="search"] { font-size: .82rem; padding: .42rem .6rem; }
 .tablewrap { overflow-x: auto; }
 .small { font-size: .72rem; }
 .btn.small { font-size: .72rem; padding: .2rem .5rem; }

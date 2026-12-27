@@ -7,7 +7,8 @@ let retryTimer: ReturnType<typeof setTimeout> | null = null
 let retryDelay = 1000
 let interrupted = false
 const listeners = new Map<string, Set<() => void>>()
-const connected = ref(true)
+/** null until the first attempt has answered. */
+const connected = ref<boolean | null>(null)
 
 function dispatch(topic: string) {
   return () => {

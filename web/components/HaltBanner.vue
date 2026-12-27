@@ -135,7 +135,7 @@ function resume() {
 .control:empty { display: none; }
 .halted {
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-  padding: .75rem 1.25rem; background: var(--bad); color: var(--surface);
+  padding: .75rem 1.25rem; background: var(--bad); color: #fff;
 }
 .halted .body { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
 .halted p { margin: 0; font-size: .82rem; overflow-wrap: anywhere; }

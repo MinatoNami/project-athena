@@ -18,6 +18,7 @@ import {
   installCommand,
   enrolledNode,
   nodeCoreUrl,
+  noFindingsText,
   parseFleetQuery,
   parseSummary,
   revokeConfirmed,
@@ -227,4 +228,14 @@ test('interleaved enrolments complete only the dialog whose own token was consum
   assert.equal(enrolledNode('token-a', status('token-a', 'a'))?.id, 'a')
   assert.equal(enrolledNode(null, status('token-a', 'a')), null)
   assert.equal(enrolledNode('token-a', null), null)
+})
+
+test('a host whose packages were never read is not shown as having no findings', () => {
+  const collection = (state: string) => ({
+    fresh: 0, expected: 1, failing: [], partial: [], stale: [], not_observed: [],
+    collectors: { list_packages: { state, completed_at: null, error: null } },
+  })
+  assert.equal(noFindingsText({ status: 'reporting', collection: collection('fresh') }), 'none found')
+  assert.equal(noFindingsText({ status: 'reporting', collection: collection('failed') }), 'not checked')
+  assert.equal(noFindingsText({ status: 'never_reported', collection: null }), 'not checked')
 })

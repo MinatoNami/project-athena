@@ -176,8 +176,12 @@ function requestRollback(change: ChangeRecord) {
           </thead>
           <tbody>
             <tr v-for="c in listing.change_records" :key="c.id" :class="{ on: c.id === selectedId }"
-                tabindex="0" @click="open(c.id)" @keydown.enter="open(c.id)">
-              <td class="wrap mono"><UntrustedText :text="c.target" /></td>
+                @click="open(c.id)">
+              <td class="wrap mono">
+                <button class="rowbtn" :aria-pressed="c.id === selectedId" @click.stop="open(c.id)">
+                  <UntrustedText :text="c.target" />
+                </button>
+              </td>
               <td class="mono">{{ c.action }}</td>
               <td>{{ changeStateLabel(c.state) }}<span v-if="c.health_state === 'watching'"> · watching</span></td>
               <td>{{ verificationLabel(c.verifications) }}</td>

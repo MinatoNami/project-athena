@@ -459,6 +459,7 @@ def _hydrate(
                 "vulnerability_id": row.group_key,
                 "summary": vulnerability.summary if vulnerability else None,
                 "cvss_score": vulnerability.cvss_score if vulnerability else None,
+                "severity": vulnerability.severity if vulnerability else None,
                 "epss_score": vulnerability.epss_score if vulnerability else None,
                 "epss_percentile": vulnerability.epss_percentile if vulnerability else None,
                 "kev": bool(row.kev),

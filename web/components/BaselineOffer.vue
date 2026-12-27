@@ -30,7 +30,7 @@ async function capture() {
 
 <template>
   <div v-if="worthOffering" class="offer">
-    <div class="lbl">Start from here</div>
+    <h3>Set older findings aside</h3>
     <p>
       <strong>{{ accept.findings.toLocaleString() }} findings across
       {{ accept.assets_without_baseline.toLocaleString() }} assets pre-date your first
@@ -39,7 +39,7 @@ async function capture() {
     </p>
 
     <template v-if="!confirming">
-      <button class="btn primary block" @click="confirming = true">
+      <button class="btn block" @click="confirming = true">
         Set a baseline
       </button>
       <p class="fine">
@@ -75,6 +75,7 @@ async function capture() {
 <style scoped>
 .offer { border: 1px solid var(--rule); border-radius: 9px;
          background: var(--surface); padding: .85rem .9rem; }
+.offer h3 { margin: 0; font-size: .87rem; font-weight: 640; }
 .offer p { margin: .5rem 0 .6rem; font-size: .8rem; line-height: 1.5; color: var(--ink-2); }
 .offer p strong { color: var(--ink); font-weight: 600; }
 .fine { margin: .5rem 0 0 !important; font-size: .71rem; color: var(--ink-muted); }
