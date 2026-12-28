@@ -15,26 +15,97 @@ remediation while keeping a human in control of every change.
 | [Web UI](docs/WEB_UI.md) | The Nuxt dashboard |
 | [Milestones](docs/MILESTONES.md) | What gets built when, and how each stage is proven |
 | [Security agent plan](docs/SECURITY_AGENT_PLAN.md) | How Athena grows to identify, mitigate and resolve threats |
+| [Fleet view plan](docs/FLEET_VIEW_PLAN.md) | How one core observes every node |
+| [Reporting](docs/REPORTING.md) | Regulatory timers, incident drafts and VEX exports |
+| [Host agent](deploy/node/README.md) | Installing `athena-node` on Linux and macOS |
+| [Decisions](docs/decisions/) | Why the main technical choices were made |
 | [Research, Nov 2026](docs/RESEARCH_2026-11.md) | Security tooling released 27 Oct to 27 Nov 2026 that the plan builds on |
+
+## Features
+
+### Identify
+
+- **Hosts:** a Go agent for Linux and macOS reports packages, processes, services, listening
+  ports, sign-in events, binary build IDs and changes to watched files. Container inventory is
+  Linux only.
+- **Code and images:** repository manifests and lock files, Syft SBOMs, and container image
+  layers.
+- **Scanning:** Gitleaks for secrets, Trivy for misconfigurations, YARA-X for malicious files,
+  and checks for Python start-up hooks, malicious packages and tampered CI workflows.
+- **AI assets:** MCP servers and agent configurations, with risky ones raised as findings.
+- **Cloud posture:** Prowler scans of AWS and Azure accounts with read-only credentials.
+- **Intelligence:** OSV, NVD, CISA KEV and Vulnrichment, EPSS, vendor CSAF advisories with hash
+  and signature checks, and end-of-life dates. Threat indicators come from MISP, OpenCTI and
+  CISA STIX.
+
+### Investigate and prioritise
+
+- **Grounded verdicts:** a bounded model loop with read-only tools decides whether a finding
+  applies here, and must cite its evidence. It can request more evidence from a host, from a
+  fixed list of queries.
+- **Local by default:** with `ATHENA_AI_MODE=local_only`, prompts go only to a local model.
+  Untrusted text is screened for prompt injection, and calls are budgeted and logged.
+- **Unknown is not clean:** missing or failed sources never clear a finding.
+- **Explainable risk:** fixed-formula scoring, SSVC decisions and remediation deadlines, plus
+  optional Go reachability analysis.
+- **Compromise assessment:** a malicious package opens a check of whether its code ran and what
+  it could reach.
+
+### Fix, with approval
+
+- **Pull requests:** Athena prepares npm, pip and Go upgrades in a sandbox, runs the tests, and
+  opens a pull request on GitHub or GitLab.
+- **Host actions (Linux):** block an address, stop a service, isolate a container or pin a
+  package.
+- **Credentials:** validate, revoke or rotate GitHub, GitLab, Slack and AWS credentials.
+- **Runtime policies:** Tetragon policies run in observe mode before they can enforce.
+- **Playbooks:** CACAO 2.0 playbooks for malicious packages and exploited vulnerabilities. Their
+  actions go through the same approval.
+- **Human control:** nothing changes a system until a person approves that exact change with a
+  passkey. Requesters cannot approve their own changes. Changes are verified afterwards, and
+  reversible ones can be rolled back. A kill switch halts all actions.
+
+### Detect
+
+- **Telemetry:** Tetragon, Falco, Suricata, Zeek and osquery events, normalised to OCSF.
+- **Detection:** Sigma rules, indicator matching and automatic grouping into incidents.
+- **Self-watch:** baselines of Athena's own agents raise an alert when their behaviour drifts.
+
+### Operate and report
+
+- **Fleet view:** one dashboard shows whether every host is reporting and its data is complete,
+  with offline alerts and Prometheus metrics.
+- **Notifications:** Slack, Telegram, email, signed webhooks, Jira and ServiceNow.
+- **Exports:** CycloneDX SBOMs, OpenVEX, CSAF VEX and OCSF.
+- **Reporting:** close-out reports for findings, and optional CRA and NIS2 deadline timers with
+  drafts. This is workflow support, not legal advice.
+- **Security:** roles, TOTP, step-up authentication, sealed secrets, a tamper-evident audit log,
+  isolated scanner sandboxes, and separate signer and executor services.
 
 ## Status
 
-**About M3 complete, with slices of M4, M6 and M7.** Inventory, intel, correlation,
-risk scoring and grounded investigation are built, with suppression, exports and
-repository secret and misconfiguration scans; remediation (M4) is only a plan per
-finding class, and the approval loop (M5) is absent, so Athena cannot yet change
-anything. See [MILESTONES.md](docs/MILESTONES.md) and the
-[security agent plan](docs/SECURITY_AGENT_PLAN.md).
+All phases (0 to 5) of the [security agent plan](docs/SECURITY_AGENT_PLAN.md) are merged. The
+plan lists what is still open in each area. The main limits today:
+
+- **Releases:** no signed release has been published yet, so every install is a source build.
+- **Installers:** the host installers are tested in containers, not widely on real machines.
+- **Telemetry:** the host agent does not forward sensor output yet; something else must send it.
+- **Cloud:** scans are started by hand, GCP is not supported, and no live account has been
+  scanned.
+- **MCP scanning:** it needs an MCP Scanner image that you build and pin yourself.
+- **API only:** detection rules, indicators and some action forms have no dashboard page yet.
 
 ## Layout
 
 ```text
-core/       FastAPI app, workers, scheduler, queue, audit chain, crypto
+core/       FastAPI app, workers, scheduler, signer, sandbox runner, audit chain, crypto
+            core/evals/ holds the ground-truth corpus and the adversarial evals
 executor/   the privileged executor — separate image, separate DB role, no LLM client
+node/       Go host agent (athena-node) and its privileged Linux helper (athena-helper)
 web/        Nuxt 4 dashboard with a Nitro BFF
-deploy/     compose stack and the SSH deployment script
-evals/      ground-truth corpus and the vulnerable fixture estate
-docs/       PRD, technical design, UI spec, milestones
+deploy/     compose stack, SSH deployment script, host installers, gateway examples
+            and the vulnerable fixture estate
+docs/       technical design, UI spec, milestones, security agent plan, decision records
 ```
 
 ## Run it locally
@@ -49,6 +120,16 @@ docker compose exec api athena bootstrap    # prints a single-use admin token
 Then open <http://127.0.0.1:8080> and create the admin account with that token.
 There are no default credentials.
 
+To watch a host, mint a single-use enrolment token and run the installer there:
+
+```bash
+docker compose exec api athena node-token    # valid for 15 minutes
+```
+
+The install commands for Linux and macOS are in
+[deploy/node/README.md](deploy/node/README.md). The macOS installer has not been widely
+tested on real Macs yet.
+
 ## Ports
 
 Every published port binds to `127.0.0.1` by default. Nothing is reachable off the
@@ -60,9 +141,9 @@ box unless you put something in front of it deliberately.
 | `8000` | `api` | FastAPI core. Published for diagnostics, not for browsers. | `ATHENA_API_PORT` / `ATHENA_API_BIND` |
 | `2375` | `docker-proxy` | Read-only Docker socket proxy, for image scanning. | `ATHENA_DOCKER_PROXY_PORT` / `ATHENA_DOCKER_PROXY_BIND` |
 
-Not published at all, and reachable only on the internal compose network: `db`
-(Postgres 5432), `worker`, `scheduler`, `executor`, and `egress-proxy` (3128, on
-the sandbox network).
+Not published at all, and reachable only on internal compose networks: `db`
+(Postgres 5432), `worker`, `scheduler`, `signer`, `sandbox-runner`, `executor`,
+`executor-egress`, and `egress-proxy` (3128, on the sandbox network).
 
 ### Putting a gateway in front
 
@@ -224,6 +305,23 @@ existing ones), builds images there, starts the stack, waits for health, and run
 ./deploy/deploy.sh logs api
 ```
 
+### Upgrading an existing deployment
+
+Stop every old service except the database before you deploy, so that none of them runs old
+code against the new database schema. That includes the API, signer and sandbox runner, which
+have their own database roles:
+
+```bash
+cd ~/athena/deploy    # on the deployment host
+docker compose stop $(docker compose ps --services | grep -vx db)
+docker compose ps     # only db should still be running
+```
+
+Back up the database now, while nothing writes to it. Then deploy: the `migrate` service applies
+the new migrations, and the other services start only after it has finished. Athena is
+unavailable in between. Do not use `docker compose down -v`: it deletes the database. A test database that ran an unmerged phase branch may have applied migrations in a
+different order; recreate it instead of upgrading it.
+
 > Back up `deploy/secrets/master_key` on the deployment host out of band. Without it
 > every stored secret is unrecoverable — including from a database backup.
 
@@ -231,9 +329,17 @@ existing ones), builds images there, starts the stack, waits for health, and run
 
 ```bash
 cd core
-pip install -e ".[dev]"
+pip install -e ".[dev]" -e ../executor
 pytest tests/test_boundaries.py tests/test_envelope.py    # no database needed
 ATHENA_TEST_DB_URL=postgresql+psycopg://... pytest         # full suite
+```
+
+The other parts have their own checks, which CI also runs:
+
+```bash
+(cd executor && pip install -e ".[dev]" && pytest)
+(cd node && go vet ./... && go test ./...)
+(cd web && npm ci && npm run build && npm test)
 ```
 
 ### Linting and formatting
