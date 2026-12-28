@@ -307,16 +307,19 @@ existing ones), builds images there, starts the stack, waits for health, and run
 
 ### Upgrading an existing deployment
 
-Stop the old background services before you deploy, so that none of them runs old code
-against the new database schema:
+Stop every old service except the database before you deploy, so that none of them runs old
+code against the new database schema. That includes the API, signer and sandbox runner, which
+have their own database roles:
 
 ```bash
 cd ~/athena/deploy    # on the deployment host
-docker compose stop worker scheduler executor
+docker compose stop $(docker compose ps --services | grep -vx db)
+docker compose ps     # only db should still be running
 ```
 
-Back up the database first. The `migrate` service applies the new migrations when the stack
-starts. A test database that ran an unmerged phase branch may have applied migrations in a
+Back up the database now, while nothing writes to it. Then deploy: the `migrate` service applies
+the new migrations, and the other services start only after it has finished. Athena is
+unavailable in between. Do not use `docker compose down -v`: it deletes the database. A test database that ran an unmerged phase branch may have applied migrations in a
 different order; recreate it instead of upgrading it.
 
 > Back up `deploy/secrets/master_key` on the deployment host out of band. Without it
