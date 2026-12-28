@@ -75,7 +75,7 @@ def scan_yara(
         found = yarax.parse(result.stdout, result.stderr, target=target, rules=rules)
         tree = pathlib.Path(get_settings().work_dir) / target
         matched = found.observations
-        found.observations = [o for o in matched if not yarax.is_own_rule_file(tree / o.path)]
+        found.observations = [o for o in matched if not yarax.is_own_rule_file(tree, o.path)]
         stats.update(
             files_matched=found.files_matched,
             own_rule_matches=len(matched) - len(found.observations),

@@ -414,6 +414,28 @@ def test_only_an_exact_copy_of_a_shipped_rule_is_left_out(shared, fake_yara, wor
 
 
 @pytest.mark.usefixtures("engine")
+def test_a_reported_path_outside_the_tree_keeps_its_match(shared, fake_yara, work):
+    own = yarax.rule_files()[0].read_bytes()
+    outside = work / "other"
+    outside.mkdir()
+    (outside / "rule.yar").write_bytes(own)
+    tree = work / "c"
+    (tree / "app").mkdir(parents=True)
+    (tree / "app" / "rule.yar").write_bytes(own)
+    (tree / "linked").symlink_to(outside)
+    escapes = {"../other/rule.yar", "app/../../other/rule.yar", "linked/rule.yar"}
+    fake_yara["stdout"] = "\n".join(_match("c", path) for path in (*escapes, "app/rule.yar"))
+    asset = _asset(shared, "image")
+    content_scans.scan_yara(str(asset.id), "c", stats={})
+
+    assert {f.path for f in _findings(shared, asset, "malicious_package")} == escapes
+    for path in (*escapes, str(outside / "rule.yar"), "", ".", "app", "app/\0", "app//rule.yar"):
+        assert not yarax.is_own_rule_file(tree, path), path
+    (work / "alias").symlink_to(tree)
+    assert not yarax.is_own_rule_file(work / "alias", "app/rule.yar")
+
+
+@pytest.mark.usefixtures("engine")
 def test_a_failed_image_scan_waits_a_day_before_the_next_try(session, monkeypatch):
     queued = []
     monkeypatch.setattr("athena.queue.enqueue", lambda _s, **job: queued.append(job["key"]))
