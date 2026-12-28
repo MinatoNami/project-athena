@@ -15,6 +15,10 @@ _stop = threading.Event()
 
 LOCK_ID = 0x4154_4845
 
+# time.monotonic counts from boot, so 0 would hold an hourly task until the machine had been up an
+# hour, and a daily one for a day.
+NEVER = float("-inf")
+
 HOUR = 3600
 DAY = 24 * HOUR
 
@@ -87,7 +91,7 @@ def _acquire_leadership(session) -> bool:
 
 
 def _sweep_nodes(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("node-sweep", 0) < NODE_SWEEP_INTERVAL:
+    if now - last_run.get("node-sweep", NEVER) < NODE_SWEEP_INTERVAL:
         return
     last_run["node-sweep"] = now
 
@@ -100,7 +104,7 @@ def _sweep_nodes(session, last_run: dict[str, float], now: float) -> None:
 
 
 def _sweep_node_status(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("node-status-sweep", 0) < NODE_STATUS_SWEEP_INTERVAL:
+    if now - last_run.get("node-status-sweep", NEVER) < NODE_STATUS_SWEEP_INTERVAL:
         return
     last_run["node-status-sweep"] = now
 
@@ -112,7 +116,7 @@ def _sweep_node_status(session, last_run: dict[str, float], now: float) -> None:
 
 
 def _sweep_correlation(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("correlate-assets", 0) < CORRELATION_SWEEP_INTERVAL:
+    if now - last_run.get("correlate-assets", NEVER) < CORRELATION_SWEEP_INTERVAL:
         return
     last_run["correlate-assets"] = now
 
@@ -141,7 +145,7 @@ def _sweep_correlation(session, last_run: dict[str, float], now: float) -> None:
 
 
 def _sweep_triage(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("triage-sweep", 0) < TRIAGE_SWEEP_INTERVAL:
+    if now - last_run.get("triage-sweep", NEVER) < TRIAGE_SWEEP_INTERVAL:
         return
     last_run["triage-sweep"] = now
 
@@ -225,7 +229,7 @@ def _sweep_triage(session, last_run: dict[str, float], now: float) -> None:
 
 
 def _sweep_images(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("image-sweep", 0) < IMAGE_SWEEP_INTERVAL:
+    if now - last_run.get("image-sweep", NEVER) < IMAGE_SWEEP_INTERVAL:
         return
     last_run["image-sweep"] = now
 
@@ -239,6 +243,10 @@ def _sweep_images(session, last_run: dict[str, float], now: float) -> None:
             " WHERE kind = 'image' AND tombstoned_at IS NULL "
             "   AND (last_inventoried_at IS NULL "
             "        OR last_inventoried_at < now() - interval '7 days') "
+            # A failed scan leaves the image due. Reading a large one takes minutes, so wait a day.
+            "   AND NOT EXISTS (SELECT 1 FROM scan_run r WHERE r.asset_id = asset.id "
+            "        AND r.kind = 'image' AND r.status IN ('failed', 'timeout') "
+            "        AND r.started_at > now() - interval '1 day') "
             " ORDER BY last_inventoried_at NULLS FIRST LIMIT 20"
         )
     ).all()
@@ -255,7 +263,7 @@ def _sweep_images(session, last_run: dict[str, float], now: float) -> None:
 
 
 def _sweep_compromise_assessments(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("compromise-sweep", 0) < COMPROMISE_SWEEP_INTERVAL:
+    if now - last_run.get("compromise-sweep", NEVER) < COMPROMISE_SWEEP_INTERVAL:
         return
     last_run["compromise-sweep"] = now
 
@@ -276,7 +284,7 @@ def _sweep_compromise_assessments(session, last_run: dict[str, float], now: floa
 
 
 def _sweep_nonces(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("nonce-sweep", 0) < NONCE_SWEEP_INTERVAL:
+    if now - last_run.get("nonce-sweep", NEVER) < NONCE_SWEEP_INTERVAL:
         return
     last_run["nonce-sweep"] = now
 
@@ -288,7 +296,7 @@ def _sweep_nonces(session, last_run: dict[str, float], now: float) -> None:
 
 
 def _sweep_idempotency_keys(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("idempotency-sweep", 0) < IDEMPOTENCY_SWEEP_INTERVAL:
+    if now - last_run.get("idempotency-sweep", NEVER) < IDEMPOTENCY_SWEEP_INTERVAL:
         return
     last_run["idempotency-sweep"] = now
 
@@ -311,7 +319,7 @@ def _reconcile_changes_once(session, last_run: dict[str, float]) -> None:
 
 
 def _sweep_changes(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("change-sweep", 0) < CHANGE_SWEEP_INTERVAL:
+    if now - last_run.get("change-sweep", NEVER) < CHANGE_SWEEP_INTERVAL:
         return
     last_run["change-sweep"] = now
 
@@ -325,7 +333,7 @@ def _sweep_changes(session, last_run: dict[str, float], now: float) -> None:
 
 
 def _sweep_playbooks(session, last_run: dict[str, float], now: float) -> None:
-    if now - last_run.get("playbook-sweep", 0) < PLAYBOOK_SWEEP_INTERVAL:
+    if now - last_run.get("playbook-sweep", NEVER) < PLAYBOOK_SWEEP_INTERVAL:
         return
     last_run["playbook-sweep"] = now
 
@@ -372,7 +380,7 @@ def run() -> None:
                 for name, interval, kind, payload in (
                     *SCHEDULE, *csaf_schedule(), *indicator_schedule()
                 ):
-                    if now - last_run.get(name, 0) < interval:
+                    if now - last_run.get(name, NEVER) < interval:
                         continue
                     last_run[name] = now
                     bucket = int(datetime.now(UTC).timestamp() // interval)

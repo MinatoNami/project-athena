@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import tarfile
 import types
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -15,7 +17,7 @@ from athena.db.models import Asset, CodeFinding, ScanRun
 from athena.scanners import image_identity, layer_extract, layers, yarax
 from athena.scanners.image_identity import LocalImage
 from athena.scanners.sandbox import NO_NETWORK, SandboxError, SandboxResult
-from athena.workers import content_scans, image, repository
+from athena.workers import content_scans, image, repository, scheduler
 
 MALICIOUS = b"import base64; exec(base64.b64decode('cHJpbnQoMSk='))\n"
 REFERENCE = "ghcr.io/acme/api:1.0"
@@ -390,3 +392,47 @@ def test_the_agent_framework_hook_inside_an_image_is_a_malicious_package(
     ).scalar_one()
     assert stored.kind == "malicious_package" and stored.class_uid == 2004
     assert stored.detail["indicator"]["version"] == "1.26.2"
+
+
+@pytest.mark.usefixtures("engine")
+def test_only_an_exact_copy_of_a_shipped_rule_is_left_out(shared, fake_yara, work):
+    own = yarax.rule_files()[0]
+    tree = work / "c" / "app"
+    tree.mkdir(parents=True)
+    (tree / "rule.yar").write_bytes(own.read_bytes())
+    (tree / "edited.yar").write_bytes(own.read_bytes() + b"\n")
+    (tree / "link.yar").symlink_to(own)
+    fake_yara["stdout"] = "\n".join(
+        _match("c", f"app/{name}.yar") for name in ("rule", "edited", "link")
+    )
+    asset = _asset(shared, "image")
+    content_scans.scan_yara(str(asset.id), "c", stats={})
+
+    paths = {f.path for f in _findings(shared, asset, "malicious_package")}
+    assert paths == {"app/edited.yar", "app/link.yar"}
+    assert _run(shared, asset, "malicious_package").stats["own_rule_matches"] == 1
+
+
+@pytest.mark.usefixtures("engine")
+def test_a_failed_image_scan_waits_a_day_before_the_next_try(session, monkeypatch):
+    queued = []
+    monkeypatch.setattr("athena.queue.enqueue", lambda _s, **job: queued.append(job["key"]))
+    fresh, failed, old = (_asset(session, "image") for _ in range(3))
+    for asset, hours in ((failed, 1), (old, 25)):
+        session.add(ScanRun(
+            asset_id=asset.id, kind="image", tool="syft", status="failed",
+            started_at=datetime.now(UTC) - timedelta(hours=hours),
+        ))
+    session.flush()
+
+    scheduler._sweep_images(session, {}, 10.0)
+
+    ours = {str(a.id) for a in (fresh, failed, old)}
+    assert ours & set(queued) == {str(fresh.id), str(old.id)}
+
+
+def test_a_sweep_does_not_wait_for_the_machine_to_have_been_up_long():
+    assert 10.0 - {}.get("intel-epss", scheduler.NEVER) >= scheduler.DAY
+    assert ", 0)" not in "".join(
+        line for line in inspect.getsource(scheduler).splitlines() if "last_run.get" in line
+    )

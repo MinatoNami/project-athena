@@ -60,6 +60,19 @@ def rule_files(rules_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
     return sorted((rules_dir or RULES_DIR).glob("*.yar"))
 
 
+def is_own_rule_file(path: pathlib.Path) -> bool:
+    """Whether this is a byte-for-byte copy of a rule shipped here, which always matches itself."""
+    rules = [rule.read_bytes() for rule in rule_files()]
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        if path.stat().st_size not in {len(rule) for rule in rules}:
+            return False
+        return path.read_bytes() in rules
+    except OSError:
+        return False
+
+
 def rules_sha256(rules_dir: pathlib.Path | None = None) -> str:
     digest = hashlib.sha256()
     for path in rule_files(rules_dir):
