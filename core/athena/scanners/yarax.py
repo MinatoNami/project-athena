@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -58,6 +59,35 @@ class CompileFailed(RuntimeError):
 
 def rule_files(rules_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
     return sorted((rules_dir or RULES_DIR).glob("*.yar"))
+
+
+def is_own_rule_file(tree: pathlib.Path, relative: str) -> bool:
+    """Whether this is a byte-for-byte copy of a rule shipped here, which always matches itself.
+
+    The path comes from a scanner that read untrusted files, so it is opened one component at a
+    time below `tree` and never through a link. Any path that cannot be is not ours.
+    """
+    parts = relative.split("/")
+    if any(part in ("", ".", "..") or "\0" in part for part in parts):
+        return False
+    rules = [rule.read_bytes() for rule in rule_files()]
+    inside = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    held: list[int] = []
+    try:
+        held.append(os.open(tree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+        for part in parts[:-1]:
+            held.append(os.open(part, inside | os.O_DIRECTORY, dir_fd=held[-1]))
+        held.append(os.open(parts[-1], inside, dir_fd=held[-1]))
+        found = os.fstat(held[-1])
+        if not stat.S_ISREG(found.st_mode) or found.st_size not in {len(r) for r in rules}:
+            return False
+        with os.fdopen(held.pop(), "rb") as file:
+            return file.read(found.st_size + 1) in rules
+    except (OSError, ValueError):
+        return False
+    finally:
+        for descriptor in held:
+            os.close(descriptor)
 
 
 def rules_sha256(rules_dir: pathlib.Path | None = None) -> str:

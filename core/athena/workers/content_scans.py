@@ -6,6 +6,7 @@ from typing import Any
 import structlog
 
 from athena.codefindings import record_code_scan
+from athena.config import get_settings
 from athena.db.base import session_scope
 from athena.db.models import Asset
 from athena.queue import UNCLAIMED, Claim, publish
@@ -72,8 +73,12 @@ def scan_yara(
         stats.update(rules_sha256=rules.rules_sha256, recompiled=rules.compiled_now)
         result = yarax.scan(target, rules=rules)
         found = yarax.parse(result.stdout, result.stderr, target=target, rules=rules)
+        tree = pathlib.Path(get_settings().work_dir) / target
+        matched = found.observations
+        found.observations = [o for o in matched if not yarax.is_own_rule_file(tree, o.path)]
         stats.update(
             files_matched=found.files_matched,
+            own_rule_matches=len(matched) - len(found.observations),
             scan_errors=found.error_count,
             error_sample=found.errors[:5],
             unreadable_lines=found.unreadable_lines,
