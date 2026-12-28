@@ -431,8 +431,14 @@ function instanceLines(g: any) {
             @keydown.enter.prevent="expanded = expanded === g.group_key ? null : g.group_key"
             @keydown.space.prevent="expanded = expanded === g.group_key ? null : g.group_key"
           >
-            <SeverityChip v-if="g.worst_band" :severity="g.worst_band" :kev="g.kev" />
-            <UnassessedChip v-else :kev="g.kev" :score="g.cvss_score" :severity="g.severity" />
+            <span class="bandcell">
+              <SeverityChip v-if="g.assessed_band" :severity="g.assessed_band" :kev="g.kev" />
+              <UnassessedChip
+                v-if="!g.assessed_band || g.investigated_count < g.instance_count"
+                :kev="g.kev && !g.assessed_band" :score="g.cvss_score" :severity="g.severity"
+                :count="g.investigated_count ? g.instance_count - g.investigated_count : undefined"
+              />
+            </span>
             <span class="idcell">
               <code class="cve">{{ g.vulnerability_id }}</code>
               <span v-if="g.malicious" class="tag bad strong caps">malware</span>
@@ -491,7 +497,7 @@ function instanceLines(g: any) {
                   </td>
                   <td class="assess">
                     <template v-if="line.first.investigated">
-                      <SeverityChip :severity="line.first.risk_band" />
+                      <SeverityChip v-if="line.first.risk_band" :severity="line.first.risk_band" />
                       <span class="muted mono tnum"> {{ line.first.risk_score }}/100</span>
                     </template>
                     <template v-else-if="line.first.triage_disposition === 'deprioritise'">
@@ -532,6 +538,7 @@ function instanceLines(g: any) {
 </template>
 
 <style scoped>
+.bandcell { display: flex; flex-direction: column; align-items: flex-start; gap: .25rem; min-width: 0; }
 .idcell { display: flex; flex-direction: column; align-items: flex-start; gap: .15rem; min-width: 0; }
 .due { white-space: nowrap; font-size: .76rem; color: var(--ink-2); }
 .statstrip {

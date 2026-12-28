@@ -198,7 +198,7 @@ const tabs = [
         <div class="headmain">
           <div class="titleline">
             <SeverityChip
-              v-if="data.risk_band" :severity="data.risk_band" :kev="data.vulnerability.kev"
+              v-if="data.risk_band && !data.not_yet_investigated" :severity="data.risk_band" :kev="data.vulnerability.kev"
             />
             <span v-else class="unassessed">
               unassessed
