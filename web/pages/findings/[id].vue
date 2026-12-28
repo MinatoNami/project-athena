@@ -17,7 +17,14 @@ const tab = ref<Tab>(
     ?? (data.value?.vulnerability?.malicious ? 'fix'
       : data.value?.not_yet_investigated ? 'priority' : 'verdict'),
 )
-const technical = computed(() => !!details.value || !!route.query.tab)
+// A link to a tab opens the technical view too, so leaving that view has to drop the tab.
+const technical = computed({
+  get: () => !!details.value || !!route.query.tab,
+  set: (on) => {
+    details.value = on
+    if (!on && route.query.tab) navigateTo({ query: { ...route.query, tab: undefined } }, { replace: true })
+  },
+})
 watch(tab, t => navigateTo({ query: { ...route.query, tab: t } }, { replace: true }))
 
 useHead({ title: () => data.value?.vulnerability?.id ?? 'Problem' })
@@ -200,7 +207,8 @@ const tabs = [
         <div class="headmain">
           <div class="titleline">
             <SeverityChip
-              v-if="technical && data.risk_band" :severity="data.risk_band" :kev="data.vulnerability.kev"
+              v-if="technical && data.risk_band && !data.not_yet_investigated"
+              :severity="data.risk_band" :kev="data.vulnerability.kev"
             />
             <span v-else-if="technical" class="unassessed">
               unassessed
@@ -250,7 +258,7 @@ const tabs = [
 
         <div class="headside">
           <div class="headacts">
-            <DetailsToggle v-if="!route.query.tab || details" />
+            <DetailsToggle v-model="technical" />
             <button v-if="!suppression?.active" class="btn" @click="suppressing = true">
               Stop showing this…
             </button>

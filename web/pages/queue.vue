@@ -273,7 +273,7 @@ const hiddenLowerPriority = computed(() =>
             @keydown.enter.prevent="open = open === i.finding_id ? null : i.finding_id"
             @keydown.space.prevent="open = open === i.finding_id ? null : i.finding_id"
           >
-            <SeverityChip v-if="i.investigated" :severity="i.risk_band" :kev="i.group.kev" />
+            <SeverityChip v-if="i.investigated && i.risk_band" :severity="i.risk_band" :kev="i.group.kev" />
             <UnassessedChip
               v-else :kev="i.group.kev" :score="i.group.cvss_score" :severity="i.group.severity"
             />

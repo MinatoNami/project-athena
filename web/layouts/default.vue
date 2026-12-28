@@ -2,14 +2,16 @@
 const { data: me } = await useMe()
 const route = useRoute()
 
+// The simple list always holds problems without an update, so its count does too.
+const details = useDetails()
 const { data: nav } = await useAsyncData('shell-nav', async () => {
   const [findings, coverage, audit] = await Promise.all([
-    api<any>('findings?limit=1').catch(() => null),
+    api<any>(`findings?limit=1${details.value ? '' : '&include_no_fix=true'}`).catch(() => null),
     api<any>('coverage').catch(() => null),
     api<{ intact: boolean }>('audit/verify').catch(() => null),
   ])
   return { findings, coverage, audit }
-})
+}, { watch: [details] })
 
 const { data: intel } = await useAsyncData('shell-intel', () =>
   api<any>('intel/sources').catch(() => null),

@@ -1,12 +1,16 @@
 <script setup lang="ts">
-const props = defineProps<{ kev?: boolean; score?: number | null; severity?: string | null }>()
+const props = defineProps<{
+  kev?: boolean; score?: number | null; severity?: string | null
+  /** How many are not assessed, when others in the same group are. */
+  count?: number
+}>()
 const published = computed(() => publishedSeverity(props.score, props.severity))
 </script>
 
 <template>
   <span class="unassessed">
     <span class="state">
-      not assessed
+      <template v-if="count">{{ count }} </template>not assessed
       <span v-if="kev" class="kevflag" title="CISA Known Exploited Vulnerabilities catalogue">KEV</span>
     </span>
     <span v-if="published" class="published">

@@ -49,6 +49,7 @@ test('an entry is current on its own pages only', () => {
 
 test('the plain view orders by the rating it shows, and only when sorting by seriousness', () => {
   const view = parseFindingsQuery({})
-  assert.equal(findingsApiParams(view, true), 'limit=50&sort=level')
-  assert.equal(findingsApiParams({ ...view, sort: 'recent' }, true), 'limit=50&sort=recent')
+  assert.equal(findingsApiParams(view, true), 'limit=50&sort=level&include_no_fix=true')
+  assert.equal(findingsApiParams({ ...view, sort: 'recent' }, true), 'limit=50&sort=recent&include_no_fix=true')
+  assert.equal(findingsApiParams(view), 'limit=50&sort=risk')
 })

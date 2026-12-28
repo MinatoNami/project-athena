@@ -205,6 +205,8 @@ _AGG = (
     func.max(_LEVEL).label("level_rank"),
     func.max(Finding.risk_score).label("worst_score"),
     func.count().label("instance_count"),
+    func.max(case((Finding.investigation_id.is_not(None), _BAND_RANK), else_=-1))
+    .label("assessed_rank"),
     func.count(Finding.investigation_id).label("investigated_count"),
     func.count(Finding.fixed_version).label("fixed_count"),
     func.max(func.cast(Vulnerability.kev, Integer)).label("kev"),
@@ -459,7 +461,7 @@ def _hydrate(
         by_group.setdefault(finding.group_key, []).append(
             {
                 "finding_id": str(finding.id),
-                "investigated": finding.risk_band is not None,
+                "investigated": finding.investigation_id is not None,
                 "risk_band": finding.risk_band,
                 "risk_score": finding.risk_score,
                 "confidence": finding.confidence,
@@ -508,6 +510,8 @@ def _hydrate(
                 "kev_ransomware": bool(vulnerability.kev_ransomware) if vulnerability else False,
                 "published_at": row.published_at,
                 "worst_band": band_of.get(row.worst_rank),
+                # Baseline scoring sets a band too, so only this one was earned by looking.
+                "assessed_band": band_of.get(row.assessed_rank),
                 "worst_score": row.worst_score,
                 "level": LEVELS[row.level_rank],
                 "instance_count": row.instance_count,

@@ -7,16 +7,32 @@ from datetime import UTC, datetime, timedelta
 from functools import cmp_to_key
 from typing import Any
 
-from sqlalchemy import Integer, and_, case, exists, func, or_, select, tuple_
+from sqlalchemy import (
+    ARRAY,
+    Integer,
+    String,
+    Text,
+    and_,
+    case,
+    cast,
+    column,
+    exists,
+    func,
+    or_,
+    select,
+    tuple_,
+)
 from sqlalchemy.orm import Session
 
 from athena.db.models import (
     VULNERABILITY,
+    AffectedRange,
     Asset,
     AssetComponent,
     Component,
     Finding,
     IntelSource,
+    Job,
     Vulnerability,
 )
 from athena.findings.query import (
@@ -28,12 +44,17 @@ from athena.findings.query import (
     _suppressed_exists,
 )
 from athena.intel.authority import is_distro_ecosystem
+from athena.intel.nvd import CPE_ECOSYSTEM, cpe_package
 from athena.intel.osv import DISTRO_OF, ECOSYSTEM_MAP
 from athena.versions.compare import UncomparableVersions, UnknownEcosystem, compare
 
 STATUSES = ("needs_update", "no_fix", "set_aside", "clear", "not_checked")
 DEFAULT_PROGRAMS = 50
 HISTORY_DAYS = 14
+# An advisory is stamped before its transaction commits, so a device matched right after the stamp
+# may not have seen it.
+SETTLE = timedelta(minutes=1)
+NOT_YET = datetime(9999, 1, 1, tzinfo=UTC)
 
 
 def _covered(session: Session) -> tuple[set[str], set[tuple[str, str]]]:
@@ -65,6 +86,10 @@ def _highest(ecosystem: str, versions: set[str]) -> str | None:
 def _problems(session: Session) -> dict[tuple[str, str], list[Any]]:
     everything = FindingQuery(include_no_fix=True, include_suppressed=True, include_baseline=True)
     shown = and_(~_suppressed_exists(), _is_new())
+
+    def worst(value: Any) -> Any:
+        return func.coalesce(func.max(value).filter(shown), 0)
+
     rows = session.execute(
         _base(everything)
         .where(Asset.tombstoned_at.is_(None))
@@ -73,11 +98,12 @@ def _problems(session: Session) -> dict[tuple[str, str], list[Any]]:
             Component.ecosystem,
             Component.name,
             Finding.group_key,
-            func.max(_LEVEL).label("level"),
-            func.max(func.cast(Vulnerability.kev, Integer)).label("kev"),
-            func.max(func.cast(Vulnerability.malicious, Integer)).label("malicious"),
-            func.max(case((shown, 1), else_=0)).label("shown"),
-            func.array_agg(func.distinct(Finding.fixed_version)).label("fixes"),
+            worst(_LEVEL).label("level"),
+            worst(func.cast(Vulnerability.kev, Integer)).label("kev"),
+            worst(func.cast(Vulnerability.malicious, Integer)).label("malicious"),
+            func.count().filter(shown).label("shown"),
+            func.count().filter(shown, Finding.fixed_version.is_(None)).label("unfixed"),
+            func.array_agg(func.distinct(Finding.fixed_version)).filter(shown).label("fixes"),
         )
         .group_by(Component.ecosystem, Component.name, Finding.group_key)
     ).all()
@@ -138,26 +164,106 @@ def _history(session: Session) -> dict[str, list[int]]:
     return out
 
 
+def _matched_at() -> Any:
+    """When each asset was last matched against every stored advisory, by a job that finished."""
+    asset_id = Job.payload["asset_id"].astext
+    return (
+        select(asset_id.label("asset_id"), func.max(Job.started_at).label("at"))
+        .where(Job.kind == "correlate.asset", Job.succeeded.is_(True))
+        .group_by(asset_id)
+        .subquery()
+    )
+
+
+def _unmatched_advisories(
+    session: Session, packages: set[tuple[str, str]], since: datetime
+) -> dict[tuple[str, str], datetime]:
+    """For each of these packages, when its newest advisory not yet matched by itself was stored.
+
+    Looks at advisories stored since then, and at any whose own matching job has not finished.
+    """
+    wanted = (
+        func.unnest(
+            cast([ecosystem for ecosystem, _ in packages], ARRAY(Text)),
+            cast([package for _, package in packages], ARRAY(Text)),
+        )
+        .table_valued(column("ecosystem", Text), column("package", Text), name="wanted")
+        .render_derived()
+    )
+    stored_at = func.coalesce(Vulnerability.revised_at, Vulnerability.first_ingested_at)
+    advisory = Job.payload["vulnerability_id"].astext
+    done = (
+        select(advisory.label("id"), func.max(Job.started_at).label("at"))
+        .where(
+            Job.kind == "correlate.advisory", Job.succeeded.is_(True), Job.started_at >= since
+        )
+        .group_by(advisory)
+        .subquery()
+    )
+    waiting = Vulnerability.id.in_(
+        select(advisory).where(Job.kind == "correlate.advisory", Job.finished_at.is_(None))
+    )
+    rows = session.execute(
+        select(wanted.c.ecosystem, wanted.c.package, func.max(stored_at), func.bool_or(waiting))
+        .join(
+            AffectedRange,
+            and_(
+                AffectedRange.ecosystem == wanted.c.ecosystem,
+                AffectedRange.package == wanted.c.package,
+            ),
+        )
+        .join(Vulnerability, Vulnerability.id == AffectedRange.vulnerability_id)
+        .outerjoin(done, done.c.id == Vulnerability.id)
+        .where(
+            Vulnerability.withdrawn_at.is_(None),
+            or_(
+                and_(stored_at >= since, or_(done.c.at.is_(None), done.c.at < stored_at)),
+                waiting,
+            ),
+        )
+        .group_by(wanted.c.ecosystem, wanted.c.package)
+    )
+    return {(row[0], row[1]): NOT_YET if row[3] else row[2] for row in rows}
+
+
 def software(session: Session, *, limit: int = DEFAULT_PROGRAMS) -> dict[str, Any]:
     languages, distros = _covered(session)
     distro = Asset.attributes["distro"].astext
     release = Asset.attributes["distro_release"].astext
+    matched = _matched_at()
     checked: dict[tuple[str, str], bool] = {}
-    for ecosystem, name, on, known_release in session.execute(
+    installed = session.execute(
         select(
             Component.ecosystem, Component.name, func.lower(distro),
             func.bool_and(release.is_not(None)),
+            # Null for an asset never matched, which must not disappear from the answer.
+            func.bool_and(func.coalesce(matched.c.at >= AssetComponent.observed_at, False)),
+            func.min(matched.c.at),
+            func.array_agg(func.distinct(Component.cpe)),
         )
         .join(AssetComponent, AssetComponent.component_id == Component.id)
         .join(Asset, Asset.id == AssetComponent.asset_id)
+        .outerjoin(matched, matched.c.asset_id == cast(Asset.id, String))
         .where(Asset.tombstoned_at.is_(None))
         .group_by(Component.ecosystem, Component.name, func.lower(distro))
-    ):
-        covered = (
+    ).all()
+    oldest = min((row[5] for row in installed if row[4]), default=None)
+    about = {(row[0], row[1]): [(row[0], row[1])] for row in installed}
+    for row in installed:
+        about[row[0], row[1]] += [(CPE_ECOSYSTEM, p) for c in row[6] if (p := cpe_package(c))]
+    packages = {key for keys in about.values() for key in keys}
+    unmatched = _unmatched_advisories(session, packages, oldest - SETTLE) if oldest else {}
+    for ecosystem, name, on, known_release, after_inventory, matched_at, _ in installed:
+        covered = after_inventory and (
             bool(known_release) and (ecosystem, on) in distros
             if is_distro_ecosystem(ecosystem)
             else ecosystem in languages
         )
+        if covered and unmatched:
+            covered = all(
+                k not in unmatched or unmatched[k] + SETTLE <= matched_at
+                for k in about[ecosystem, name]
+            )
         key = (ecosystem, name)
         # Unchecked on one device is unchecked: the other device's answer does not cover it.
         checked[key] = checked.get(key, True) and covered
@@ -198,7 +304,7 @@ def software(session: Session, *, limit: int = DEFAULT_PROGRAMS) -> dict[str, An
             "problems": len(rows),
             "levels": by_level,
             "known_exploited": sum(1 for r in rows if r.kev),
-            "without_fix": sum(1 for f in fixes if not f),
+            "without_fix": sum(1 for r in rows if r.unfixed),
             # A distribution's fixed version depends on its release, so no single one is right.
             "update_to": (
                 None

@@ -68,7 +68,7 @@ async function copy() {
           </span>
         </li>
       </ol>
-      <NuxtLink v-if="!open" :to="{ path: '/findings', query: { program: programKey(program) } }">
+      <NuxtLink v-if="!open" :to="programProblems(program)">
         See {{ program.problems === 1 ? 'the problem' : `all ${program.problems} problems` }}
       </NuxtLink>
     </div>

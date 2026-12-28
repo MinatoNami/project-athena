@@ -6,16 +6,20 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from athena.db.models import (
+    AffectedRange,
     Asset,
     AssetComponent,
     Component,
     Finding,
     IntelSource,
+    Job,
     ScanRun,
+    Suppression,
     Vulnerability,
 )
 from athena.findings import FindingQuery, query_findings
 from athena.findings.software import software
+from athena.intel.nvd import CPE_ECOSYSTEM, cpe_package
 
 pytestmark = pytest.mark.usefixtures("engine")
 
@@ -61,6 +65,33 @@ def _install(session, asset, ecosystem, name, version="1.0.0"):
     ))
     session.flush()
     return component
+
+
+def _job(session, kind, payload, *, at=None, succeeded=True):
+    """A job that ran at `at`, or one still waiting when `succeeded` is None."""
+    at = at or datetime.now(UTC) + timedelta(minutes=5)
+    session.add(Job(
+        kind=kind, key=f"sw-{uuid.uuid4()}", payload=payload, succeeded=succeeded,
+        started_at=None if succeeded is None else at,
+        finished_at=None if succeeded is None else at,
+    ))
+    session.flush()
+
+
+def _match(session, *assets, **how):
+    for asset in assets:
+        _job(session, "correlate.asset", {"asset_id": str(asset.id)}, **how)
+
+
+def _advisory(session, cve, name, *, stored, ecosystem="pypi", withdrawn=None):
+    session.add(Vulnerability(
+        id=cve, content_hash=cve, first_ingested_at=stored, withdrawn_at=withdrawn,
+    ))
+    session.flush()
+    session.add(AffectedRange(
+        vulnerability_id=cve, ecosystem=ecosystem, package=name, source="osv", authority=1,
+    ))
+    session.flush()
 
 
 def _problem(session, asset, component, cve, *, fix="2.0.0", cvss=7.5, kev=False,
@@ -111,6 +142,7 @@ def test_no_feed_for_a_kind_of_software_is_not_checked_rather_than_clear(session
     _install(session, mac, "npm", "sw-corepack")
     _install(session, mac, "brew", "sw-wget")
     _install(session, mac, "brew", "sw-jq")
+    _match(session, mac)
 
     out = software(session)
 
@@ -123,9 +155,12 @@ def test_no_feed_for_a_kind_of_software_is_not_checked_rather_than_clear(session
 
 def test_a_distribution_is_checked_only_by_its_own_feed_and_a_known_release(session):
     _feed(session, "osv:debian")
-    _install(session, _device(session, distro="debian", distro_release="12"), "deb", "sw-a")
-    _install(session, _device(session, distro="ubuntu", distro_release="24.04"), "deb", "sw-b")
-    _install(session, _device(session, distro="debian"), "deb", "sw-c")
+    known = _device(session, distro="debian", distro_release="12")
+    other = _device(session, distro="ubuntu", distro_release="24.04")
+    vague = _device(session, distro="debian")
+    for device, name in ((known, "sw-a"), (other, "sw-b"), (vague, "sw-c")):
+        _install(session, device, "deb", name)
+    _match(session, known, other, vague)
 
     counts = software(session)["counts"]
 
@@ -134,8 +169,11 @@ def test_a_distribution_is_checked_only_by_its_own_feed_and_a_known_release(sess
 
 def test_unchecked_on_one_device_is_not_clear(session):
     _feed(session, "osv:debian")
-    _install(session, _device(session, distro="debian", distro_release="12"), "deb", "sw-ssl")
-    _install(session, _device(session, distro="kali", distro_release="2026.1"), "deb", "sw-ssl")
+    debian = _device(session, distro="debian", distro_release="12")
+    kali = _device(session, distro="kali", distro_release="2026.1")
+    for device in (debian, kali):
+        _install(session, device, "deb", "sw-ssl")
+    _match(session, debian, kali)
 
     assert software(session)["counts"]["not_checked"] == 1
 
@@ -293,3 +331,94 @@ def test_a_baseline_band_does_not_replace_the_published_severity(session):
     first = query_findings(session, FindingQuery(sort="level", limit=1))
     rest = query_findings(session, FindingQuery(sort="level", limit=1, cursor=first.next_cursor))
     assert [g["group_key"] for g in rest.groups] == ["CVE-BASE-2"]
+
+
+def _status(session):
+    return next(status for status, n in software(session)["counts"].items() if n)
+
+
+def test_a_feed_alone_does_not_clear_what_was_never_matched(session):
+    _feed(session, "osv:pypi")
+    mac, server = _device(session), _device(session, "server")
+    for device in (mac, server):
+        _install(session, device, "pypi", "sw-six")
+    assert _status(session) == "not_checked"
+
+    _match(session, mac, server, succeeded=None)
+    _match(session, mac, server, succeeded=False)
+    _match(session, mac, server, at=datetime.now(UTC) - timedelta(hours=1))
+    assert _status(session) == "not_checked"
+
+    _match(session, mac)
+    assert _status(session) == "not_checked"
+    _match(session, server)
+    assert _status(session) == "clear"
+
+
+def test_a_new_advisory_must_be_matched_before_its_program_is_clear_again(session):
+    _feed(session, "osv:pypi")
+    mac = _device(session)
+    _install(session, mac, "pypi", "sw-six")
+    matched = datetime.now(UTC) + timedelta(hours=1)
+    _match(session, mac, at=matched)
+    stored = matched + timedelta(hours=1)
+    _advisory(session, "CVE-N-1", "sw-other", stored=stored)
+    _advisory(session, "CVE-N-2", "sw-six", stored=stored, withdrawn=stored)
+    assert _status(session) == "clear"
+
+    _advisory(session, "CVE-N-3", "sw-six", stored=stored)
+    about = {"vulnerability_id": "CVE-N-3"}
+    assert _status(session) == "not_checked"
+    _job(session, "correlate.advisory", about, at=stored + timedelta(hours=1), succeeded=False)
+    assert _status(session) == "not_checked"
+    _job(session, "correlate.advisory", about, at=stored + timedelta(hours=2))
+    assert _status(session) == "clear"
+
+    _job(session, "correlate.advisory", about, succeeded=None)
+    assert _status(session) == "not_checked"
+
+
+def test_matching_the_whole_device_again_also_covers_a_new_advisory(session):
+    _feed(session, "osv:pypi")
+    mac = _device(session)
+    _install(session, mac, "pypi", "sw-six")
+    stored = datetime.now(UTC) + timedelta(hours=1)
+    _match(session, mac, at=stored + timedelta(seconds=2))
+    _advisory(session, "CVE-N-4", "sw-six", stored=stored)
+    assert _status(session) == "not_checked"
+    _match(session, mac, at=stored + timedelta(minutes=2))
+    assert _status(session) == "clear"
+
+
+def test_an_advisory_that_names_the_program_by_cpe_counts_too(session):
+    _feed(session, "osv:pypi")
+    mac = _device(session)
+    _install(session, mac, "pypi", "sw-six").cpe = "cpe:2.3:a:acme:six:1.0.0:*:*:*:*:*:*:*"
+    _match(session, mac)
+    assert _status(session) == "clear"
+    _advisory(session, "CVE-N-5", cpe_package("cpe:2.3:a:acme:six:1.0.0:*:*:*:*:*:*:*"),
+              ecosystem=CPE_ECOSYSTEM, stored=datetime.now(UTC) + timedelta(hours=1))
+    assert _status(session) == "not_checked"
+
+
+def test_a_hidden_problem_lends_nothing_to_the_one_still_shown(session):
+    mac, server = _device(session), _device(session, "server")
+    pkg = _install(session, mac, "pypi", "sw-mixed")
+    session.add(AssetComponent(
+        asset_id=server.id, component_id=pkg.id, scope="os", scan_run_id=uuid.uuid4(),
+    ))
+    _problem(session, mac, pkg, "CVE-M-1", fix=None, cvss=5.0)
+    _problem(session, server, pkg, "CVE-M-1", fix="3.0.0", band="critical")
+
+    (both,) = software(session)["programs"]
+    assert (both["status"], both["update_to"]) == ("needs_update", "3.0.0")
+    assert (both["problems"], both["without_fix"]) == (1, 1)
+
+    session.add(Suppression(
+        vulnerability_id="CVE-M-1", asset_id=server.id, reason_code="accepted_risk",
+        reason="accepted on this server for the test", created_by="t",
+    ))
+    session.flush()
+    (left,) = software(session)["programs"]
+    assert (left["status"], left["update_to"]) == ("no_fix", None)
+    assert left["levels"]["critical"] == 0 and left["levels"]["medium"] == 1

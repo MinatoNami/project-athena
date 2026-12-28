@@ -199,6 +199,11 @@ export function programKey(p: Pick<Program, 'ecosystem' | 'name'>): string {
   return `${p.ecosystem}:${p.name}`
 }
 
+/** The list of exactly the problems a program's card counts, in the plain and the technical view. */
+export function programProblems(p: Pick<Program, 'ecosystem' | 'name' | 'without_fix'>) {
+  return { path: '/findings', query: { program: programKey(p), ...(p.without_fix ? { include: 'no_fix' } : {}) } }
+}
+
 /** The program name out of an "ecosystem:name" key. Names may hold colons themselves. */
 export function programName(key: string): string {
   return key.slice(key.indexOf(':') + 1)
@@ -233,11 +238,22 @@ export interface Guide {
   command: string | null
 }
 
-const SAFE_NAME = /^[@A-Za-z0-9][A-Za-z0-9@._/+-]*$/
+/** Names each tool can only read as a package in its own registry, never as a path, URL or option. */
+const REGISTRY_NAME: Record<string, RegExp> = {
+  pypi: /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/i,
+  npm: /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i,
+  brew: /^[a-z0-9][a-z0-9._+-]*(?:@[0-9][0-9.]*)?$/,
+}
+/** pip, npm and brew open a file of this name if there is one. */
+const FILE_NAME = /\.(?:whl|zip|tgz|tar|tar\.\w+|tbz2?|txz|tlz|rb|json)$/i
+
+export function isRegistryName(ecosystem: string, name: string): boolean {
+  return name.length <= 214 && !!REGISTRY_NAME[ecosystem]?.test(name) && !FILE_NAME.test(name)
+}
 
 /** How to make the change by hand. Names come from scanned devices, so odd ones get no command. */
 export function updateGuide(p: Program): Guide {
-  const command = (text: string) => (SAFE_NAME.test(p.name) ? text : null)
+  const command = (text: string) => (isRegistryName(p.ecosystem, p.name) ? text : null)
   if (p.malicious) {
     return { steps: ['Uninstall it.', 'Change any passwords used on that device.', 'Press “Check now” to confirm it is gone.'], command: null }
   }
@@ -276,6 +292,7 @@ export function payoff(p: Program): string {
   const all = p.problems
   if (p.malicious) return 'This is malware'
   if (p.status === 'no_fix') return `${plural(all, 'problem')}, no update yet`
+  if (p.without_fix >= all) return `Helps with ${plural(all, 'problem')}, but not everywhere`
   return p.without_fix
     ? `Clears ${all - p.without_fix} of ${plural(all, 'problem')}`
     : `Clears ${all === 1 ? 'its only problem' : `all ${all} problems`}`

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  arcs, harmOf, homeSummary, hoursSinceChecks, latest, payoff, type Program, updateGuide, kindLabel, levelCounts, levelOf, programKey, programName, type Software,
+  arcs, harmOf, homeSummary, hoursSinceChecks, latest, payoff, type Program, updateGuide, kindLabel, levelCounts, levelOf, programKey, programName, programProblems, type Software,
   softwareSlices, uncheckedText, whatToDo,
 } from '../../utils/plain.ts'
 
@@ -108,10 +108,33 @@ test('a program name cannot smuggle anything into the command', () => {
       assert.equal(updateGuide(program({ ecosystem, name })).command, null, name)
 })
 
+test('a name the tool would read as a path, URL or file gets no command', () => {
+  const refused: Record<string, string[]> = {
+    pypi: ['./x', 'dir/x', 'x.whl', 'x-1.0.tar.gz', 'pkg@https', '-e', 'x-', 'a+b'],
+    npm: ['user/repo', 'github:user/repo', '@a/b/c', '@a', '@a/../b', 'x.tgz', 'x@1', '../x', '@a/.b', '~x'],
+    brew: ['user/tap/x', 'x.rb', './x', 'x@latest', '--cask'],
+  }
+  for (const [ecosystem, names] of Object.entries(refused))
+    for (const name of names) assert.equal(updateGuide(program({ ecosystem, name })).command, null, `${ecosystem} ${name}`)
+  const allowed: Record<string, string[]> = {
+    pypi: ['zope.interface', 'ruamel.yaml', 'A', 'typing_extensions'],
+    npm: ['left-pad', '@types/node', 'JSONStream', 'socket.io'],
+    brew: ['openssl@3', 'python@3.13', 'gtk+3', 'x264'],
+  }
+  for (const [ecosystem, names] of Object.entries(allowed))
+    for (const name of names) assert.ok(updateGuide(program({ ecosystem, name })).command?.includes(name), name)
+})
+
+test('a card links to every problem it counts, with or without an update', () => {
+  assert.deepEqual(programProblems(program()).query, { program: 'pypi:pip' })
+  assert.deepEqual(programProblems(program({ without_fix: 1 })).query, { program: 'pypi:pip', include: 'no_fix' })
+})
+
 test('the payoff counts only what the update clears', () => {
   assert.equal(payoff(program()), 'Clears all 7 problems')
   assert.equal(payoff(program({ problems: 1 })), 'Clears its only problem')
   assert.equal(payoff(program({ without_fix: 2 })), 'Clears 5 of 7 problems')
+  assert.equal(payoff(program({ without_fix: 7 })), 'Helps with 7 problems, but not everywhere')
   assert.equal(payoff(program({ status: 'no_fix', without_fix: 7 })), '7 problems, no update yet')
 })
 
