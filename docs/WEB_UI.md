@@ -94,8 +94,9 @@ Every data-bound component renders four distinct states: loading, empty, error, 
 # 5. Routes
 
 ```text
-/                     Overview: posture, action required, coverage
-/findings             list, filters, saved views, grouped by vulnerability
+/                     Home: one sentence, what was checked, problems per program, devices
+/queue                Decision queue: next steps, what needs a decision, risk counts
+/findings             Problems: what to update, then the list; `?program=ecosystem:name` for one program
 /findings/[id]        evidence chain, investigation, risk breakdown
 /groups/[id]          one vulnerability across all affected instances
 /approvals[/id]       queue · blast radius, diff, validation, rollback, approve
@@ -142,11 +143,25 @@ Global chrome: `⌘K` command palette, persistent patrol indicator, and an appro
 
 **Action before volume.** Posture counts are context; the action card is the product. With nothing to act on, the card says so rather than manufacturing urgency.
 
-**Today reads in this order:** one plain sentence, up to five next steps, the queue, then the counts behind them. The sentence never says clear while a finding is unassessed or the counts could not be read. A next step has one button and disappears once it is done; the rules are in `web/utils/posture.ts`.
+**Home is for someone who is not a security expert.** Top to bottom: one coloured status with a "Check now" button, four numbers, the three updates worth making first, a ring of every program by what is known about it, problems found and fixed over 14 days, devices, and up to three steps for a fuller picture. The wording lives in `web/utils/plain.ts`, the numbers come from `GET /findings/software`.
 
-**Not assessed is its own state.** A finding nobody has assessed shows its published severity beside a dashed "not assessed" mark, never as an Athena score. A baseline score is not an assessment. A group that is only partly assessed shows the worst band somebody assessed and how many are left. When no AI model answers, Today says that is why.
+**The unit of work is an update, not a vulnerability.** One card per program says what the update clears and opens to numbered steps, with a command to copy only when a single one is right. Commands are never run, and a name that is not a plain package name in that tool's own registry gets none, because names come from scanned devices. "Fixed" means the program that had the problem is gone or updated, not that the advisory was withdrawn.
 
-**Navigation** is grouped as Work, Fix, Estate, Records and Admin. The list lives in `web/utils/navigation.ts` and also feeds the command palette. Below 860px it becomes a menu that includes the account and sign out.
+**Patterns borrowed from other products:** one overall status first (Kaspersky, Microsoft Defender), fixes grouped by the update that clears them with the gain shown up front (Snyk, Defender), one button per recommendation, and items set aside kept out of the way but one click from view. There is deliberately no single security score: with most software unchecked it would look better than the facts.
+
+**The simple view shows the published rating until something was investigated.** Every finding gets a baseline score within minutes, but it knows nothing about the device and would call a published 8.8 minor. Technical details still show it. The simple list sorts by the rating it shows (`sort=level`).
+
+**Home says when nothing is running.** The lists of known problems are tried hourly, so if none was tried for three hours, a step says automatic checks are not running.
+
+**A program nothing was checked against is never shown as fine.** "No known problems" needs a feed for that program's ecosystem that has succeeded at least once, and a finished match, on every device it runs on, of what is installed against every advisory stored for it. A match that is waiting or failed leaves the program "not checked". Everything else is grey and counted as "not checked". The sentence only turns green when nothing is left unchecked.
+
+**Plain by default, technical on request.** Problems, a single problem, My devices and Fixes open with everyday words: Serious, Moderate or Minor, what could happen, and what to update. **Show technical details** brings back CVE ids, scores, the evidence tabs and agent versions, and is remembered per browser. A link with `?tab=` always opens the technical view. "What could happen" comes from the CWE type, and is left out when the type says too little.
+
+**The decision queue reads in this order:** one plain sentence, up to five next steps, the queue, then the counts behind them. The sentence never says clear while a finding is unassessed or the counts could not be read. A next step has one button and disappears once it is done; the rules are in `web/utils/posture.ts`.
+
+**Not assessed is its own state.** A finding nobody has assessed shows its published severity beside a dashed "not assessed" mark, never as an Athena score. A baseline score is not an assessment. A group that is only partly assessed shows the worst band somebody assessed and how many are left. When no AI model answers, the decision queue says that is why.
+
+**Navigation** has four entries: Home, Problems, My devices and Fixes. Every other page is under Advanced, grouped, and closed until opened. The list lives in `web/utils/navigation.ts` and also feeds the command palette. Below 860px it becomes a menu that includes the account and sign out.
 
 ## Finding detail
 

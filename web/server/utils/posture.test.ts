@@ -81,7 +81,7 @@ test('a failed check is named in plain words and links to its host', () => {
   })
   const step = nextSteps(p).find(s => s.id === 'checks')
   assert.equal(step?.to, '/nodes/n1')
-  assert.match(step?.why ?? '', /^Not checked: Docker containers\./)
+  assert.match(step?.why ?? '', /^Athena could not check Docker containers,/)
 })
 
 test('the list never grows past its limit', () => {

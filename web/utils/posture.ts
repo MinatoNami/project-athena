@@ -1,4 +1,5 @@
 import { plural } from './days.ts'
+import { hoursSinceChecks } from './plain.ts'
 
 /** What the overview endpoints answered. null means that one could not be read. */
 export interface Posture {
@@ -115,17 +116,27 @@ export function nextSteps(p: Posture): Step[] {
 
   if (p.coverage && p.nodes && !total && !p.nodes.length) {
     steps.push({
-      id: 'connect', title: 'Connect a host',
-      why: 'Athena has nothing to check until a host or repository is connected.',
-      to: '/nodes', action: 'Go to nodes',
+      id: 'connect', title: 'Connect a device',
+      why: 'Athena has nothing to check until a computer is connected.',
+      to: '/nodes', action: 'Go to devices',
     })
   }
 
   if (p.sources && !everFetched(p.sources)) {
     steps.push({
-      id: 'feeds', title: 'Fetch vulnerability data',
-      why: 'No feed has been read, so nothing can be matched.',
-      to: '/intel', action: 'Open intelligence',
+      id: 'feeds', title: 'Download the lists of known problems',
+      why: 'Without them, Athena has nothing to compare your software with.',
+      to: '/intel', action: 'Open downloads',
+    })
+  }
+
+  const quietFor = hoursSinceChecks(p.sources)
+  if (quietFor) {
+    steps.push({
+      id: 'stopped', title: 'Automatic checks are not running',
+      why: `The lists of known problems were last updated ${plural(quietFor, 'hour')} ago, so newer problems will not show up. `
+        + 'Press “Check now” for today, and start Athena’s scheduler to fix it for good.',
+      to: '/intel', action: 'See the lists',
     })
   }
 
@@ -134,7 +145,7 @@ export function nextSteps(p: Posture): Step[] {
     steps.push({
       id: 'decide', title: `Decide on ${plural(needs, 'finding')}`,
       why: 'Scored medium or higher, known to be exploited, or malware.',
-      to: '/#queue', action: 'Show queue',
+      to: '/queue', action: 'Show queue',
     })
   }
 
@@ -156,18 +167,18 @@ export function nextSteps(p: Posture): Step[] {
     const names = [...new Set<string>(failing.flatMap(n => n.collection.failing))].map(checkName)
     const shown = names.slice(0, 3).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '')
     steps.push({
-      id: 'checks', title: `Fix failed checks on ${plural(failing.length, 'host')}`,
-      why: `Not checked: ${shown}. Problems there would not show up.`,
-      to: only ? `/nodes/${only.id}` : '/nodes', action: only ? 'Open host' : 'Open nodes',
+      id: 'checks', title: `Fix failed checks on ${plural(failing.length, 'device')}`,
+      why: `Athena could not check ${shown}, so problems there would not show up.`,
+      to: only ? `/nodes/${only.id}` : '/nodes', action: only ? 'Open device' : 'Open devices',
     })
   }
 
   const never = p.coverage?.assets_never_scanned ?? 0
   if (never) {
     steps.push({
-      id: 'unread', title: `Look at ${plural(never, 'asset')} never read`,
-      why: 'Their contents are unknown, so no findings there means nothing.',
-      to: '/coverage', action: 'Open coverage',
+      id: 'unread', title: `${plural(never, 'item has', 'items have')} never been looked inside`,
+      why: 'Mostly Docker images and similar. Problems inside them would not show up.',
+      to: '/coverage', action: 'See which',
     })
   }
 

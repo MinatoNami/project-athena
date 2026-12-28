@@ -6,7 +6,13 @@ defineProps<{ name: string }>()
   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
        stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"
        class="glyph" aria-hidden="true">
-    <template v-if="name === 'today'">
+    <template v-if="name === 'home'">
+      <path d="M4.5 11.2L12 4.8l7.5 6.4" /><path d="M6.5 9.8v9.4h11V9.8" />
+    </template>
+    <template v-else-if="name === 'advanced'">
+      <path d="M4.5 8h8M17.5 8h2M4.5 16h2M11.5 16h8" /><circle cx="15" cy="8" r="2.3" /><circle cx="9" cy="16" r="2.3" />
+    </template>
+    <template v-else-if="name === 'today'">
       <circle cx="12" cy="12" r="8.2" /><path d="M12 7.6V12l2.9 1.7" />
     </template>
     <template v-else-if="name === 'findings'">

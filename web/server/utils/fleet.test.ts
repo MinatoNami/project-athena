@@ -61,19 +61,19 @@ test('the banner names the count and the consequence for offline nodes', () => {
   const one = degradation(summary({ offline: 1 }))!
   assert.equal(one.count, 1)
   assert.equal(one.to, '/nodes?status=offline')
-  assert.equal(one.text, '1 node offline: its inventory is stale and findings on it are not being re-checked.')
+  assert.equal(one.text, '1 device offline: its software list is out of date, so new problems on it will not show up.')
   const two = degradation(summary({ offline: 2 }))!
-  assert.equal(two.text, '2 nodes offline: their inventory is stale and findings on them are not being re-checked.')
+  assert.equal(two.text, '2 devices offline: their software list is out of date, so new problems on them will not show up.')
 })
 
 test('never-reported nodes also raise the banner', () => {
   const never = degradation(summary({ never_reported: 1 }))!
   assert.equal(never.to, '/nodes?status=never_reported')
-  assert.match(never.text, /^1 node has never reported: its inventory is missing/)
+  assert.match(never.text, /^1 device has never reported: its software list is missing/)
   const both = degradation(summary({ offline: 1, never_reported: 2 }))!
   assert.equal(both.count, 3)
   assert.equal(both.to, '/nodes?status=offline')
-  assert.match(both.text, /^1 node offline and 2 nodes have never reported: their inventory is stale or missing/)
+  assert.match(both.text, /^1 device offline and 2 devices have never reported: their software list is out of date or missing/)
   assert.equal(silentNodeCount(summary({ offline: 1, never_reported: 2 })), 3)
 })
 

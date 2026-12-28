@@ -1,17 +1,17 @@
 <script setup lang="ts">
-defineProps<{ steps: Step[] }>()
+defineProps<{ steps: Step[]; title?: string; quiet?: boolean }>()
 </script>
 
 <template>
   <section v-if="steps.length" class="steps" aria-labelledby="steps-title">
-    <h2 id="steps-title">Next steps</h2>
+    <h2 id="steps-title">{{ title || 'Next steps' }}</h2>
     <ol>
       <li v-for="(s, i) in steps" :key="s.id">
         <div class="text">
           <strong>{{ s.title }}</strong>
           <span>{{ s.why }}</span>
         </div>
-        <NuxtLink :to="s.to" class="btn" :class="{ primary: i === 0 }">{{ s.action }}</NuxtLink>
+        <NuxtLink :to="s.to" class="btn" :class="{ primary: i === 0 && !quiet }">{{ s.action }}</NuxtLink>
       </li>
     </ol>
   </section>

@@ -2,14 +2,16 @@
 const { data: me } = await useMe()
 const route = useRoute()
 
+// The simple list always holds problems without an update, so its count does too.
+const details = useDetails()
 const { data: nav } = await useAsyncData('shell-nav', async () => {
   const [findings, coverage, audit] = await Promise.all([
-    api<any>('findings?limit=1').catch(() => null),
+    api<any>(`findings?limit=1${details.value ? '' : '&include_no_fix=true'}`).catch(() => null),
     api<any>('coverage').catch(() => null),
     api<{ intact: boolean }>('audit/verify').catch(() => null),
   ])
   return { findings, coverage, audit }
-})
+}, { watch: [details] })
 
 const { data: intel } = await useAsyncData('shell-intel', () =>
   api<any>('intel/sources').catch(() => null),
@@ -41,11 +43,15 @@ const marks = computed<Record<string, Mark>>(() => ({
   '/nodes': { alert: silentNodeCount(fleet.value ?? null) || null, note: 'not reporting' },
   '/approvals': { alert: approvals.value || null, note: 'waiting for approval' },
 }))
-const groups = computed(() =>
-  navGroups(showsAdminNav(me.value)).map(g => ({
+const main = computed(() => MAIN.map(i => ({ ...i, mark: marks.value[i.to] })))
+const advanced = computed(() =>
+  advancedGroups(showsAdminNav(me.value)).map(g => ({
     ...g, items: g.items.map(i => ({ ...i, mark: marks.value[i.to] })),
   })),
 )
+const inAdvanced = computed(() => advanced.value.some(g => g.items.some(i => isCurrent(i, route.path))))
+const advancedOpen = useState('nav-advanced', () => inAdvanced.value)
+watch(inAdvanced, (on) => { if (on) advancedOpen.value = true })
 
 const menuOpen = ref(false)
 const menuButton = ref<HTMLButtonElement | null>(null)
@@ -82,10 +88,6 @@ onMounted(() => {
   window.addEventListener('keydown', onKey)
   onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 })
-
-function isActive(to: string) {
-  return to === '/' ? route.path === '/' : route.path.startsWith(to)
-}
 
 const intelState = computed(() => intelSummary(intel.value))
 
@@ -125,34 +127,35 @@ async function logout() {
       </button>
 
       <div id="nav-groups" class="navgroups">
-        <div v-for="g in groups" :key="g.label" class="navgroup">
-          <h2 :id="`nav-${g.label}`">{{ g.label }}</h2>
-          <ul class="navlist" :aria-labelledby="`nav-${g.label}`">
-            <li v-for="item in g.items" :key="item.to">
-              <NuxtLink :to="item.to" class="navitem" :class="{ on: isActive(item.to) }"
-                        :aria-current="isActive(item.to) ? 'page' : undefined">
-                <NavGlyph :name="item.glyph" />
-                <span class="navlabel">{{ item.label }}</span>
-                <span v-if="item.mark?.alert" class="navalert" :title="`${item.mark.alert} ${item.mark.note}`">
-                  {{ item.mark.alert.toLocaleString() }}<span class="sr-only"> {{ item.mark.note }}</span>
-                </span>
-                <span v-else-if="item.mark?.count != null" class="navcount">
-                  {{ item.mark.count.toLocaleString() }}<span class="sr-only"> {{ item.mark.note }}</span>
-                </span>
-              </NuxtLink>
-            </li>
-          </ul>
+        <ul class="navlist main-list">
+          <NavItem v-for="item in main" :key="item.to" :item="item" :current="isCurrent(item, route.path)" />
+        </ul>
+
+        <button class="advanced" type="button" :aria-expanded="advancedOpen" aria-controls="nav-advanced"
+                @click="advancedOpen = !advancedOpen">
+          <NavGlyph name="advanced" /><span class="navlabel">Advanced</span>
+          <svg class="chev" :class="{ up: advancedOpen }" width="12" height="12" viewBox="0 0 24 24" fill="none"
+               stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"
+               aria-hidden="true"><path d="M9 5.5l6.5 6.5L9 18.5" /></svg>
+        </button>
+        <div v-show="advancedOpen" id="nav-advanced" class="advanced-groups">
+          <div v-for="g in advanced" :key="g.label" class="navgroup">
+            <h2 :id="`nav-${g.label}`">{{ g.label }}</h2>
+            <ul class="navlist" :aria-labelledby="`nav-${g.label}`">
+              <NavItem v-for="item in g.items" :key="item.to" :item="item" :current="isCurrent(item, route.path)" />
+            </ul>
+          </div>
         </div>
       </div>
 
       <div class="railfoot">
         <NotificationBell />
 
-        <NuxtLink to="/intel" class="status intel" :class="{ warn: intelState.warn }">
+        <NuxtLink v-if="advancedOpen || intelState.warn" to="/intel" class="status intel" :class="{ warn: intelState.warn }">
           <span class="dot" :class="intelState.warn ? 'down' : 'live'" />
-          Intelligence {{ intelState.text }}
+          Known-problem lists: {{ intelState.text }}
         </NuxtLink>
-        <NuxtLink to="/activity" class="status audit" :class="audit">
+        <NuxtLink v-if="advancedOpen || audit === 'broken'" to="/activity" class="status audit" :class="audit">
           <span class="dot" :class="audit === 'intact' ? 'live' : audit === 'broken' ? 'broken' : 'idle hatch'" />
           Audit chain {{ audit === 'intact' ? 'intact' : audit === 'broken' ? 'BROKEN' : 'not verified' }}
         </NuxtLink>
@@ -178,7 +181,7 @@ async function logout() {
       <HaltBanner v-if="me" :can-administer="showsAdminNav(me)" :mfa-enabled="!!me.mfa_enabled" />
       <DegradationBanner
         v-if="me && fleetDegradation"
-        :text="fleetDegradation.text" :to="fleetDegradation.to" action="See nodes"
+        :text="fleetDegradation.text" :to="fleetDegradation.to" action="See devices"
       />
       <slot />
     </main>
@@ -212,18 +215,14 @@ async function logout() {
 .navgroup h2 { margin: 0 0 .15rem; padding: 0 .62rem; font-size: .75rem; font-weight: 500;
                letter-spacing: 0; text-transform: none; color: var(--ink-muted); }
 .navlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
-.navitem {
-  display: flex; align-items: center; gap: .6rem; padding: .34rem .62rem;
-  border-radius: 7px; color: var(--ink-2); font-size: .87rem; text-decoration: none;
-}
-.navitem:hover { background: var(--plane); color: var(--ink); }
-.navitem.on { background: var(--plane); color: var(--ink); font-weight: 560; }
 .navlabel { flex-grow: 1; }
-.navcount { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-            font-size: .72rem; color: var(--ink-muted); }
-.navalert { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .7rem;
-             font-weight: 640; color: var(--surface); background: var(--warn-ink);
-             border-radius: 9px; padding: 0 .38rem; line-height: 1.35; }
+.advanced { display: flex; align-items: center; gap: .6rem; width: 100%; margin: .9rem 0 .5rem; padding: .34rem .62rem;
+            border: 0; border-radius: 7px; background: transparent; color: var(--ink-2); font-size: .87rem;
+            font-weight: 400; text-align: left; }
+.advanced:hover { background: var(--plane); color: var(--ink); }
+.chev { color: var(--ink-muted); transition: transform .15s ease-out; }
+.chev.up { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
 .railfoot {
   margin-top: auto; border-top: 1px solid var(--rule); padding-top: .8rem;
   display: flex; flex-direction: column; gap: .45rem;
@@ -272,14 +271,14 @@ async function logout() {
   .railfoot { display: contents; }
   .navgroups { order: 1; display: none; flex: 1 0 100%; margin: 0; padding: 0; overflow: visible; }
   .status, .who { order: 2; display: none; flex-basis: 100%; padding: 0; }
-  .rail.open .navgroups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem .5rem;
-                          padding: .8rem 0; border-top: 1px solid var(--rule); }
+  .rail.open .navgroups { display: block; padding: .8rem 0; border-top: 1px solid var(--rule); }
+  .advanced-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem .5rem; }
   .rail.open .status, .rail.open .who { display: flex; }
   .rail.open .who { min-height: 2.75rem; }
   .signout { min-width: 2.75rem; min-height: 2.75rem; }
   .navgroup + .navgroup { margin-top: 0; }
-  .navgroup h2, .navitem { padding-left: .3rem; }
-  .navitem { min-height: 2.75rem; }
+  .navgroup h2 { padding-left: .3rem; }
+  .advanced { padding-left: .3rem; min-height: 2.75rem; }
   .status.warn, .status.audit.broken { display: flex; }
 }
 </style>

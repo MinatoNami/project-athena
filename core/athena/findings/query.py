@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Integer, Select, case, func, literal, or_, select, tuple_
+from sqlalchemy import Integer, Select, and_, case, func, literal, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from athena.db.models import VULNERABILITY, Asset, Component, Finding, Suppression, Vulnerability
@@ -16,7 +16,8 @@ from athena.suppression import active_predicate
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
 
-SORTS = ("risk", "spread", "recent")
+SORTS = ("risk", "level", "spread", "recent")
+LEVELS = {4: "critical", 3: "high", 2: "medium", 1: "low", 0: "unrated"}
 
 _BAND_RANK = case(
     (Finding.risk_band == "critical", 4),
@@ -39,6 +40,17 @@ _SEVERITY_RANK = case(
     else_=0,
 )
 
+# How serious to call a problem. The band counts only once something was investigated: until then it
+# is a baseline that knows nothing about the device, and would call a published 8.8 minor.
+# Assessed as informational is still low, because it was looked at, not left unrated.
+_LEVEL = case(
+    (
+        and_(Finding.investigation_id.is_not(None), Finding.risk_band.is_not(None)),
+        func.greatest(_BAND_RANK, 1),
+    ),
+    else_=_SEVERITY_RANK,
+)
+
 
 @dataclass
 class FindingQuery:
@@ -49,6 +61,7 @@ class FindingQuery:
     include_baseline: bool = False
 
     q: str | None = None
+    program: str | None = None
     assessed: bool | None = None
     fully_assessed: bool | None = None
     kev: bool = False
@@ -67,6 +80,7 @@ class FindingQuery:
         return any(
             (
                 self.q,
+                self.program,
                 self.assessed is not None,
                 self.fully_assessed is not None,
                 self.kev,
@@ -93,6 +107,9 @@ class Page:
     unbaselined_asset_count: int = 0
     facets: dict[str, dict[str, int]] = field(default_factory=dict)
 
+# Matches no longer, or was fixed. Asking for one of these states by name still lists it.
+GONE_STATES = ("unmatched", "resolved", "mitigated")
+
 
 def _base(query: FindingQuery) -> Select:
     stmt = (
@@ -104,7 +121,7 @@ def _base(query: FindingQuery) -> Select:
     if query.state:
         stmt = stmt.where(Finding.state == query.state)
     else:
-        stmt = stmt.where(Finding.state != "unmatched")
+        stmt = stmt.where(Finding.state.notin_(GONE_STATES))
         if not query.include_no_fix:
             stmt = stmt.where(Finding.state != "no_fix_available")
     if query.asset_id:
@@ -146,6 +163,18 @@ def _facet_predicates(query: FindingQuery) -> list[Any]:
             or_(
                 func.lower(Vulnerability.id).like(needle),
                 func.lower(func.coalesce(Vulnerability.summary, "")).like(needle),
+                Finding.component_id.in_(
+                    select(Component.id).where(func.lower(Component.name).like(needle))
+                ),
+            )
+        )
+    if query.program:
+        ecosystem, _, name = query.program.partition(":")
+        preds.append(
+            Finding.component_id.in_(
+                select(Component.id).where(
+                    Component.ecosystem == ecosystem, Component.name == name
+                )
             )
         )
     if query.kev:
@@ -173,6 +202,7 @@ def _needs_attention_having() -> Any:
 _AGG = (
     Finding.group_key.label("group_key"),
     func.max(_BAND_RANK).label("worst_rank"),
+    func.max(_LEVEL).label("level_rank"),
     func.max(Finding.risk_score).label("worst_score"),
     func.count().label("instance_count"),
     func.max(case((Finding.investigation_id.is_not(None), _BAND_RANK), else_=-1))
@@ -225,6 +255,15 @@ def _sort_columns(sub: Any, sort: str) -> list[Any]:
     if sort == "recent":
         return [
             func.coalesce(func.extract("epoch", sub.c.published_at), 0) * -1,
+            sub.c.group_key,
+        ]
+    if sort == "level":
+        return [
+            -sub.c.malicious,
+            -sub.c.kev,
+            -sub.c.level_rank,
+            -sub.c.cvss,
+            -sub.c.epss,
             sub.c.group_key,
         ]
     return [
@@ -332,7 +371,7 @@ def query_findings(session: Session, query: FindingQuery) -> Page:
             Finding.kind == VULNERABILITY,
             _suppressed_exists(),
             Vulnerability.withdrawn_at.is_(None),
-            Finding.state != "unmatched",
+            Finding.state.notin_(GONE_STATES),
         )
     ).scalar_one()
 
@@ -345,7 +384,7 @@ def query_findings(session: Session, query: FindingQuery) -> Page:
             Finding.kind == VULNERABILITY,
             ~_is_new(),
             Vulnerability.withdrawn_at.is_(None),
-            Finding.state != "unmatched",
+            Finding.state.notin_(GONE_STATES),
         )
     ).scalar_one()
 
@@ -462,6 +501,7 @@ def _hydrate(
                 "summary": vulnerability.summary if vulnerability else None,
                 "cvss_score": vulnerability.cvss_score if vulnerability else None,
                 "severity": vulnerability.severity if vulnerability else None,
+                "cwe": vulnerability.cwe if vulnerability else [],
                 "epss_score": vulnerability.epss_score if vulnerability else None,
                 "epss_percentile": vulnerability.epss_percentile if vulnerability else None,
                 "kev": bool(row.kev),
@@ -473,6 +513,7 @@ def _hydrate(
                 # Baseline scoring sets a band too, so only this one was earned by looking.
                 "assessed_band": band_of.get(row.assessed_rank),
                 "worst_score": row.worst_score,
+                "level": LEVELS[row.level_rank],
                 "instance_count": row.instance_count,
                 "investigated_count": row.investigated_count,
                 "instances": by_group.get(row.group_key, []),
