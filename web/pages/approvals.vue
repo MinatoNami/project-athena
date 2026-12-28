@@ -294,8 +294,12 @@ function enrolKey() {
           </thead>
           <tbody>
             <tr v-for="p in listing.proposals" :key="p.id" :class="{ on: p.id === selectedId }"
-                tabindex="0" @click="open(p.id)" @keydown.enter="open(p.id)">
-              <td class="wrap"><UntrustedText :text="p.summary" /></td>
+                @click="open(p.id)">
+              <td class="wrap">
+                <button class="rowbtn" :aria-pressed="p.id === selectedId" @click.stop="open(p.id)">
+                  <UntrustedText :text="p.summary" />
+                </button>
+              </td>
               <td class="mono">{{ p.change_record.action }}</td>
               <td>{{ proposalStateLabel(p) }}<span v-if="p.rollout_stage !== 'single'"> · {{ p.rollout_stage }}</span></td>
               <td>{{ p.autonomy_level ?? 0 }}</td>
@@ -409,7 +413,7 @@ h3 { margin: .4rem 0 0; font-size: .8rem; font-weight: 620; color: var(--ink-mut
 .lbl { font-size: .74rem; color: var(--ink-muted); }
 input, select {
   font: inherit; font-size: .84rem; padding: .42rem .6rem; border-radius: 7px;
-  border: 1px solid var(--rule); background: var(--plane); color: var(--ink);
+  border: 1px solid var(--line-strong); background: var(--plane); color: var(--ink);
 }
 .lead { margin: 0; font-size: .84rem; line-height: 1.55; color: var(--ink-2); }
 .pad { padding: 1rem 1.25rem; }
@@ -432,7 +436,7 @@ input, select {
 .pair { overflow-wrap: anywhere; }
 .code { margin: 0; padding: .6rem .8rem; background: var(--plane); border-radius: 7px; font-size: .76rem;
         max-height: 24rem; overflow: auto; white-space: pre; }
-.diff .add { color: var(--ok, #1a7f37); }
+.diff .add { color: var(--good-ink); }
 .diff .del { color: var(--crit); }
 .diff .hunk { color: var(--ink-muted); }
 .diff .meta { font-weight: 600; }

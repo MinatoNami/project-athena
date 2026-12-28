@@ -4,7 +4,6 @@ useHead({ title: 'Today' })
 const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
 
-const tab = ref<'needs' | 'waiting' | 'cleared'>('needs')
 const open = ref<string | null>(null)
 
 const QUERIES = {
@@ -12,6 +11,14 @@ const QUERIES = {
   waiting: 'fully_assessed=false&needs_attention=false&sort=risk&limit=50',
   cleared: 'fully_assessed=true&needs_attention=false&sort=risk&limit=50',
 }
+
+const { data: estate, refresh: refreshEstate } = await useAsyncData('today-estate', () =>
+  api<any>('findings?limit=1').catch(() => null),
+)
+const tab = ref<'needs' | 'waiting' | 'cleared'>(
+  !estate.value?.facets?.needs_attention?.total && estate.value?.facets?.waiting?.total
+    ? 'waiting' : 'needs',
+)
 
 const { data, pending, error, refresh } = await useAsyncData(
   'today',
@@ -21,10 +28,16 @@ const { data, pending, error, refresh } = await useAsyncData(
 const { data: coverage } = await useAsyncData('today-coverage', () =>
   api<any>('coverage').catch(() => null),
 )
-
-const { data: estate, refresh: refreshEstate } = await useAsyncData('today-estate', () =>
-  api<any>('findings?limit=1').catch(() => null),
+const { data: fleet, refresh: refreshNodes } = await useAsyncData('today-nodes', () =>
+  api<any>('nodes').catch(() => null),
 )
+const { data: intel } = await useAsyncData('today-intel', () =>
+  api<any>('intel/sources').catch(() => null),
+)
+// Asking the model can wait on a timeout, so it must not hold up the page.
+const { data: ai } = useAsyncData('today-ai', () => api<any>('ai/status').catch(() => null), {
+  server: false, lazy: true,
+})
 const { data: unclassified } = await useAsyncData('today-unclassified', () =>
   api<any>('assets/unclassified').catch(() => null),
 )
@@ -33,6 +46,7 @@ useEvents(['findings'], () => {
   refresh()
   refreshEstate()
 })
+useEvents(['nodes'], refreshNodes)
 const { severity } = useChartTheme()
 
 const shownTab = ref(tab.value)
@@ -73,11 +87,22 @@ const rows = computed(() =>
 
 const facet = (name: string) => estate.value?.facets?.[name]?.total ?? 0
 
+const posture = computed<Posture>(() => ({
+  findings: estate.value ?? null,
+  coverage: coverage.value ?? null,
+  sources: intel.value?.sources ?? null,
+  nodes: fleet.value?.nodes ?? null,
+  model: ai.value?.model ?? null,
+  unclassified: unclassified.value ?? null,
+}))
+const state = computed(() => verdict(posture.value))
+const steps = computed(() => nextSteps(posture.value))
+
 const estateUnknown = computed(() => estate.value == null)
 
 const tabs = computed(() => [
   { id: 'needs', label: 'Needs you', count: estateUnknown.value ? null : facet('needs_attention') },
-  { id: 'waiting', label: 'Waiting on Athena', count: estateUnknown.value ? null : facet('waiting') },
+  { id: 'waiting', label: 'Not assessed', count: estateUnknown.value ? null : facet('waiting') },
   { id: 'cleared', label: 'Cleared', count: estateUnknown.value ? null : facet('cleared') },
 ])
 
@@ -109,7 +134,6 @@ function signals(i: any) {
   const out: { text: string; tone?: 'bad' | 'warn' }[] = []
   if (i.group.kev) out.push({ text: 'actively exploited', tone: 'bad' })
   if (i.exposure === 'internet') out.push({ text: 'internet-facing', tone: 'bad' })
-  if (!i.investigated) out.push({ text: 'not investigated', tone: 'warn' })
   if (i.group.epss_score != null && i.group.epss_score >= 0.1) {
     out.push({ text: `${(i.group.epss_score * 100).toFixed(0)}% exploit likelihood`, tone: 'warn' })
   }
@@ -159,50 +183,16 @@ const hiddenLowerPriority = computed(() =>
     <div class="page-head">
       <div class="page-title">
         <h1>Today</h1>
-        <p v-if="!loading">
-          <template v-if="estateUnknown">Counts could not be loaded — this is not an all-clear.</template>
-          <template v-else-if="facet('needs_attention')">
-            <strong>{{ facet('needs_attention') }}</strong> need a person.
-          </template>
-          <template v-else>Nothing is waiting on you.</template>
-        </p>
+        <p>{{ headline(posture) }}</p>
       </div>
       <div class="actions">
         <NuxtLink to="/findings" class="btn">All findings</NuxtLink>
       </div>
     </div>
 
-    <CoverageStrip :coverage="coverage" :findings="estate" />
+    <NextSteps :steps="steps" />
 
-    <div class="charts">
-      <ChartFrame
-        title="Worst band reached"
-        :note="unassessedGroups
-          ? `${unassessedGroups.toLocaleString()} more have no band — nothing has assessed them`
-          : 'one row per decision, across the estate'"
-        :empty="!bands.length"
-        :empty-text="estateUnknown
-          ? 'Counts could not be loaded.'
-          : unassessedGroups
-            ? `None of the ${unassessedGroups.toLocaleString()} groups found so far has been assessed, so none has a band yet.`
-            : 'Nothing matched yet.'"
-        :table="{ columns: ['Band', 'Groups'], rows: bands.map(b => [b.label, b.value]) }"
-      >
-        <ChartBars :rows="bands" unit="groups" summary="Finding groups by worst band reached" />
-      </ChartFrame>
-
-      <ChartFrame
-        title="Where they sit"
-        note="dashed means nobody has classified the asset"
-        :empty="!exposure.length"
-        :empty-text="estateUnknown ? 'Counts could not be loaded.' : 'No exposure recorded yet.'"
-        :table="{ columns: ['Exposure', 'Groups'], rows: exposure.map(e => [e.label, e.value]) }"
-      >
-        <ChartBars :rows="exposure" unit="groups" summary="Finding groups by asset exposure" />
-      </ChartFrame>
-    </div>
-
-    <div class="tabbar">
+    <div id="queue" class="tabbar">
       <div class="tabs" role="tablist" aria-label="Queue">
         <button
           v-for="t in tabs" :id="`tab-${t.id}`" :key="t.id" class="tab" :class="{ on: tab === t.id }"
@@ -227,33 +217,52 @@ const hiddenLowerPriority = computed(() =>
           <template #actions><button class="btn primary" @click="refresh()">Retry</button></template>
         </StateBlock>
 
-        <StateBlock
-          v-else-if="!rows.length && tab === 'needs' && !estate?.group_count"
-          kind="never" title="Athena has not looked yet"
-        >
-          Nothing has been matched — <strong>not a clean result</strong>. Fetch
-          intelligence and inventory an asset, and this fills in.
-          <template #actions>
-            <NuxtLink to="/findings" class="btn primary">Vulnerability intelligence</NuxtLink>
-          </template>
-        </StateBlock>
-
-        <StateBlock
-          v-else-if="!rows.length && tab === 'needs'"
-          kind="clean" title="Nothing needs you"
-          :stats="[
-            { value: `${coverage?.assets_fresh ?? 0} / ${coverage?.assets_total ?? 0}`, label: 'assets read' },
-            { value: `${(estate?.assessed_count ?? 0).toLocaleString()}`, label: 'findings assessed' },
-            { value: `${(estate?.instance_count ?? 0).toLocaleString()}`, label: 'findings total' },
-          ]"
-        >
-          Every assessed finding landed below the band that needs a person. The counts
-          are the claim — without them this is only a green tick.
-        </StateBlock>
-
-        <StateBlock v-else-if="!rows.length" kind="empty" title="Nothing in this tab">
-          A statement about this tab, not about your estate.
-        </StateBlock>
+        <template v-else-if="!rows.length">
+          <StateBlock v-if="hiddenLowerPriority" kind="empty" title="Only lower-priority findings here">
+            {{ plural(hiddenLowerPriority, 'finding') }} ranked lower by triage
+            {{ hiddenLowerPriority === 1 ? 'is' : 'are' }} left out of this tab.
+            <template #actions><NuxtLink to="/findings" class="btn">All findings</NuxtLink></template>
+          </StateBlock>
+          <StateBlock v-else-if="state === 'unknown'" kind="error" title="The counts could not be read">
+            This list is empty, but Athena cannot say why, so it is not an all-clear.
+            <template #actions><button class="btn primary" @click="refresh(); refreshEstate()">Retry</button></template>
+          </StateBlock>
+          <StateBlock v-else-if="state === 'unchecked'" kind="never" title="Nothing has been checked yet">
+            Athena needs an inventory to check and vulnerability data to check it against.
+            <template #actions><NuxtLink to="/intel" class="btn">Open intelligence</NuxtLink></template>
+          </StateBlock>
+          <StateBlock v-else-if="state === 'held'" kind="empty" title="Everything found is held back">
+            Findings with no fix, from before your baseline, or that you stopped showing stay out
+            of this queue.
+            <template #actions>
+              <NuxtLink to="/findings?include=no_fix,baseline,suppressed" class="btn">Show held back</NuxtLink>
+            </template>
+          </StateBlock>
+          <StateBlock
+            v-else-if="tab === 'needs' && state === 'unassessed'" kind="never"
+            title="No decision is ready yet"
+          >
+            {{ plural(facet('waiting'), 'finding has', 'findings have') }} not been assessed, and
+            any of them could still need you.
+            <template #actions><button class="btn" @click="selectTab('waiting')">Show not assessed</button></template>
+          </StateBlock>
+          <StateBlock
+            v-else-if="tab === 'needs' && (state === 'clear' || state === 'no-matches')"
+            :kind="state === 'clear' ? 'clean' : 'empty'"
+            :title="state === 'clear' ? 'Nothing needs you' : 'No known vulnerabilities matched'"
+            :stats="[
+              { value: `${coverage?.assets_fresh ?? '–'} / ${coverage?.assets_total ?? '–'}`, label: 'assets read' },
+              { value: `${(estate?.assessed_count ?? 0).toLocaleString()} / ${(estate?.instance_count ?? 0).toLocaleString()}`, label: 'findings assessed' },
+            ]"
+          >
+            {{ state === 'clear'
+              ? 'Every finding in the queue was assessed and scored below medium.'
+              : 'What was read matched nothing in the vulnerability data. Assets that were not read are not covered.' }}
+          </StateBlock>
+          <StateBlock v-else kind="empty" title="Nothing in this tab">
+            The other tabs may still hold findings.
+          </StateBlock>
+        </template>
 
         <template v-else>
         <div v-for="i in rows" :key="i.finding_id" class="row" :class="{ isopen: open === i.finding_id }">
@@ -264,11 +273,10 @@ const hiddenLowerPriority = computed(() =>
             @keydown.enter.prevent="open = open === i.finding_id ? null : i.finding_id"
             @keydown.space.prevent="open = open === i.finding_id ? null : i.finding_id"
           >
-            <SeverityChip v-if="i.investigated" :severity="i.risk_band" :kev="i.group.kev" />
-            <span v-else class="unassessed" title="Version match only — not investigated">
-              unassessed
-              <span v-if="i.group.kev" class="kevflag">KEV</span>
-            </span>
+            <SeverityChip v-if="i.investigated && i.risk_band" :severity="i.risk_band" :kev="i.group.kev" />
+            <UnassessedChip
+              v-else :kev="i.group.kev" :score="i.group.cvss_score" :severity="i.group.severity"
+            />
 
             <div class="meat">
               <div class="idline">
@@ -296,7 +304,7 @@ const hiddenLowerPriority = computed(() =>
               <span v-if="i.investigated" class="mono tnum n">{{ i.risk_score }}</span>
               <span v-else class="hatchbox hatch" aria-hidden="true" />
               <span class="conf">
-                {{ !i.investigated ? 'not scored'
+                {{ !i.investigated ? 'no score yet'
                   : i.confidence != null ? `${(i.confidence * 100).toFixed(0)}% sure`
                   : 'confidence not recorded' }}
               </span>
@@ -318,7 +326,7 @@ const hiddenLowerPriority = computed(() =>
             <div class="rowacts">
               <NuxtLink :to="`/findings/${i.finding_id}`" class="btn primary">Open case</NuxtLink>
               <button class="btn" @click="suppressing = i">Stop showing this…</button>
-              <NuxtLink :to="`/findings#${i.group.vulnerability_id}`" class="btn">
+              <NuxtLink :to="`/findings?q=${encodeURIComponent(i.group.vulnerability_id)}`" class="btn">
                 All {{ i.group.instance_count }} affected
               </NuxtLink>
             </div>
@@ -340,21 +348,6 @@ const hiddenLowerPriority = computed(() =>
       <aside class="rail">
         <BaselineOffer @done="refreshEstate(); refresh()" />
 
-        <div v-if="unclassified?.asset_count" class="card lever">
-          <div class="lbl">Biggest lever</div>
-          <p>
-            <strong>{{ unclassified.asset_count.toLocaleString() }}
-            {{ unclassified.asset_count === 1 ? 'asset has' : 'assets have' }} no tier or
-            exposure.</strong>
-            Athena scores them as middling, so nothing is hidden — but importance is a
-            placeholder in every score until you say what they are.
-          </p>
-          <NuxtLink to="/assets/classify" class="btn primary block">
-            Classify {{ unclassified.group_count }}
-            {{ unclassified.group_count === 1 ? 'group' : 'groups' }}
-          </NuxtLink>
-        </div>
-
         <ChartFrame
           v-if="heldBack.length"
           title="Held back, not hidden"
@@ -364,6 +357,38 @@ const hiddenLowerPriority = computed(() =>
           <ChartBars :rows="heldBack" unit="groups" summary="Findings held out of the queue, by reason" />
         </ChartFrame>
       </aside>
+    </div>
+
+    <h2 class="behind">What these counts are based on</h2>
+    <CoverageStrip :coverage="coverage" :findings="estate" />
+
+    <div v-if="bands.length || exposure.length" class="charts">
+      <ChartFrame
+        v-if="bands.length"
+        title="Worst band reached"
+        :note="unassessedGroups
+          ? `${unassessedGroups.toLocaleString()} more have no band — nothing has assessed them`
+          : 'one row per decision, across the estate'"
+        :empty="!bands.length"
+        :empty-text="estateUnknown
+          ? 'Counts could not be loaded.'
+          : unassessedGroups
+            ? `None of the ${unassessedGroups.toLocaleString()} groups found so far has been assessed, so none has a band yet.`
+            : 'Nothing matched yet.'"
+        :table="{ columns: ['Band', 'Groups'], rows: bands.map(b => [b.label, b.value]) }"
+      >
+        <ChartBars :rows="bands" unit="groups" summary="Finding groups by worst band reached" />
+      </ChartFrame>
+
+      <ChartFrame
+        title="Where they sit"
+        note="dashed means nobody has classified the asset"
+        :empty="!exposure.length"
+        :empty-text="estateUnknown ? 'Counts could not be loaded.' : 'No exposure recorded yet.'"
+        :table="{ columns: ['Exposure', 'Groups'], rows: exposure.map(e => [e.label, e.value]) }"
+      >
+        <ChartBars :rows="exposure" unit="groups" summary="Finding groups by asset exposure" />
+      </ChartFrame>
     </div>
 
     <SuppressDialog
@@ -379,7 +404,9 @@ const hiddenLowerPriority = computed(() =>
 </template>
 
 <style scoped>
-.charts { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; margin: .8rem 0 .2rem; }
+.behind { margin: 2rem 0 .7rem; font-size: .87rem; font-weight: 640; letter-spacing: 0;
+          text-transform: none; color: var(--ink); }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: .8rem; margin: .8rem 0 .2rem; }
 
 .tabbar { display: flex; align-items: center; gap: .35rem; margin: 1rem 0 .8rem; flex-wrap: wrap; }
 .tabs { display: flex; align-items: center; gap: .35rem; }
@@ -401,6 +428,8 @@ const hiddenLowerPriority = computed(() =>
 .rowhead { cursor: pointer; border-radius: 8px; }
 .row.isopen { border-color: var(--line-strong); }
 .row:hover { border-color: var(--ink-muted); }
+.rowhead > :first-child { flex-shrink: 0; }
+.rowhead > .unassessed { width: 8rem; }
 .rowhead { padding: .7rem .85rem; display: flex; align-items: flex-start; gap: .7rem; }
 .meat { flex-grow: 1; min-width: 0; display: flex; flex-direction: column; gap: .32rem; }
 .idline { display: flex; align-items: baseline; gap: .55rem; flex-wrap: wrap; }
@@ -425,25 +454,20 @@ const hiddenLowerPriority = computed(() =>
 .rowacts { display: flex; gap: .5rem; }
 
 .truncated { margin: .4rem 0 0; font-size: .76rem; color: var(--ink-muted); }
-.card { border: 1px solid var(--rule); border-radius: 9px; background: var(--surface); padding: .85rem .9rem; }
-.card p { margin: .5rem 0 .6rem; font-size: .8rem; line-height: 1.5; color: var(--ink-2); }
-.card p strong { color: var(--ink); font-weight: 600; }
-.block { display: block; width: 100%; text-align: center; text-decoration: none; }
-
-.unassessed {
-  font-size: .66rem; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-muted);
-  border: 1px dashed var(--rule); border-radius: 4px; padding: .15rem .38rem; white-space: nowrap;
-}
-.kevflag {
-  border: 1px solid var(--bad); color: var(--ink); font-weight: 600;
-  padding: 0 .22rem; border-radius: 3px; margin-left: .22rem;
-}
 .hatchbox { display: inline-block; width: 1.6rem; height: .9rem; border-radius: 3px;
             border: 1px dashed var(--line-strong); }
 
+@media (max-width: 560px) {
+  .rowhead { flex-wrap: wrap; }
+  .meat { flex-basis: 100%; order: 2; }
+  .score { margin-left: auto; }
+  .tabbar .hint { margin-left: 0; }
+  .rowacts { flex-wrap: wrap; }
+}
 @media (max-width: 1080px) {
   .charts { grid-template-columns: 1fr; }
   .cols { flex-direction: column; }
+  .queue { width: 100%; }
   .rail { width: 100%; flex-direction: row; flex-wrap: wrap; }
   .rail > * { flex: 1 1 260px; }
 }

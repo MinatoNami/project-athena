@@ -56,6 +56,21 @@ defineProps<{ name: string }>()
       <circle cx="9" cy="8.5" r="3.2" /><path d="M3.5 19.5a5.5 5.5 0 0111 0" />
       <path d="M15.5 5.6a3.2 3.2 0 010 5.8" /><path d="M17.5 14.4a5.5 5.5 0 013 5.1" />
     </template>
+    <template v-else-if="name === 'playbooks'">
+      <path d="M6 4.5h12v15H6z" /><path d="M9.2 9l1.2 1.2 2-2.2M9.2 14.6l1.2 1.2 2-2.2M15 9.6h.6M15 15.2h.6" />
+    </template>
+    <template v-else-if="name === 'coverage'">
+      <circle cx="12" cy="12" r="8.2" /><path d="M12 3.8V12l5.8 5.8" />
+    </template>
+    <template v-else-if="name === 'reports'">
+      <path d="M6.5 3.8h7.6l3.4 3.4v13h-11z" /><path d="M9.5 11.5h5M9.5 15.5h5" />
+    </template>
+    <template v-else-if="name === 'channels'">
+      <path d="M4.5 10v4l10 4.5v-13z" /><path d="M18 9.2a4 4 0 010 5.6" />
+    </template>
+    <template v-else-if="name === 'menu'">
+      <path d="M4.5 7h15M4.5 12h15M4.5 17h15" />
+    </template>
     <template v-else-if="name === 'search'">
       <circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" />
     </template>

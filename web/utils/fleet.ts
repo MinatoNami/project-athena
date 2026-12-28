@@ -241,6 +241,13 @@ export function findingBands(open: unknown): { severity: string; count: number }
   return [...known, ...others]
 }
 
+/** What an empty findings cell means: nothing found, or nothing looked at. */
+export function noFindingsText(node: { status?: unknown; collection?: NodeCollection | null }): string {
+  const packages = node.collection?.collectors?.list_packages?.state
+  const read = packages === 'fresh' || packages === 'stale' || packages === 'partial'
+  return node.status !== 'never_reported' && read ? 'none found' : 'not checked'
+}
+
 export function canOperateNodes(me: { role?: unknown } | null | undefined): boolean {
   return me?.role === 'operator' || me?.role === 'admin'
 }

@@ -4,13 +4,19 @@ useHead({ title: 'Findings' })
 const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
 
-const includeNoFix = ref(false)
-const includeBaseline = ref(false)
-const query = ref('')
-const debounced = ref('')
-const facets = ref<string[]>([])
-const includeSuppressed = ref(false)
-const sort = ref<'risk' | 'spread' | 'recent'>('risk')
+const route = useRoute()
+const router = useRouter()
+const start = parseFindingsQuery(route.query)
+// Older links named the advisory in the hash.
+if (!start.q && route.hash) start.q = safeDecode(route.hash.slice(1))
+
+const includeNoFix = ref(start.include.includes('no_fix'))
+const includeBaseline = ref(start.include.includes('baseline'))
+const includeSuppressed = ref(start.include.includes('suppressed'))
+const query = ref(start.q)
+const debounced = ref(start.q)
+const facets = ref<string[]>(start.facets)
+const sort = ref<FindingSort>(start.sort)
 const expanded = ref<string | null>(null)
 const refreshing = ref(false)
 const pages = ref<any[]>([])
@@ -23,24 +29,35 @@ watch(query, value => {
   debounceTimer = setTimeout(() => (debounced.value = value), 250)
 })
 
-const FACET_PARAM: Record<string, string> = {
-  assessed: 'assessed=true',
-  unassessed: 'assessed=false',
-  kev: 'kev_only=true',
-  malicious: 'malicious=true',
-  has_fix: 'has_fix=true',
-  no_fix: 'has_fix=false',
-  'exposure:internet': 'exposure=internet',
-}
+const view = computed<FindingsView>(() => ({
+  q: debounced.value,
+  facets: facets.value,
+  sort: sort.value,
+  include: [
+    ...(includeNoFix.value ? ['no_fix' as const] : []),
+    ...(includeBaseline.value ? ['baseline' as const] : []),
+    ...(includeSuppressed.value ? ['suppressed' as const] : []),
+  ],
+}))
+const params = computed(() => findingsApiParams(view.value))
 
-const params = computed(() => {
-  const parts = [`limit=50`, `sort=${sort.value}`]
-  if (includeNoFix.value) parts.push('include_no_fix=true')
-  if (includeBaseline.value) parts.push('include_baseline=true')
-  if (includeSuppressed.value) parts.push('include_suppressed=true')
-  if (debounced.value.trim()) parts.push(`q=${encodeURIComponent(debounced.value.trim())}`)
-  for (const id of facets.value) if (FACET_PARAM[id]) parts.push(FACET_PARAM[id])
-  return parts.join('&')
+const same = (a: FindingsView, b: FindingsView) => findingsApiParams(a) === findingsApiParams(b)
+watch(params, () => {
+  if (route.path === '/findings' && !same(parseFindingsQuery(route.query), view.value)) {
+    router.replace({ query: findingsRouteQuery(view.value) })
+  }
+})
+watch(() => route.query, (q) => {
+  if (route.path !== '/findings') return
+  const next = parseFindingsQuery(q)
+  if (same(next, view.value)) return
+  clearTimeout(debounceTimer)
+  query.value = debounced.value = next.q
+  facets.value = next.facets
+  sort.value = next.sort
+  includeNoFix.value = next.include.includes('no_fix')
+  includeBaseline.value = next.include.includes('baseline')
+  includeSuppressed.value = next.include.includes('suppressed')
 })
 
 const { data, pending, error, refresh } = await useAsyncData(
@@ -49,13 +66,22 @@ const { data, pending, error, refresh } = await useAsyncData(
   { watch: [params] },
 )
 const { data: intel, refresh: refreshIntelData } = await useAsyncData('intel', () =>
-  api<any>('intel/sources'),
+  api<any>('intel/sources').catch(() => null),
 )
+const { data: coverage } = await useAsyncData('findings-coverage', () =>
+  api<any>('coverage').catch(() => null),
+)
+const emptyReason = computed(() => verdict({
+  findings: data.value ?? null, coverage: coverage.value ?? null, sources: intel.value?.sources ?? null,
+  nodes: null, model: null, unclassified: null,
+}))
 
 watch(data, value => {
   pages.value = value?.groups ?? []
   cursor.value = value?.next_cursor ?? null
-  expanded.value = null
+  const kept = pages.value.some(g => g.group_key === expanded.value)
+  const named = pages.value.find(g => g.vulnerability_id === debounced.value.trim())
+  if (!kept) expanded.value = named?.group_key ?? null
 }, { immediate: true })
 
 useEvents(['findings'], refresh)
@@ -109,9 +135,12 @@ function earliestDue(g: any): any | null {
 
 async function refreshIntel() {
   refreshing.value = true
+  exportNote.value = null
   try {
     await api('intel/refresh', { method: 'POST' })
     await refreshIntelData()
+  } catch (e: any) {
+    exportNote.value = e?.data?.detail || 'The refresh could not be queued. Try again.'
   } finally {
     refreshing.value = false
   }
@@ -127,8 +156,8 @@ const facetGroups = computed(() => [
   {
     label: 'Assessment',
     options: [
-      { id: 'assessed', label: 'Investigated' },
-      { id: 'unassessed', label: 'Not yet looked at' },
+      { id: 'assessed', label: 'Assessed' },
+      { id: 'unassessed', label: 'Not assessed' },
     ],
   },
   {
@@ -221,16 +250,16 @@ function instanceLines(g: any) {
           {{ exportingVex ? 'Exporting…' : 'Export VEX' }}
         </button>
         <button class="btn" :disabled="refreshing" @click="refreshIntel">
-          {{ refreshing ? 'Queued…' : 'Refresh intelligence' }}
+          {{ refreshing ? 'Queuing…' : 'Refresh intelligence' }}
         </button>
       </div>
     </div>
 
-    <p v-if="exportNote" class="err">{{ exportNote }}</p>
+    <p v-if="exportNote" class="err" role="alert">{{ exportNote }}</p>
 
     <div v-if="data" class="statstrip">
       <StatTile
-        label="Investigated"
+        label="Assessed"
         :value="(data.assessed_count ?? 0).toLocaleString()"
         :of="`of ${(data.instance_count ?? 0).toLocaleString()} findings`"
         :progress="data.instance_count ? data.assessed_count / data.instance_count : null"
@@ -255,13 +284,13 @@ function instanceLines(g: any) {
         :of="includeNoFix ? 'clock has not started' : 'held out of this list · clock has not started'"
       />
       <p class="caveat">
-        A finding nobody has investigated is a version match — nothing has checked
-        whether it runs, is reachable, or is exploitable here.
+        A finding that is not assessed is only a version match. Nothing has checked whether
+        it runs, can be reached, or can be exploited here.
       </p>
     </div>
 
     <ChartFrame
-      v-if="data"
+      v-if="bands.length"
       title="Worst band reached"
       :note="unbanded
         ? `${unbanded.toLocaleString()} more match but have no band — nothing has assessed them`
@@ -284,7 +313,8 @@ function instanceLines(g: any) {
 
     <div class="cols">
       <aside class="facets">
-        <input v-model="query" class="search" type="search" placeholder="Search CVE or summary…">
+        <input v-model="query" class="search" type="search" aria-label="Search findings"
+               placeholder="Search CVE or summary…">
 
         <div v-for="fg in facetGroups" :key="fg.label" class="fgroup">
           <div class="lbl">{{ fg.label }}</div>
@@ -343,7 +373,7 @@ function instanceLines(g: any) {
             {{ data?.matching_group_count === 1 ? 'vulnerability' : 'vulnerabilities' }}
           </span>
           <span class="of">
-            {{ data && data.matching_group_count === data.group_count
+            {{ !query.trim() && !facets.length
               ? 'no filters applied'
               : `of ${(data?.group_count ?? 0).toLocaleString()}` }}
           </span>
@@ -361,12 +391,26 @@ function instanceLines(g: any) {
           <template #actions><button class="btn primary" @click="refresh()">Retry</button></template>
         </StateBlock>
 
-        <StateBlock
-          v-else-if="!data?.group_count" kind="never" title="Athena has not looked yet"
-        >
-          No advisories have been matched against your inventory. This list is empty
-          because nothing has been checked — <strong>not because you are clean</strong>.
-        </StateBlock>
+        <template v-else-if="!data?.group_count">
+          <StateBlock v-if="emptyReason === 'held'" kind="empty" title="Everything found is held back">
+            {{ plural(heldBack(data), 'finding is', 'findings are') }} kept out of this list. Use
+            the Include options to see them.
+          </StateBlock>
+          <StateBlock v-else-if="emptyReason === 'no-matches'" kind="empty" title="No known vulnerabilities matched">
+            {{ (coverage?.assets_total ?? 0) - (coverage?.assets_never_scanned ?? 0) }} of
+            {{ plural(coverage?.assets_total, 'asset') }} read. Assets that were not read are not
+            covered.
+            <template #actions><NuxtLink to="/coverage" class="btn">Open coverage</NuxtLink></template>
+          </StateBlock>
+          <StateBlock v-else-if="emptyReason === 'unchecked'" kind="never" title="Nothing has been checked yet">
+            Athena needs an inventory to check and vulnerability data to check it against.
+            <template #actions><NuxtLink to="/intel" class="btn">Open intelligence</NuxtLink></template>
+          </StateBlock>
+          <StateBlock v-else kind="error" title="Athena cannot say why this is empty">
+            Coverage or feed status could not be read, so this is not an all-clear.
+            <template #actions><button class="btn primary" @click="reloadNuxtApp()">Reload</button></template>
+          </StateBlock>
+        </template>
 
         <StateBlock
           v-else-if="!shown.length" kind="empty" title="Nothing matches those filters"
@@ -387,10 +431,13 @@ function instanceLines(g: any) {
             @keydown.enter.prevent="expanded = expanded === g.group_key ? null : g.group_key"
             @keydown.space.prevent="expanded = expanded === g.group_key ? null : g.group_key"
           >
-            <SeverityChip v-if="g.worst_band" :severity="g.worst_band" :kev="g.kev" />
-            <span v-else class="unassessed" title="Version match only — not investigated">
-              unassessed
-              <span v-if="g.kev" class="kevflag">KEV</span>
+            <span class="bandcell">
+              <SeverityChip v-if="g.assessed_band" :severity="g.assessed_band" :kev="g.kev" />
+              <UnassessedChip
+                v-if="!g.assessed_band || g.investigated_count < g.instance_count"
+                :kev="g.kev && !g.assessed_band" :score="g.cvss_score" :severity="g.severity"
+                :count="g.investigated_count ? g.instance_count - g.investigated_count : undefined"
+              />
             </span>
             <span class="idcell">
               <code class="cve">{{ g.vulnerability_id }}</code>
@@ -405,7 +452,9 @@ function instanceLines(g: any) {
               {{ g.instance_count }} {{ g.instance_count === 1 ? 'asset' : 'assets' }}
               <template v-if="g.investigated_count">· {{ g.investigated_count }} assessed</template>
             </span>
-            <span class="chev">{{ expanded === g.group_key ? '▾' : '▸' }}</span>
+            <svg class="chev" :class="{ up: expanded === g.group_key }" width="12" height="12" viewBox="0 0 24 24"
+                 fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"
+                 stroke-linejoin="round" aria-hidden="true"><path d="M9 5.5l6.5 6.5L9 18.5" /></svg>
           </div>
 
           <div v-if="expanded === g.group_key" class="detail">
@@ -448,16 +497,16 @@ function instanceLines(g: any) {
                   </td>
                   <td class="assess">
                     <template v-if="line.first.investigated">
-                      <SeverityChip :severity="line.first.risk_band" />
+                      <SeverityChip v-if="line.first.risk_band" :severity="line.first.risk_band" />
                       <span class="muted mono tnum"> {{ line.first.risk_score }}/100</span>
                     </template>
                     <template v-else-if="line.first.triage_disposition === 'deprioritise'">
                       <span class="muted" :title="line.first.triage_reason">
-                        lower priority · not investigated
+                        lower priority · not assessed
                       </span>
                     </template>
                     <template v-else>
-                      <span class="muted">not investigated</span>
+                      <span class="muted">not assessed</span>
                     </template>
                   </td>
                   <td><SsvcChip v-if="!g.malicious" :outcome="line.first.ssvc" compact /></td>
@@ -489,6 +538,7 @@ function instanceLines(g: any) {
 </template>
 
 <style scoped>
+.bandcell { display: flex; flex-direction: column; align-items: flex-start; gap: .25rem; min-width: 0; }
 .idcell { display: flex; flex-direction: column; align-items: flex-start; gap: .15rem; min-width: 0; }
 .due { white-space: nowrap; font-size: .76rem; color: var(--ink-2); }
 .statstrip {
@@ -511,7 +561,7 @@ function instanceLines(g: any) {
 .facets { width: 214px; flex-shrink: 0; display: flex; flex-direction: column; gap: 1rem; }
 .search {
   width: 100%; font: inherit; font-size: .82rem; padding: .45rem .6rem;
-  border-radius: 8px; border: 1px solid var(--rule);
+  border-radius: 8px; border: 1px solid var(--line-strong);
   background: var(--surface); color: var(--ink);
 }
 .fgroup { display: flex; flex-direction: column; gap: 2px; }
@@ -524,7 +574,7 @@ function instanceLines(g: any) {
 .facet:hover { background: var(--plane); color: var(--ink); }
 .facet.on { background: var(--plane); color: var(--ink); font-weight: 560; }
 .box {
-  width: 13px; height: 13px; border-radius: 3px; border: 1px solid var(--rule);
+  width: 13px; height: 13px; border-radius: 3px; border: 1px solid var(--line-strong);
   flex-shrink: 0; display: flex; align-items: center; justify-content: center; font-size: .6rem;
 }
 .facet.on .box { background: var(--ink); border-color: var(--ink); color: var(--surface); }
@@ -557,14 +607,16 @@ function instanceLines(g: any) {
 .group { border-top: 1px solid var(--rule); }
 .group:first-of-type { border-top: 0; }
 .grow {
-  display: grid; grid-template-columns: 6.6rem 8.6rem 1fr 4.6rem 6.4rem 9rem 1rem;
+  display: grid; grid-template-columns: 8rem 8.6rem 1fr 4.6rem 6.4rem 9rem 1rem;
   gap: .7rem; align-items: center; padding: .55rem .85rem; cursor: pointer;
 }
 .grow:hover { background: var(--plane); }
 .cve { font-size: .79rem; font-weight: 600; }
 .summary { font-size: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .spread { font-size: .73rem; color: var(--ink-muted); text-align: right; }
-.chev { color: var(--ink-muted); font-size: .7rem; }
+.chev { color: var(--ink-muted); transition: transform .15s ease-out; }
+.chev.up { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
 .detail { padding: .1rem .85rem 1rem; background: var(--plane); }
 .facts { display: flex; gap: .9rem; flex-wrap: wrap; font-size: .74rem;
          color: var(--ink-muted); padding: .5rem 0 .6rem; }
@@ -577,13 +629,6 @@ function instanceLines(g: any) {
   color: var(--warn-ink); margin-left: .25rem;
 }
 .bad { color: var(--crit); font-weight: 600; }
-.unassessed {
-  font-size: .66rem; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-muted);
-  border: 1px dashed var(--rule); border-radius: 4px; padding: .15rem .38rem;
-  white-space: nowrap; justify-self: start;
-}
-.kevflag { border: 1px solid var(--bad); color: var(--ink); font-weight: 600;
-           padding: 0 .22rem; border-radius: 3px; margin-left: .22rem; }
 .gdue { font-size: var(--fs-xs); color: var(--ink-2); white-space: nowrap; }
 .gdue.overdue, .due.overdue { color: var(--ink); font-weight: 600;
   text-decoration: underline; text-decoration-color: var(--bad); text-decoration-thickness: 2px;
@@ -591,7 +636,7 @@ function instanceLines(g: any) {
 
 @media (max-width: 1180px) {
   .grow {
-    grid-template-columns: 6.6rem 1fr auto auto;
+    grid-template-columns: 8rem 1fr auto auto;
     grid-template-areas: "band id ssvc chev" "band sum due chev";
     row-gap: .2rem;
   }

@@ -87,6 +87,41 @@ def test_a_group_takes_the_worst_of_its_instances(session, estate):
     assert mixed["worst_score"] == 31
 
 
+def test_a_baseline_band_is_not_an_assessment(session):
+    cve = _advisory(session, f"CVE-L-{uuid.uuid4().hex[:6]}", cvss=8.8)
+    library = _component(session, "lib")
+    hosts = [_asset(session, f"base-{n}") for n in range(2)]
+    baseline, looked_at = (
+        _finding(session, cve, host, library, band=band, score=score)
+        for host, band, score in zip(hosts, ("medium", "low"), (30, 9), strict=True)
+    )
+    baseline.investigation_id = None
+
+    def group():
+        session.flush()
+        page = query_findings(session, FindingQuery(limit=200))
+        return next(g for g in page.groups if g["vulnerability_id"] == cve.id)
+
+    mixed = group()
+    assert (mixed["worst_band"], mixed["assessed_band"]) == ("medium", "low")
+    assert (mixed["investigated_count"], mixed["instance_count"]) == (1, 2)
+    assert {i["asset"]: i["investigated"] for i in mixed["instances"]} == {
+        "base-0": False, "base-1": True,
+    }
+
+    looked_at.investigation_id = None
+    assert group()["assessed_band"] is None
+
+
+def test_a_group_carries_the_published_severity(session, estate):
+    low = _advisory(session, f"CVE-S-{uuid.uuid4().hex[:6]}", severity="low")
+    _finding(session, low, _asset(session, "sev-host"), _component(session, "sev-lib"))
+    page = query_findings(session, FindingQuery(limit=100))
+    group = next(g for g in page.groups if g["vulnerability_id"] == low.id)
+    assert group["severity"] == "low"
+    assert group["cvss_score"] is None
+
+
 def test_assessed_groups_rank_above_unassessed(session, estate):
     order = _ids(query_findings(session, FindingQuery(limit=100)))
     assert order.index(estate["crit"].id) < order.index(estate["none"].id)

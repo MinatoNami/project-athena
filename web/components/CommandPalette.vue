@@ -23,17 +23,12 @@ const go = (to: string) => async () => {
   await navigateTo(to)
 }
 
-const PAGES: Item[] = [
-  { id: 'p-today', group: 'Go to', label: 'Today', hint: 'ranked worklist', run: go('/') },
-  { id: 'p-findings', group: 'Go to', label: 'Findings', run: go('/findings') },
-  { id: 'p-assets', group: 'Go to', label: 'Assets', run: go('/assets') },
-  { id: 'p-code', group: 'Go to', label: 'Secrets & config', run: go('/code') },
-  { id: 'p-ai', group: 'Go to', label: 'AI assets', run: go('/ai') },
-  { id: 'p-intel', group: 'Go to', label: 'Intelligence', hint: 'feed health', run: go('/intel') },
-  { id: 'p-classify', group: 'Go to', label: 'Classify assets', run: go('/assets/classify') },
-  { id: 'p-metrics', group: 'Go to', label: 'Metrics', run: go('/metrics') },
-  { id: 'p-activity', group: 'Go to', label: 'Activity', run: go('/activity') },
-]
+const { data: me } = useNuxtData<Me | null>('me')
+const PAGES = computed<Item[]>(() => [
+  ...navGroups(showsAdminNav(me.value)).flatMap(g => g.items),
+  { to: '/assets/classify', label: 'Classify assets', hint: 'say what matters most' },
+  { to: '/account', label: 'Account', hint: 'password and sign-in security' },
+].map(p => ({ id: `p-${p.to}`, group: 'Go to', label: p.label, hint: p.hint, run: go(p.to) })))
 
 const ACTIONS: Item[] = [
   {
@@ -124,7 +119,7 @@ const items = computed<Item[]>(() => {
       })
     }
   }
-  out.push(...PAGES.filter(p => match(p.label)))
+  out.push(...PAGES.value.filter(p => match(p.label)))
   out.push(...ACTIONS.filter(a => match(a.label)))
   return out
 })

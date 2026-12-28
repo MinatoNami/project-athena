@@ -3,7 +3,7 @@ useHead({ title: 'Assets' })
 const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
 
-const { data, refresh, pending } = await useAsyncData('assets', () =>
+const { data, refresh, pending, error: loadError } = await useAsyncData('assets', () =>
   api<{ assets: any[]; coverage: any }>('assets'),
 )
 
@@ -69,8 +69,8 @@ useEvents(['assets'], refresh)
     <div class="card">
       <h2>Connect a repository</h2>
       <form class="row" @submit.prevent="addRepository">
-        <input v-model="url" placeholder="https://github.com/org/repo.git" required>
-        <select v-model="tier">
+        <input v-model="url" aria-label="Repository URL" placeholder="https://github.com/org/repo.git" required>
+        <select v-model="tier" aria-label="Tier">
           <option value="unknown">tier: unset</option>
           <option value="production">production</option>
           <option value="staging">staging</option>
@@ -83,6 +83,7 @@ useEvents(['assets'], refresh)
       <div class="buildsrow">
         <input
           v-model="builds" list="known-images" class="grow"
+          aria-label="Images this repository builds"
           placeholder="images this repository builds, comma separated — optional"
         >
         <datalist id="known-images">
@@ -94,7 +95,7 @@ useEvents(['assets'], refresh)
         manifest in this repository instead of stopping at the image.
       </p>
 
-      <p v-if="error" class="err">{{ error }}</p>
+      <p v-if="error" class="err" role="alert">{{ error }}</p>
       <p v-else-if="linked === 0" class="err">
         Registered, but none of those names match an image Athena has seen. Findings on
         them will still say the source is unknown until the names match.
@@ -106,7 +107,11 @@ useEvents(['assets'], refresh)
 
     <div class="card">
       <h2>Inventory</h2>
-      <table>
+      <StateBlock v-if="loadError" kind="error" title="The assets could not be loaded">
+        This says nothing about what Athena knows.
+        <template #actions><button class="btn primary" @click="refresh()">Retry</button></template>
+      </StateBlock>
+      <table v-else>
         <thead>
           <tr><th>asset</th><th>kind</th><th>tier</th><th>components</th><th>last inventoried</th></tr>
         </thead>
@@ -131,7 +136,7 @@ useEvents(['assets'], refresh)
             </td>
           </tr>
           <tr v-if="!pending && !(data?.assets ?? []).length">
-            <td colspan="5" class="muted">No assets yet. Connect a repository above.</td>
+            <td colspan="5" class="muted">No assets yet. Connect a repository above, or add a host under Nodes.</td>
           </tr>
         </tbody>
       </table>
@@ -143,7 +148,7 @@ useEvents(['assets'], refresh)
 .row { display: flex; gap: .6rem; align-items: center; }
 .row input { flex: 1; }
 select { padding: .6rem .5rem; font: inherit; background: var(--plane); color: var(--ink);
-         border: 1px solid var(--rule); border-radius: 7px; }
+         border: 1px solid var(--line-strong); border-radius: 7px; }
 .buildsrow { display: flex; gap: .5rem; margin-top: .5rem; }
 .buildsrow .grow { flex-grow: 1; }
 .hint { margin: .35rem 0 0; font-size: .74rem; line-height: 1.5; color: var(--ink-muted); }

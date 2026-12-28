@@ -156,4 +156,10 @@ function when(at: string | null) {
 .rollup { font-weight: 600; color: var(--ink-2); }
 .digested { border: 1px dashed var(--rule); border-radius: 3px; padding: 0 .22rem; }
 .fine { margin: .5rem .3rem 0; font-size: .68rem; color: var(--ink-muted); }
+
+@media (max-width: 860px) {
+  .trigger { min-height: 2.75rem; }
+  .label { display: none; }
+  .panel { position: fixed; inset: 4.4rem 1rem auto; width: auto; }
+}
 </style>

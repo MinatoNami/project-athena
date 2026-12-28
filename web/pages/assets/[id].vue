@@ -3,7 +3,7 @@ const route = useRoute()
 const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
 
-const { data: asset, refresh } = await useAsyncData(`asset-${route.params.id}`, () =>
+const { data: asset, refresh, error: loadError } = await useAsyncData(`asset-${route.params.id}`, () =>
   api<any>(`assets/${route.params.id}`),
 )
 const { data: hostNode } = await useAsyncData(`asset-node-${route.params.id}`, async () => {
@@ -245,6 +245,17 @@ async function exportDoc(kind: 'sbom' | 'vex') {
         Not read, so this list is unknown rather than empty.
       </p>
     </div>
+  </div>
+  <div v-else class="page">
+    <StateBlock kind="error" :title="loadError?.statusCode === 404 ? 'This asset was not found' : 'This asset could not be loaded'">
+      {{ loadError?.statusCode === 404
+        ? 'It may have been removed, or the link is wrong.'
+        : 'Athena did not answer, so this says nothing about its state.' }}
+      <template #actions>
+        <button v-if="loadError?.statusCode !== 404" class="btn primary" @click="refresh()">Retry</button>
+        <NuxtLink to="/assets" class="btn">All assets</NuxtLink>
+      </template>
+    </StateBlock>
   </div>
 </template>
 

@@ -142,6 +142,12 @@ Global chrome: `⌘K` command palette, persistent patrol indicator, and an appro
 
 **Action before volume.** Posture counts are context; the action card is the product. With nothing to act on, the card says so rather than manufacturing urgency.
 
+**Today reads in this order:** one plain sentence, up to five next steps, the queue, then the counts behind them. The sentence never says clear while a finding is unassessed or the counts could not be read. A next step has one button and disappears once it is done; the rules are in `web/utils/posture.ts`.
+
+**Not assessed is its own state.** A finding nobody has assessed shows its published severity beside a dashed "not assessed" mark, never as an Athena score. A baseline score is not an assessment. A group that is only partly assessed shows the worst band somebody assessed and how many are left. When no AI model answers, Today says that is why.
+
+**Navigation** is grouped as Work, Fix, Estate, Records and Admin. The list lives in `web/utils/navigation.ts` and also feeds the command palette. Below 860px it becomes a menu that includes the account and sign out.
+
 ## Finding detail
 
 ```text

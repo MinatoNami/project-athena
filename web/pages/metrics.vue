@@ -139,7 +139,7 @@ const overdue = computed(() =>
         title="Open by band"
         :note="overdue ? `${overdue} past target — see each band` : anyOpen ? 'all within target' : undefined"
         :empty="!anyOpen"
-        empty-text="Nothing open."
+        empty-text="No scored finding is open. Findings without a score are not counted here."
         :table="slaTable"
       >
         <ChartBars :rows="slaRows" unit="findings" summary="Open findings by severity band" />

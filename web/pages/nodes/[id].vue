@@ -5,7 +5,7 @@ const { data: me } = await useMe()
 if (!me.value) await navigateTo('/login')
 
 const nodeId = String(route.params.id)
-const { data: summary, refresh: refreshSummary } = await useAsyncData(`node-${nodeId}`, () =>
+const { data: summary, refresh: refreshSummary, error: loadError } = await useAsyncData(`node-${nodeId}`, () =>
   api<any>(`nodes/${nodeId}/host-state`),
 )
 useHead({ title: () => summary.value?.node?.display_name || 'Node' })
@@ -500,6 +500,17 @@ function when(at: string | null | undefined) {
         <button class="btn small" :disabled="offset + items.length >= total" @click="page(1)">Next</button>
       </div>
     </div>
+  </div>
+  <div v-else class="page">
+    <StateBlock kind="error" :title="loadError?.statusCode === 404 ? 'This node was not found' : 'This node could not be loaded'">
+      {{ loadError?.statusCode === 404
+        ? 'It may have been removed, or the link is wrong.'
+        : 'Athena did not answer, so this says nothing about its state.' }}
+      <template #actions>
+        <button v-if="loadError?.statusCode !== 404" class="btn primary" @click="refreshSummary()">Retry</button>
+        <NuxtLink to="/nodes" class="btn">All nodes</NuxtLink>
+      </template>
+    </StateBlock>
   </div>
 </template>
 
