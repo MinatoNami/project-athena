@@ -206,7 +206,7 @@ checks these in the daemon's own launch daemon file:
 - its executable is a regular file, in directories, that only root can change;
 - its `PATH`, if set, lists nothing but `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`. Any other entry
   is refused, even a directory only root can change, because it can hold a link to a user's `docker`;
-- it sets no environment variable except `PATH` and `ATHENA_NODE_STATE`, passes the agent nothing but
+- it sets no environment variable except `PATH`, `ATHENA_NODE_STATE` and `DOCKER_HOST`, passes the agent nothing but
   `run`, and does not set `RootDirectory`, `EnableGlobbing` or `BundleProgram`;
 - its identity directory and log files are in directories that only root can change.
 
@@ -226,8 +226,18 @@ The daemon runs as root so `lsof` and `launchctl` see every process and port. It
 lives in `/Library/Application Support/athena-node` and its log in
 `/Library/Logs/athena-node.log`. Its `PATH` holds only system directories, because anything it
 ran from Homebrew's would run as root. It therefore does not use a `docker` or `osqueryi` in
-`/usr/local/bin` or `/opt/homebrew/bin`: container inventory and osquery evidence are reported
-as unavailable on a Mac.
+`/usr/local/bin` or `/opt/homebrew/bin`. osquery evidence is reported as unavailable on a Mac, and
+images and containers are read from the Docker API, never by running a command.
+
+The agent uses `/var/run/docker.sock` by itself, because only root can put a socket or a link there;
+Docker Desktop does so when "Allow the default Docker socket to be used" is on. It never uses a
+socket it merely finds in a home folder: any user could answer there with an empty list, and the
+Mac would look as if it ran no containers. For OrbStack, Colima or another socket, name the one to
+trust when installing, and again at each upgrade:
+
+```bash
+sudo deploy/node/install-node-macos.sh ... --docker-host unix:///Users/me/.orbstack/run/docker.sock
+```
 
 To remove it:
 

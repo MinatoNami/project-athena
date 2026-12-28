@@ -79,20 +79,38 @@ func TestDockerIsReadWithoutTheDockerCommand(t *testing.T) {
 	}
 }
 
-func TestTheFirstSocketThatAnswersIsUsed(t *testing.T) {
-	broken := fakeDocker(t, `{}`, `[]`, 500)
-	good := fakeDocker(t, `[]`, `[]`, 200)
-	if _, err := dockerFromSockets([]string{broken, good}); err != nil {
+func TestTheSystemSocketIsUsedOnlyWhenRootPutItThere(t *testing.T) {
+	me := uint32(os.Getuid())
+	good := fakeDocker(t, `[{"Id":"`+imageDigest+`","RepoTags":["a:1"],"RepoDigests":["a@`+imageDigest+`"]}]`, `[]`, 200)
+	link := filepath.Join(filepath.Dir(good), "link.sock")
+	if err := os.Symlink(good, link); err != nil {
 		t.Fatal(err)
 	}
-	_, err := dockerFromSockets([]string{broken})
-	if err == nil || !strings.Contains(err.Error(), "not answering") {
+	for _, path := range []string{good, link} {
+		if state, err := dockerFromSystemSocket(path, nil, me); err != nil || len(state.Images) != 1 {
+			t.Errorf("%s: %+v, %v", path, state, err)
+		}
+		if state, err := dockerFromSystemSocket(path, nil, me+1); err == nil || len(state.Images) != 0 {
+			t.Errorf("%s was put there by someone else, got %+v, %v", path, state, err)
+		}
+	}
+	broken := fakeDocker(t, `{}`, `[]`, 500)
+	if _, err := dockerFromSystemSocket(broken, nil, me); err == nil || !strings.Contains(err.Error(), "not answering") {
 		t.Errorf("a refusing Docker must fail, got %v", err)
 	}
 }
 
+func TestAUsersSocketIsNamedButNeverBelieved(t *testing.T) {
+	planted := fakeDocker(t, `[]`, `[]`, 200)
+	missing := filepath.Join(t.TempDir(), "docker.sock")
+	_, err := dockerFromSystemSocket(missing, []string{filepath.Dir(planted) + "/*.sock"}, 0)
+	if err == nil || !strings.Contains(err.Error(), "DOCKER_HOST=unix://"+planted) {
+		t.Errorf("an empty answer from a user's socket must not count, got %v", err)
+	}
+}
+
 func TestNoDockerIsAFailureNotAnEmptyList(t *testing.T) {
-	_, err := dockerFromSockets([]string{filepath.Join(t.TempDir(), "*.sock")})
+	_, err := dockerFromSystemSocket(filepath.Join(t.TempDir(), "docker.sock"), nil, 0)
 	if err == nil || !strings.Contains(err.Error(), "not running or not installed") {
 		t.Errorf("got %v", err)
 	}

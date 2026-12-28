@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -22,8 +23,12 @@ const (
 	dockerMaxBytes = 64 << 20
 )
 
-var dockerSockets = []string{
-	"/var/run/docker.sock",
+// Only root can create this one, as a socket or as a link to a user's socket, so it is an
+// administrator's choice of which Docker to believe.
+const systemDockerSocket = "/var/run/docker.sock"
+
+// Any user can answer on a socket in their own home, so these are only ever named in an error.
+var userDockerSockets = []string{
 	"/Users/*/.docker/run/docker.sock",
 	"/Users/*/.orbstack/run/docker.sock",
 	"/Users/*/.colima/default/docker.sock",
@@ -43,7 +48,7 @@ func Docker() (DockerState, error) {
 		}
 		return dockerAPI(network, address)
 	}
-	return dockerFromSockets(dockerSockets)
+	return dockerFromSystemSocket(systemDockerSocket, userDockerSockets, 0)
 }
 
 func emptyDockerState() DockerState {
@@ -63,26 +68,27 @@ func dockerEndpoint(host string) (network, address string, err error) {
 	return "", "", fmt.Errorf("DOCKER_HOST %q needs the docker command, which is not on PATH", host)
 }
 
-func dockerFromSockets(patterns []string) (DockerState, error) {
-	var failures []error
-	tried := map[string]bool{}
-	for _, pattern := range patterns {
-		paths, _ := filepath.Glob(pattern)
-		for _, path := range paths {
-			real, err := filepath.EvalSymlinks(path)
-			if err != nil || tried[real] {
-				continue
-			}
-			tried[real] = true
-			state, err := dockerAPI("unix", real)
-			if err == nil {
-				return state, nil
-			}
-			failures = append(failures, fmt.Errorf("%s: %w", path, err))
+// dockerFromSystemSocket reads the Docker at path if owner (root) put it there.
+func dockerFromSystemSocket(path string, userSockets []string, owner uint32) (DockerState, error) {
+	info, err := os.Lstat(path)
+	if err == nil {
+		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != owner {
+			return emptyDockerState(), fmt.Errorf("%s was not put there by root, so it is not used", path)
 		}
+		state, err := dockerAPI("unix", path)
+		if err != nil {
+			return emptyDockerState(), fmt.Errorf("Docker is installed but not answering: %s: %w", path, err)
+		}
+		return state, nil
 	}
-	if len(failures) > 0 {
-		return emptyDockerState(), fmt.Errorf("Docker is installed but not answering: %w", errors.Join(failures...))
+	if !errors.Is(err, os.ErrNotExist) {
+		return emptyDockerState(), err
+	}
+	for _, pattern := range userSockets {
+		if found, _ := filepath.Glob(pattern); len(found) > 0 {
+			return emptyDockerState(), fmt.Errorf("%s belongs to a user, so it is not used by itself; "+
+				"an administrator can choose it with DOCKER_HOST=unix://%s", found[0], found[0])
+		}
 	}
 	return emptyDockerState(), errors.New("Docker is not running or not installed")
 }
