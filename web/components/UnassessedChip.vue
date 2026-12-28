@@ -10,7 +10,7 @@ const published = computed(() => publishedSeverity(props.score, props.severity))
 <template>
   <span class="unassessed">
     <span class="state">
-      <template v-if="count">{{ count }} </template>not assessed
+      {{ count ? `${count} not assessed` : 'not assessed' }}
       <span v-if="kev" class="kevflag" title="CISA Known Exploited Vulnerabilities catalogue">KEV</span>
     </span>
     <span v-if="published" class="published">
