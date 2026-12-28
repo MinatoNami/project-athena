@@ -20,11 +20,12 @@ IDENTITY_FILE="$HERE/../release-identity.env"
 VERIFY_LIB="$HERE/../scripts/release-verify.sh"
 
 CORE=""; TOKEN=""; BINARY=""; UNINSTALL=0
-BUNDLE=""; RELEASE_TAG=""; SKIP_VERIFY_REASON=""
+BUNDLE=""; RELEASE_TAG=""; SKIP_VERIFY_REASON=""; DOCKER_ENDPOINT=""
 
 usage() {
     echo "usage: sudo install-node-macos.sh --core URL --token TOKEN --binary PATH [--bundle PATH]" >&2
     echo "                                  [--release-tag vX.Y.Z] [--skip-verify REASON]" >&2
+    echo "                                  [--docker-host unix:///PATH|tcp://HOST:PORT]" >&2
     echo "       sudo install-node-macos.sh --uninstall [--purge]" >&2
     echo "       (a token is not needed when this Mac is already enrolled)" >&2
     exit 2
@@ -43,6 +44,11 @@ while [[ $# -gt 0 ]]; do
             SKIP_VERIFY_REASON="${2:-}"
             if [[ -z "$SKIP_VERIFY_REASON" || "$SKIP_VERIFY_REASON" == -* ]]; then
                 echo "--skip-verify needs a reason, e.g. --skip-verify 'local build'" >&2; exit 2
+            fi
+            shift 2 ;;
+        --docker-host) DOCKER_ENDPOINT="${2:-}"
+            if [[ ! "$DOCKER_ENDPOINT" =~ ^(unix:///|tcp://)[A-Za-z0-9._:/@%+-]+$ ]]; then
+                echo "--docker-host needs unix:///PATH or tcp://HOST:PORT" >&2; exit 2
             fi
             shift 2 ;;
         --uninstall) UNINSTALL=1; shift ;;
@@ -236,10 +242,10 @@ plist_problem() {
         echo "its launch daemon file passes the agent an extra argument, '$value'"; return
     fi
     # The tools the agent runs inherit its environment, and DYLD_* loads code into the agent itself,
-    # so only the two variables the installer sets are accepted.
+    # so only the variables the installer sets are accepted. DOCKER_HOST only says what is read.
     while IFS= read -r name; do
         case "$name" in
-            ""|PATH|ATHENA_NODE_STATE) ;;
+            ""|PATH|ATHENA_NODE_STATE|DOCKER_HOST) ;;
             *) echo "its launch daemon file sets $name, which the installer never did"; return ;;
         esac
     done <<< "$(plist_value "$plist" EnvironmentVariables | sed -n 's/^    \(.*\) = .*$/\1/p')"
@@ -397,7 +403,9 @@ else
     PROVENANCE="VERIFIED sha256 $BIN_SHA256 signer $ATHENA_RELEASE_REPOSITORY/$ATHENA_RELEASE_WORKFLOW${RELEASE_TAG:+@refs/tags/$RELEASE_TAG} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 fi
 printf '%s\n' "$PROVENANCE" > "$STAGE/provenance"
+DOCKER_ENTRY="${DOCKER_ENDPOINT:+<key>DOCKER_HOST</key><string>$DOCKER_ENDPOINT</string>}"
 sed -e "s#@BIN@#${BIN_DST}#" -e "s#@STATE@#${STATE_DIR}#" -e "s#@LOG@#${LOG_FILE}#" \
+    -e "s#<key>PATH</key>#${DOCKER_ENTRY}&#" \
     "$PLIST_SRC" > "$STAGE/daemon.plist"
 plutil -lint "$STAGE/daemon.plist" >/dev/null
 

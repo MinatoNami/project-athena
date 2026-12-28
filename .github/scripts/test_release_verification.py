@@ -1332,6 +1332,17 @@ class InstallNodeMacAsRootTests(unittest.TestCase):
         self.assertNotIn("launchctl", result.stdout)
         self.assertNotIn("agent ", result.stdout.split("calls:")[1])
 
+    def test_only_the_administrator_chooses_another_docker(self):
+        show = f"\ngrep -c DOCKER_HOST {self.PLIST}; grep -o '<key>DOCKER_HOST.*' {self.PLIST}\n"
+        chosen = "unix:///Users/me/.orbstack/run/docker.sock"
+        result = self.run_mac(f"installer $ENROL $BINARY --docker-host {chosen}\nset +e" + show)
+        self.assert_installed(result)
+        self.assertIn(f"<key>DOCKER_HOST</key><string>{chosen}</string><key>PATH</key>", result.stdout)
+        self.assertIn("exit: 0\n0\n", self.run_mac("installer $ENROL $BINARY\nset +e" + show).stdout)
+        for bad in ("ssh://me@host", "'unix:///a</string>'", "unix://relative", "''"):
+            refused = self.run_mac(f"installer $ENROL $BINARY --docker-host {bad}", code=2)
+            self.assertIn("--docker-host needs", refused.stderr)
+
     def test_a_signed_binary_is_verified_then_installed_and_enrolled(self):
         result = self.run_mac("installer $ENROL $BINARY --release-tag v1.2.3")
         self.assert_installed(result)
